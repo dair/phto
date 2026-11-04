@@ -66,5 +66,4 @@ Each plan carries its own `Status` line; this table is a summary. Per-plan desig
 
 1. **[0023 TRANSCODING](0023.TRANSCODING.md)** — design only so far; the next piece of planned work.
 2. **[0011 ARCHIVES](0011.ARCHIVES.md)** — needs a decision on which archive library to use before implementation (the project allows no new libraries without discussion).
-3. **Known behaviour:** uploads still in progress when `imagerd` shuts down are cut off once the drain timeout expires (exit code 3); there is no resumable upload. Not planned to change.
-4. **Measure decoder memory:** the per-format decoder figures in [DEPLOYMENT.md](../user/DEPLOYMENT.md#large-uploads-and-memory) are estimates from reading the code, except HEIC (measured at 12 MP, plan 0018). Measure peak RSS with real large files per format (progressive JPEG, large HEIC, NEF, 4K HEVC MOV) and consider caps such as a maximum image pixel count or libheif security limits.
+3. **Measure decoder memory:** the per-format decoder figures in [DEPLOYMENT.md](../user/DEPLOYMENT.md#large-uploads-and-memory) are estimates from reading the code, except HEIC (measured at 12 MP, plan 0018). Measure peak RSS with real large files per format (progressive JPEG, large HEIC, NEF, 4K HEVC MOV) and consider caps such as a maximum image pixel count or libheif security limits.

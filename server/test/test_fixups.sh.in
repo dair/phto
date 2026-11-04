@@ -5,7 +5,7 @@
 #   3. imagerd startup open failures → clear "imagerd:" error, non-zero exit, no crash/core
 #   4. empty [auth].database rejected at startup
 #   5. missing JWT secret → "no JWT secret configured", distinct from the too-short message
-#   6. SIGTERM drains in-flight requests (slow download, slow upload) within a bounded time
+#   6. SIGTERM drains in-flight requests (slow download, slow upload — both complete) within a bounded time
 #   7. wrong oldPassword on POST /auth/password throttled with 429 + Retry-After
 # Registered as "server_fixups_test". Configured by CMake configure_file(@ONLY).
 # Ports 19590–19594. Throttle section runs LAST on its own daemon.
@@ -350,24 +350,23 @@ NEWCONN=$(curl --silent --output /dev/null --write-out "%{http_code}" --max-time
 check "drain-ul: new connection after SIGTERM is refused" \
   bash -c '[ "$1" = "000" ] || [ -z "$1" ]' _ "$NEWCONN"
 wait "$CURL_PID" 2>/dev/null; CURL_RC=$?
-# Documented behaviour (fx-dev): SIGTERM stops accepting AND reading new requests. A request whose body is
-# still being received has no running handler yet, so it is NOT drained: the upload is cut off. Only handlers
-# that already started (see the download section) run to completion.
+# Behaviour: SIGTERM stops accepting new connections; a request whose headers were complete before the signal
+# is in flight, including an upload whose body is still arriving, and is drained to completion
+# (detailed coverage in test_drain.sh.in).
 UL_STATUS=$(cat "$T/ul.status")
-check "drain-ul: mid-body upload is cut off (not answered 201)" test "$UL_STATUS" != 201
+check "drain-ul: mid-body upload still completes → 201" test "$UL_STATUS" = 201
 wait_exit "$UL_PID" $((DRAIN_TIMEOUT + DRAIN_SLACK)); UL_EXITED=$?
 check "drain-ul: daemon exited within drain timeout (+slack)" test "$UL_EXITED" -eq 0
-check "drain-ul: daemon exited promptly (< 10s) — nothing to drain" test "$EXIT_SECS" -lt 10
 check "drain-ul: daemon exit status 0" test "${EXIT_RC:-99}" -eq 0
 check "drain-ul: no 'drain timeout' forced exit" bash -c '! grep -q "drain timeout" "$1"' _ "$T/ul.stderr"
 
-# The cut-off upload must leave nothing behind: restart and look for the item.
+# The drained upload must have been persisted: restart and look for the item.
 start_daemon "$T/ul.toml" $P_UL ul2; STARTED=$?
 check "drain-ul: daemon restarts" test "$STARTED" -eq 0
 UL2_PID=$DPID
 UL2_TOKEN=$(login $P_UL alice alicepass1)
 http "$T/ul.fetch" -H "Authorization: Bearer $UL2_TOKEN" "http://127.0.0.1:$P_UL/items/$SHA2"
-check "drain-ul: cut-off upload was not persisted (item → 404)" test "$(cat $T/ul.fetch.status)" = 404
+check "drain-ul: drained upload was persisted (item → 200)" test "$(cat $T/ul.fetch.status)" = 200
 kill -TERM "$UL2_PID"; wait_exit "$UL2_PID" 10 || true
 
 

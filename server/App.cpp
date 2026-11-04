@@ -98,7 +98,7 @@ void App::registerRoutes() {
   registerUserRoutes(m_crow, m_userStore, m_authCfg.pbkdf2Iterations);
   registerItemRoutes(m_crow, m_imager);
   registerTagRoutes(m_crow, m_imager);
-  installRequestPolicy(m_crow, m_cfg.maxUploadBytes, m_log);
+  installRequestPolicy(m_crow, m_cfg.maxUploadBytes, m_log, m_drain, m_cfg.drainTimeoutSeconds);
 }
 
 namespace {
@@ -160,6 +160,15 @@ void App::enableTls() {
 void App::run() {
   uint32_t threads = m_cfg.threads ? m_cfg.threads : std::thread::hardware_concurrency();
   m_crow.bindaddr(m_cfg.bind).port(m_cfg.port).multithreaded().concurrency(threads).signal_clear().run();
+}
+
+void App::beginDrain() {
+  m_drain.begin(); // before closing the listener: anything that starts from now on gets 503
+  m_crow.stop_accepting();
+}
+
+bool App::waitDrained(std::chrono::steady_clock::time_point deadline) {
+  return m_drain.waitIdle(deadline);
 }
 
 void App::stop() {

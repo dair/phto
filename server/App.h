@@ -4,11 +4,13 @@
 #include <crow.h>
 
 #include <atomic>
+#include <chrono>
 #include <thread>
 
 #include "AccessLog.h"
 #include "AuthMiddleware.h"
 #include "ClientIp.h"
+#include "Drain.h"
 #include "ServerMetrics.h"
 
 namespace auth {
@@ -52,6 +54,15 @@ public:
   /// Start the server (blocking until stop() is called from another thread).
   void run();
 
+  /// Graceful shutdown, step 1 (any thread, not async-signal-safe): close the listening socket(s) but keep the
+  /// io_contexts running. Requests whose headers were complete before this call finish normally (their responses
+  /// carry `Connection: close`); requests that start later get 503 + Retry-After (including /health).
+  void beginDrain();
+
+  /// Graceful shutdown, step 2: waits until no request is in flight (from headers complete to response written or
+  /// client gone) or `deadline` passes; true if idle. Idle keep-alive connections do not count. Follow with stop().
+  bool waitDrained(std::chrono::steady_clock::time_point deadline);
+
   /// Stop accepting and reading; started handlers finish, then run() returns. NOT async-signal-safe: call from
   /// a normal thread (imagerd uses a sigwait() watcher thread). run() clears Crow's own SIGINT/SIGTERM handling.
   void stop();
@@ -70,6 +81,7 @@ private:
   TrustedProxies m_proxies; // before m_log / routes: both hold references to it
   AccessLog m_log;
   ServerMetrics m_metrics;
+  DrainGate m_drain;
   crow::App<AuthMiddleware> m_crow;
 };
 

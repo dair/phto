@@ -102,6 +102,10 @@ crow::response tooLarge(std::string message) {
   return jsonError(413, "TooLarge", std::move(message));
 }
 
+crow::response serviceUnavailable(std::string message) {
+  return jsonError(503, "ServiceUnavailable", std::move(message));
+}
+
 crow::response internalError() {
   return jsonError(500, "Internal", "internal error");
 }

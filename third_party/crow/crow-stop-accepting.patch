@@ -1,0 +1,95 @@
+Crow v1.2.1.2: graceful drain (phto plan: graceful shutdown drain).
+
+Stock App::stop() halts every io_context at once, which cuts off requests that are still being read or
+answered. This patch adds a generic, opt-in "stop accepting, keep serving" step; with it unused, behaviour is
+unchanged:
+
+  * App::stop_accepting(): closes the listening socket (no new connections; connections that are already
+    established keep running on their io_contexts) and puts the app into the draining state.
+  * App::draining(): true after stop_accepting(). While draining, every response is sent with
+    "Connection: close" and the connection is closed after it, so no keep-alive connection outlives the drain.
+
+A later App::stop() ends the drain as before.
+
+diff --git a/include/crow/app.h b/include/crow/app.h
+--- a/include/crow/app.h
++++ b/include/crow/app.h
+@@ -586,6 +586,23 @@
+                 if (server_) { server_->stop(); }
+             }
+         }
+
++        /// \brief Stop accepting new connections but keep serving the established ones
++        ///
++        /// Thread-safe. Afterwards `draining()` is true and every response closes its connection. Call `stop()` once
++        /// the application considers the remaining requests finished.
++        void stop_accepting()
++        {
++            draining_ = true;
++#ifdef CROW_ENABLE_SSL
++            if (ssl_used_)
++            {
++                if (ssl_server_) { ssl_server_->stop_accepting(); }
++            }
++            else
++#endif
++            {
++                if (server_) { server_->stop_accepting(); }
++            }
++        }
++
++        /// \brief True after `stop_accepting()`
++        bool draining() const
++        {
++            return draining_;
++        }
++
+         void add_websocket(crow::websocket::connection* conn)
+         {
+             websockets_.push_back(conn);
+@@ -826,6 +843,7 @@
+         std::unique_ptr<server_t> server_;
+
++        std::atomic<bool> draining_{false};
+         std::vector<int> signals_{SIGINT, SIGTERM};
+
+         bool server_started_{false};
+diff --git a/include/crow/http_server.h b/include/crow/http_server.h
+--- a/include/crow/http_server.h
++++ b/include/crow/http_server.h
+@@ -194,6 +194,18 @@
+             CROW_LOG_INFO << "Closing main IO service (" << &io_context_ << ')';
+             io_context_.stop(); // Close main io_service
+         }
+
++        /// Close the listening socket (on the main io_context, which owns the acceptor) without touching the
++        /// established connections.
++        void stop_accepting()
++        {
++            asio::post(io_context_, [this] {
++                shutting_down_ = true;
++                error_code ec;
++                acceptor_.close(ec); // the pending async_accept completes with operation_aborted
++            });
++        }
++
+         uint16_t port() const {
+             return acceptor_.local_endpoint().port();
+         }
+diff --git a/include/crow/http_connection.h b/include/crow/http_connection.h
+--- a/include/crow/http_connection.h
++++ b/include/crow/http_connection.h
+@@ -250,5 +250,11 @@
+         {
+             CROW_LOG_INFO << "Response: " << this << ' ' << req_.raw_url << ' ' << res.code << ' ' << close_connection_;
+             res.is_alive_helper_ = nullptr;
+
++            if (handler_->draining())
++            {
++                close_connection_ = true;
++                add_keep_alive_ = false;
++                res.set_header("Connection", "close");
++            }
++
+             if (need_to_call_after_handlers_)
+             {

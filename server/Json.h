@@ -53,6 +53,9 @@ crow::response conflict(std::string message);
 /// 413 Payload Too Large — code "TooLarge".
 crow::response tooLarge(std::string message);
 
+/// 503 Service Unavailable — code "ServiceUnavailable" (server is draining for shutdown).
+crow::response serviceUnavailable(std::string message);
+
 /// 500 — code "Internal"; the message is always generic (details belong in the log).
 crow::response internalError();
 

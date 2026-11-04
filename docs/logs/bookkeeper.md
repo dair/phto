@@ -123,3 +123,15 @@
 - **Task**: Update test count after server_heic_test.
 - **Outcome**: CLAUDE.md (count + list), docs/analysis/ANALYSIS.md, docs/user/getting-started.md now say 44.
 - **Next Step**: none
+
+## [2026-11-04 12:00] — Graceful shutdown drain docs
+- **Agent**: bookkeeper
+- **Task**: Replace the "uploads are cut off at SIGTERM" docs with the drain behaviour (verified in server/main.cpp, server/Upload.cpp, server/Drain.h, third_party/crow/crow-stop-accepting.patch).
+- **Outcome**: Edited docs/user/DEPLOYMENT.md (drain_timeout_s row, Signals paragraph, TimeoutStopSec note and unit example, exit code 3, large-uploads bullet), docs/user/API.md (503 ServiceUnavailable row, /health 503), docs/plan/README.md (removed Next work item 3, renumbered), docs/analysis/ANALYSIS.md, CLAUDE.md (Crow patch list), docs/testing/fixups.md (slow-upload row marked historical). No CHANGELOG per instructions.
+- **Next Step**: Rewrite docs/testing/fixups.md row and add test counts after sd-test reports; update CLAUDE.md test count when team-lead supplies it.
+
+## [2026-11-04 13:00] — Drain docs: test count 45 and wrap-up
+- **Agent**: bookkeeper
+- **Task**: Final count (45, new `server_drain_test`), fixups.md row, stall/timeout note, 503 accounting line.
+- **Outcome**: CLAUDE.md, docs/analysis/ANALYSIS.md, docs/user/getting-started.md (44 -> 45), docs/testing/fixups.md slow-upload row, DEPLOYMENT.md Signals list (503 accounting, client-stall note).
+- **Next Step**: getting-started.md sample ctest output still shows "out of 42" (pre-existing mismatch, not changed).

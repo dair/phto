@@ -30,12 +30,15 @@ std::unordered_set<std::string>& registry() {
   return r;
 }
 
-/// Spool stored in request::user_data.
-struct UploadState {
-  Spool spool;
+/// Stored in request::user_data of every request that passed the header filter: the in-flight token (released when
+/// Crow resets or destroys the request, i.e. after the response or when the client disconnects) and, for an
+/// authenticated PUT /items, the upload spool.
+struct RequestState {
+  DrainGate::Token token;
+  std::optional<Spool> spool;
 
-  explicit UploadState(uint64_t limit)
-    : spool(limit) {}
+  explicit RequestState(DrainGate& gate)
+    : token(gate) {}
 };
 
 /// Rejection response with the hardening headers the middleware would have added.
@@ -162,18 +165,34 @@ void removeAllSpools() noexcept {
 }
 
 Spool* uploadSpool(const crow::request& req) {
-  auto* st = static_cast<UploadState*>(req.user_data.get());
-  return st != nullptr ? &st->spool : nullptr;
+  auto* st = static_cast<RequestState*>(req.user_data.get());
+  return st != nullptr && st->spool ? &*st->spool : nullptr;
 }
 
-void installRequestPolicy(crow::App<AuthMiddleware>& app, uint64_t maxUploadBytes, AccessLog& accessLog) {
+void installRequestPolicy(
+  crow::App<AuthMiddleware>& app,
+  uint64_t maxUploadBytes,
+  AccessLog& accessLog,
+  DrainGate& gate,
+  uint32_t retryAfterSeconds
+) {
   AuthMiddleware& mw = app.get_middleware<AuthMiddleware>();
   const uint64_t uploadLimit = maxUploadBytes != 0 ? maxUploadBytes : UINT64_MAX;
 
   const Sinks sinks{accessLog, mw.metrics}; // App wires mw.metrics before installing the policy
 
-  app.header_filter([&mw, sinks, uploadLimit](crow::request& req, crow::response& res) {
+  app.header_filter([&mw, &gate, sinks, uploadLimit, retryAfterSeconds](crow::request& req, crow::response& res) {
     ensureRequestId(req);
+    // Count first, then look at the drain flag: begin() followed by a read of the count (watcher) and
+    // increment followed by a read of the flag (here) cannot both miss each other.
+    auto state = std::make_shared<RequestState>(gate);
+    if (gate.draining()) {
+      state.reset(); // not in flight: it is turned away
+      crow::response r = serviceUnavailable("server is shutting down");
+      r.set_header("Retry-After", std::to_string(retryAfterSeconds));
+      return reject(sinks, req, res, std::move(r), "");
+    }
+    req.user_data = state; // also released when a later check below rejects the request
     const bool uploadRoute = req.method == crow::HTTPMethod::Put && req.url == "/items";
     std::string login;
     bool spooled = false;
@@ -212,13 +231,11 @@ void installRequestPolicy(crow::App<AuthMiddleware>& app, uint64_t maxUploadByte
       return true;
     }
 
-    auto state = std::make_shared<UploadState>(limit);
-    if (!state->spool.ok()) {
+    Spool* spool = &state->spool.emplace(limit);
+    if (!spool->ok()) {
       CROW_LOG_ERROR << "PUT /items: cannot create spool file";
       return reject(sinks, req, res, errorResponse(imager::ErrorCode::StorageError, "internal storage error"), login);
     }
-    Spool* spool = &state->spool;
-    req.user_data = std::move(state);
     req.body_sink = [spool, sinks, &req, login, what](const char* p, size_t n, crow::response& res) {
       switch (spool->write(p, n)) {
         case Spool::Result::Ok:

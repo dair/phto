@@ -212,3 +212,9 @@
 - **Task**: Write tests for F1/F2/F3 and verify the full suite.
 - **Outcome**: Added HeicTruncationTest, DuplicateIdTest, server_heic_test and 3 imagestore_cli checks; tightened the equivalence test. 44/44 on clang x2 and g++ x1. See docs/testing/fixes-fx2.md.
 - **Next Step**: None.
+
+## [2026-11-04 12:00] - Graceful shutdown drain tests
+- **Agent**: sd-test
+- **Task**: Write `server_drain_test` for the new SIGTERM drain behaviour; update tests asserting the old cut-off.
+- **Outcome**: `server/test/test_drain.sh.in` (85 checks, ports 19700–19707) registered in CMake; fixups drain-ul assertions flipped to 201/persisted; loose_ends l1 comment/check clarified. Suite 45/45 green twice on clang, once on g++. `docs/testing/drain.md` written.
+- **Next Step**: Optionally add drain 503 access-log/metrics checks and a TLS late-request case.

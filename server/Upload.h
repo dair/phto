@@ -8,6 +8,7 @@
 
 #include "AccessLog.h"
 #include "AuthMiddleware.h"
+#include "Drain.h"
 
 namespace server {
 
@@ -68,7 +69,17 @@ void removeAllSpools() noexcept;
 ///  * authenticated `PUT /items` bodies stream into a Spool (limit `maxUploadBytes`), everything else is buffered
 ///    in request::body with the 64 KiB JSON limit. Rejected requests bypass the middleware, so they are access-logged
 ///    (and given the standard hardening headers) here.
-void installRequestPolicy(crow::App<AuthMiddleware>& app, uint64_t maxUploadBytes, AccessLog& accessLog);
+///
+/// Also the graceful-drain gate: every request that passes the filter holds a DrainGate::Token (in request::user_data)
+/// until Crow destroys or resets it; once `gate.draining()`, a request whose headers complete is answered 503
+/// ("ServiceUnavailable", `Retry-After: retryAfterSeconds`, connection closed) without being read.
+void installRequestPolicy(
+  crow::App<AuthMiddleware>& app,
+  uint64_t maxUploadBytes,
+  AccessLog& accessLog,
+  DrainGate& gate,
+  uint32_t retryAfterSeconds
+);
 
 /// The spool filled for this request by the policy, or nullptr (not an authenticated PUT /items).
 Spool* uploadSpool(const crow::request& req);

@@ -1,0 +1,515 @@
+#!/usr/bin/env bash
+# server/test/test_drain.sh.in — graceful shutdown drain for imagerd
+#
+# On SIGTERM/SIGINT imagerd stops accepting new connections but lets in-flight requests
+# (headers complete before the signal, including uploads whose body is still arriving)
+# finish with "Connection: close"; requests starting after the signal get 503 + Retry-After;
+# exit 0 once nothing is in flight (idle keep-alive connections do not delay it), or 3 after
+# [server].drain_timeout_s, with the upload spool removed.
+#
+#   D1  slow upload in flight at SIGTERM → 201, Connection: close, stored + downloadable after
+#       restart, exit 0, no spool files; new connections refused
+#   D2  late requests on open keep-alive connections → 503 + Retry-After + Connection: close
+#       (/health too) while an upload is still draining
+#   D3  three concurrent slow uploads all complete
+#   D4  idle keep-alive connection does not delay exit
+#   D5  stalled upload past drain_timeout_s = 2 → exit 3, spool removed
+#   D6  client aborts mid-body during the drain → exit 0 promptly
+#   D7  TLS: slow upload in flight at SIGTERM completes over HTTPS
+#   D8  SIGINT behaves like SIGTERM (upload completes, exit 0)
+# Registered as "server_drain_test". Configured by CMake configure_file(@ONLY).
+# Ports 19700–19719 (D1 19700, D2 19701, D3 19702, D4 19703, D5 19704, D6 19705, D7 19706, D8 19707).
+
+set -uo pipefail
+
+IMAGERD_BIN="@IMAGERD_BIN@"
+IMAGERADMIN_BIN="@IMAGERADMIN_BIN@"
+MOV_FIXTURE="@MOV_FIXTURE@"
+
+MOV_MB=12                 # > 8 MB streaming threshold, so the stream validator path is exercised
+LIMIT_RATE=3m             # curl --limit-rate: ~4 s per upload
+IDLE_EXIT_MAX_MS=3000     # idle connections must not delay exit beyond this
+ABORT_EXIT_MAX_MS=6000    # exit after client abort (drain_timeout_s is 30 there)
+TIMEOUT_EXIT_MAX_S=10     # drain_timeout_s = 2 → exit 3 within this
+DONE_EXIT_MAX_S=20        # upload completion → daemon exit
+
+PASS=0
+FAIL=0
+check() {
+  local name="$1"; shift
+  local rc=0
+  ( set -euo pipefail; "$@" ) || rc=$?
+  if [ "$rc" -eq 0 ]; then echo "PASS: $name"; PASS=$((PASS + 1))
+  else echo "FAIL: $name"; FAIL=$((FAIL + 1)); fi
+}
+
+for tool in curl python3 sha256sum; do
+  if ! command -v "$tool" >/dev/null 2>&1; then
+    echo "SKIP: $tool not found — server_drain_test skipped"
+    exit 77
+  fi
+done
+HAVE_OPENSSL=1
+command -v openssl >/dev/null 2>&1 || HAVE_OPENSSL=0
+if [ ! -f "$MOV_FIXTURE" ]; then echo "FATAL: fixture $MOV_FIXTURE missing"; exit 1; fi
+
+P_D1=19700; P_D2=19701; P_D3=19702; P_D4=19703; P_D5=19704; P_D6=19705; P_D7=19706; P_D8=19707
+
+T=$(mktemp -d)
+SPOOL="$T/spool"; mkdir -p "$SPOOL"
+AUTH_DB="$T/auth.db"
+SECRET="this-is-a-32-byte-test-secret-ok"
+PIDS=()
+cleanup() {
+  for p in "${PIDS[@]:-}"; do
+    if [ -n "${p:-}" ] && kill -0 "$p" 2>/dev/null; then
+      kill -KILL "$p" 2>/dev/null || true
+      wait "$p" 2>/dev/null || true
+    fi
+  done
+  rm -rf "$T"
+}
+trap cleanup EXIT
+
+CA=()   # extra curl args (--cacert for TLS)
+
+# make_cfg <file> <tag> <port> <server-extra> [tls]
+make_cfg() {
+  mkdir -p "$T/root-$2"
+  cat > "$1" <<CFGEOF
+[[targets]]
+root = "$T/root-$2"
+database = "$T/imager-$2.db"
+
+[server]
+bind = "127.0.0.1"
+port = $3
+threads = 6
+max_upload_mb = 64
+$4
+
+[auth]
+database = "$AUTH_DB"
+jwt_secret = "$SECRET"
+issuer = "phto-test"
+token_ttl_seconds = 3600
+CFGEOF
+}
+
+now_ms() { local t="$EPOCHREALTIME"; echo $(( ${t/./} / 1000 )); }
+st() { cat "$1.status" 2>/dev/null || echo 000; }
+hdr() { grep -i "^$2:" "$1.hdr" 2>/dev/null | tail -1 | cut -d: -f2- | tr -d '\r' | sed 's/^ *//'; }
+
+wait_ready() { # wait_ready <base-url>
+  curl --silent --output /dev/null --write-out "%{http_code}" --retry 10 --retry-delay 1 \
+    --retry-connrefused --max-time 12 "${CA[@]}" "$1/health" 2>/dev/null || echo 000
+}
+login() { # login <base> <login> <password> → token
+  local r
+  r=$(curl --silent "${CA[@]}" --request POST --header "Content-Type: application/json" \
+    --data "{\"login\":\"$2\",\"password\":\"$3\"}" "$1/auth/login")
+  python3 -I -c 'import json,sys; print(json.loads(sys.argv[1])["token"])' "$r" 2>/dev/null || true
+}
+# start_daemon <cfg> <base> <tag> → DPID ; TMPDIR points at the private spool dir
+start_daemon() {
+  TMPDIR="$SPOOL" "$IMAGERD_BIN" "$1" >"$T/$3.stdout" 2>"$T/$3.stderr" &
+  DPID=$!
+  PIDS+=("$DPID")
+  [ "$(wait_ready "$2")" = "200" ]
+}
+# wait_exit <pid> <max-secs> → EXIT_RC, EXIT_MS (time since call); returns 1 if still running
+wait_exit() {
+  local pid="$1" max="$2" start; start=$(now_ms)
+  while kill -0 "$pid" 2>/dev/null; do
+    if [ $(( $(now_ms) - start )) -ge $((max * 1000)) ]; then EXIT_MS=$(( $(now_ms) - start )); return 1; fi
+    sleep 0.05
+  done
+  wait "$pid" 2>/dev/null
+  EXIT_RC=$?
+  EXIT_MS=$(( $(now_ms) - start ))
+  return 0
+}
+spool_empty() { # wait up to 5 s for the spool dir to hold no phto-upload-* files
+  local i
+  for i in $(seq 1 50); do
+    if ! compgen -G "$SPOOL/phto-upload-*" >/dev/null; then return 0; fi
+    sleep 0.1
+  done
+  return 1
+}
+spool_nonempty_wait() { # wait up to 10 s for an upload spool file to appear (body is arriving)
+  local i
+  for i in $(seq 1 100); do
+    if compgen -G "$SPOOL/phto-upload-*" >/dev/null; then return 0; fi
+    sleep 0.1
+  done
+  return 1
+}
+wait_file() { # wait_file <path> <secs>
+  local i
+  for i in $(seq 1 $(( $2 * 10 ))); do [ -e "$1" ] && return 0; sleep 0.1; done
+  return 1
+}
+# slow_upload <base> <token> <file> <prefix> → background curl, CURL_PID ; results in <prefix>.{status,hdr,body}
+slow_upload() {
+  curl --silent --limit-rate "$LIMIT_RATE" "${CA[@]}" --request PUT --dump-header "$4.hdr" --output "$4.body" \
+    --write-out "%{http_code}" -H "Authorization: Bearer $2" -H "X-Filename: $(basename "$3")" \
+    --data-binary "@$3" "$1/items" > "$4.status" 2>/dev/null &
+  CURL_PID=$!
+  PIDS+=("$CURL_PID")
+}
+# signal_and_wait_refused <pid> <base> [signal] → sends the signal, polls until a new connection fails
+# (sets REFUSED_CODE to the last curl status; "000" = refused/failed)
+signal_and_wait_refused() {
+  local pid="$1" base="$2" sig="${3:-TERM}" i
+  kill "-$sig" "$pid"
+  REFUSED_CODE=unset
+  for i in $(seq 1 60); do
+    REFUSED_CODE=$(curl --silent --output /dev/null --write-out "%{http_code}" --max-time 2 "${CA[@]}" "$base/health" 2>/dev/null || true)
+    [ "$REFUSED_CODE" = "000" ] || [ -z "$REFUSED_CODE" ] && { REFUSED_CODE=000; return 0; }
+    sleep 0.1
+  done
+  return 1
+}
+item_downloadable() { # item_downloadable <base> <token> <sha> <orig-file> → content equals file
+  local out="$T/dl.$3"
+  curl --silent "${CA[@]}" --output "$out" --write-out "%{http_code}" -H "Authorization: Bearer $2" \
+    "$1/items/$3/content" > "$out.status" 2>/dev/null
+  [ "$(cat "$out.status")" = 200 ] && cmp -s "$out" "$4"
+}
+
+# ---- seed users ------------------------------------------------------------
+make_cfg "$T/seed.toml" seed $P_D1 ""
+printf '%s' "alicepass1" | "$IMAGERADMIN_BIN" "$T/seed.toml" user add alice "Alice" --password-stdin \
+  || { echo "FATAL: seed alice"; exit 1; }
+
+# ---- fixtures: valid MOV zero-padded to MOV_MB (+ small per-file offsets for distinct hashes) ----
+python3 -I - "$MOV_FIXTURE" "$T" "$MOV_MB" <<'PYEOF'
+import sys
+mov = open(sys.argv[1], "rb").read()
+base = int(sys.argv[3]) * 1024 * 1024
+for n in range(1, 9):
+    size = base + n * 1024
+    with open("%s/m%d.mov" % (sys.argv[2], n), "wb") as f:
+        f.write(mov)
+        left = size - len(mov)
+        z = bytes(1 << 20)
+        while left > 0:
+            f.write(z[:min(left, len(z))]); left -= len(z)
+PYEOF
+for n in 1 2 3 4 5 6 7 8; do eval "SHA$n=\$(sha256sum \"\$T/m$n.mov\" | cut -d' ' -f1)"; done
+
+# ---- protocol-level client -------------------------------------------------
+# client.py <port> <mode> <ready-flag> <go-flag> <token> <out>
+#   late   : two keep-alive connections; after <go-flag> appears sends GET /health on one and
+#            GET /auth/me on the other; writes "<status> <retry-after> <connection>" lines to <out>
+#   idle   : one keep-alive connection (one request done), held idle ~40 s
+#   stall  : PUT /items with a large declared length, sends 200 KB, then holds the socket ~40 s
+#   abort  : like stall, but closes the socket once <go-flag> appears
+cat > "$T/client.py" <<'PYEOF'
+import socket, sys, time, os
+port, mode, ready, go, tok, out = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6]
+
+def conn():
+    s = socket.create_connection(("127.0.0.1", port)); s.settimeout(30); return s
+
+def req(method, path, extra="", cl=None):
+    h = "%s %s HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer %s\r\n%s" % (method, path, tok, extra)
+    if cl is not None:
+        h += "Content-Length: %d\r\n" % cl
+    return (h + "\r\n").encode()
+
+def readresp(s):
+    buf = b""
+    while b"\r\n\r\n" not in buf:
+        c = s.recv(4096)
+        if not c:
+            return None
+        buf += c
+    head, _, rest = buf.partition(b"\r\n\r\n")
+    lines = head.decode().split("\r\n")
+    status = int(lines[0].split()[1])
+    hd = {}
+    for l in lines[1:]:
+        k, _, v = l.partition(":"); hd[k.strip().lower()] = v.strip()
+    n = int(hd.get("content-length", "0"))
+    while len(rest) < n:
+        c = s.recv(4096)
+        if not c: break
+        rest += c
+    return status, hd
+
+def touch(p):
+    open(p, "w").write("x")
+
+def wait_go(secs=40):
+    t = time.time()
+    while not os.path.exists(go) and time.time() - t < secs:
+        time.sleep(0.05)
+
+if mode == "late":
+    a, b = conn(), conn()
+    ra = (a.sendall(req("GET", "/health")), readresp(a))[1]
+    rb = (b.sendall(req("GET", "/auth/me")), readresp(b))[1]
+    if not ra or ra[0] != 200 or not rb or rb[0] != 200:
+        open(out, "w").write("setup-failed %r %r\n" % (ra, rb)); touch(ready); sys.exit(0)
+    touch(ready); wait_go()
+    lines = []
+    for name, s, path in (("health", a, "/health"), ("me", b, "/auth/me")):
+        try:
+            s.sendall(req("GET", path))
+            r = readresp(s)
+            if r is None:
+                lines.append("%s closed" % name)
+            else:
+                lines.append("%s %d %s %s" % (name, r[0], r[1].get("retry-after", "-"), r[1].get("connection", "-")))
+        except Exception as e:
+            lines.append("%s error %s" % (name, type(e).__name__))
+    open(out, "w").write("\n".join(lines) + "\n")
+elif mode == "idle":
+    s = conn(); s.sendall(req("GET", "/health")); readresp(s)
+    touch(ready); time.sleep(40)
+elif mode in ("stall", "abort"):
+    s = conn()
+    s.sendall(req("PUT", "/items", "X-Filename: stall.mov\r\n", 5_000_000) + b"x" * 200000)
+    touch(ready)
+    if mode == "stall":
+        time.sleep(40)
+    else:
+        wait_go(); s.close()
+PYEOF
+
+# start_client <port> <mode> <tag> <token> → CLIENT_PID ; flags $T/<tag>.ready / .go ; output $T/<tag>.out
+start_client() {
+  python3 -I "$T/client.py" "$1" "$2" "$T/$3.ready" "$T/$3.go" "$4" "$T/$3.out" >"$T/$3.clientlog" 2>&1 &
+  CLIENT_PID=$!
+  PIDS+=("$CLIENT_PID")
+}
+
+# ===========================================================================
+# D1 — one slow upload in flight at SIGTERM completes
+# ===========================================================================
+BASE="http://127.0.0.1:$P_D1"
+make_cfg "$T/d1.toml" d1 $P_D1 ""
+start_daemon "$T/d1.toml" "$BASE" d1; STARTED=$?
+check "d1: daemon starts" test "$STARTED" -eq 0
+D1_PID=$DPID
+TOK=$(login "$BASE" alice alicepass1)
+check "d1: alice token" test -n "$TOK"
+slow_upload "$BASE" "$TOK" "$T/m1.mov" "$T/d1up"; UP_PID=$CURL_PID
+check "d1: precondition — body is arriving (spool file exists)" spool_nonempty_wait
+sleep 0.7
+check "d1: precondition — upload still in flight at SIGTERM" kill -0 "$UP_PID"
+signal_and_wait_refused "$D1_PID" "$BASE"; REF_RC=$?
+check "d1: new connection after SIGTERM is refused/fails (status 000)" test "$REF_RC" -eq 0 -a "$REFUSED_CODE" = "000"
+check "d1: upload still in flight after the refusal check" kill -0 "$UP_PID"
+wait "$UP_PID" 2>/dev/null; UP_RC=$?
+check "d1: curl exits 0" test "$UP_RC" -eq 0
+check "d1: in-flight upload → 201" test "$(st $T/d1up)" = 201
+check "d1: response carries Connection: close" test "$(hdr $T/d1up connection | tr 'A-Z' 'a-z')" = close
+check "d1: response body has the item id" grep -q "$SHA1" "$T/d1up.body"
+wait_exit "$D1_PID" $DONE_EXIT_MAX_S; EXITED=$?
+check "d1: daemon exits after the upload finished" test "$EXITED" -eq 0
+check "d1: daemon exit status 0" test "${EXIT_RC:-99}" -eq 0
+check "d1: no 'drain timeout' logged" bash -c '! grep -q "drain timeout" "$1"' _ "$T/d1.stderr"
+check "d1: 'shutdown complete' logged" grep -q 'shutdown complete' "$T/d1.stderr"
+check "d1: spool empty after drain" spool_empty
+start_daemon "$T/d1.toml" "$BASE" d1b; STARTED=$?
+check "d1: daemon restarts on the same config" test "$STARTED" -eq 0
+D1B_PID=$DPID
+TOK=$(login "$BASE" alice alicepass1)
+check "d1: uploaded file stored and downloadable after restart (bytes identical)" item_downloadable "$BASE" "$TOK" "$SHA1" "$T/m1.mov"
+kill -TERM "$D1B_PID"; wait_exit "$D1B_PID" 10 || true
+check "d1: idle restarted daemon exits 0" test "${EXIT_RC:-99}" -eq 0
+
+# ===========================================================================
+# D2 — late requests on open keep-alive connections → 503 + Retry-After
+# ===========================================================================
+BASE="http://127.0.0.1:$P_D2"
+make_cfg "$T/d2.toml" d2 $P_D2 ""
+start_daemon "$T/d2.toml" "$BASE" d2; STARTED=$?
+check "d2: daemon starts" test "$STARTED" -eq 0
+D2_PID=$DPID
+TOK=$(login "$BASE" alice alicepass1)
+start_client $P_D2 late d2c "$TOK"; LATE_PID=$CLIENT_PID
+check "d2: keep-alive connections established (both 200)" wait_file "$T/d2c.ready" 10
+check "d2: client setup succeeded" bash -c '! grep -q setup-failed "$1" 2>/dev/null' _ "$T/d2c.out"
+slow_upload "$BASE" "$TOK" "$T/m2.mov" "$T/d2up"; UP_PID=$CURL_PID
+check "d2: precondition — body is arriving" spool_nonempty_wait
+sleep 0.5
+signal_and_wait_refused "$D2_PID" "$BASE"; REF_RC=$?
+check "d2: listener stopped (new connection fails)" test "$REF_RC" -eq 0
+check "d2: precondition — upload still in flight when late requests are sent" kill -0 "$UP_PID"
+touch "$T/d2c.go"
+wait "$LATE_PID" 2>/dev/null
+check "d2: late GET /health on open connection → 503" grep -qE '^health 503 ' "$T/d2c.out"
+check "d2: late GET /auth/me on open connection → 503" grep -qE '^me 503 ' "$T/d2c.out"
+check "d2: late 503s carry a numeric Retry-After" bash -c '[ "$(grep -cE "^(health|me) 503 [0-9]+ " "$1")" = 2 ]' _ "$T/d2c.out"
+check "d2: late 503s carry Connection: close" bash -c '[ "$(grep -ciE "^(health|me) 503 [0-9-]+ close" "$1")" = 2 ]' _ "$T/d2c.out"
+wait "$UP_PID" 2>/dev/null
+check "d2: in-flight upload still completes → 201" test "$(st $T/d2up)" = 201
+wait_exit "$D2_PID" $DONE_EXIT_MAX_S; EXITED=$?
+check "d2: daemon exits" test "$EXITED" -eq 0
+check "d2: daemon exit status 0" test "${EXIT_RC:-99}" -eq 0
+check "d2: spool empty" spool_empty
+
+# ===========================================================================
+# D3 — three concurrent slow uploads all complete
+# ===========================================================================
+BASE="http://127.0.0.1:$P_D3"
+make_cfg "$T/d3.toml" d3 $P_D3 ""
+start_daemon "$T/d3.toml" "$BASE" d3; STARTED=$?
+check "d3: daemon starts" test "$STARTED" -eq 0
+D3_PID=$DPID
+TOK=$(login "$BASE" alice alicepass1)
+slow_upload "$BASE" "$TOK" "$T/m3.mov" "$T/d3a"; U1=$CURL_PID
+slow_upload "$BASE" "$TOK" "$T/m4.mov" "$T/d3b"; U2=$CURL_PID
+slow_upload "$BASE" "$TOK" "$T/m5.mov" "$T/d3c"; U3=$CURL_PID
+check "d3: precondition — bodies are arriving" spool_nonempty_wait
+sleep 0.8
+check "d3: precondition — all three uploads in flight at SIGTERM" bash -c 'kill -0 $1 && kill -0 $2 && kill -0 $3' _ "$U1" "$U2" "$U3"
+signal_and_wait_refused "$D3_PID" "$BASE"
+wait "$U1" 2>/dev/null; wait "$U2" 2>/dev/null; wait "$U3" 2>/dev/null
+check "d3: upload 1 → 201" test "$(st $T/d3a)" = 201
+check "d3: upload 2 → 201" test "$(st $T/d3b)" = 201
+check "d3: upload 3 → 201" test "$(st $T/d3c)" = 201
+wait_exit "$D3_PID" $DONE_EXIT_MAX_S; EXITED=$?
+check "d3: daemon exits" test "$EXITED" -eq 0
+check "d3: daemon exit status 0" test "${EXIT_RC:-99}" -eq 0
+check "d3: spool empty" spool_empty
+start_daemon "$T/d3.toml" "$BASE" d3b; STARTED=$?
+D3B_PID=$DPID
+TOK=$(login "$BASE" alice alicepass1)
+all3_downloadable() {
+  item_downloadable "$BASE" "$TOK" "$SHA3" "$T/m3.mov" && item_downloadable "$BASE" "$TOK" "$SHA4" "$T/m4.mov" \
+    && item_downloadable "$BASE" "$TOK" "$SHA5" "$T/m5.mov"
+}
+check "d3: all three items downloadable after restart" all3_downloadable
+kill -TERM "$D3B_PID"; wait_exit "$D3B_PID" 10 || true
+
+# ===========================================================================
+# D4 — an idle keep-alive connection does not delay exit
+# ===========================================================================
+BASE="http://127.0.0.1:$P_D4"
+make_cfg "$T/d4.toml" d4 $P_D4 ""
+start_daemon "$T/d4.toml" "$BASE" d4; STARTED=$?
+check "d4: daemon starts" test "$STARTED" -eq 0
+D4_PID=$DPID
+TOK=$(login "$BASE" alice alicepass1)
+start_client $P_D4 idle d4c "$TOK"
+check "d4: idle keep-alive connection established" wait_file "$T/d4c.ready" 10
+kill -TERM "$D4_PID"
+wait_exit "$D4_PID" 10; EXITED=$?
+check "d4: daemon exits with an idle connection open" test "$EXITED" -eq 0
+check "d4: exit within ${IDLE_EXIT_MAX_MS} ms of SIGTERM (was ${EXIT_MS:-?} ms)" test "${EXIT_MS:-99999}" -le $IDLE_EXIT_MAX_MS
+check "d4: exit status 0" test "${EXIT_RC:-99}" -eq 0
+check "d4: client still holding its connection (daemon was not waiting on it)" kill -0 "$CLIENT_PID"
+
+# ===========================================================================
+# D5 — stalled upload past drain_timeout_s = 2 → exit 3, spool removed
+# ===========================================================================
+BASE="http://127.0.0.1:$P_D5"
+make_cfg "$T/d5.toml" d5 $P_D5 "drain_timeout_s = 2"
+start_daemon "$T/d5.toml" "$BASE" d5; STARTED=$?
+check "d5: daemon starts" test "$STARTED" -eq 0
+D5_PID=$DPID
+TOK=$(login "$BASE" alice alicepass1)
+start_client $P_D5 stall d5c "$TOK"
+check "d5: stalled upload established" wait_file "$T/d5c.ready" 10
+check "d5: precondition — spool file exists for the stalled upload" spool_nonempty_wait
+kill -TERM "$D5_PID"
+wait_exit "$D5_PID" $TIMEOUT_EXIT_MAX_S; EXITED=$?
+check "d5: daemon exits within ${TIMEOUT_EXIT_MAX_S}s of SIGTERM (drain_timeout_s = 2)" test "$EXITED" -eq 0
+check "d5: forced exit status is 3" test "${EXIT_RC:-99}" -eq 3
+check "d5: did not exit before the timeout (>= 1500 ms; was ${EXIT_MS:-?} ms)" test "${EXIT_MS:-0}" -ge 1500
+check "d5: 'drain timeout' logged" grep -q 'drain timeout' "$T/d5.stderr"
+check "d5: spool removed" spool_empty
+
+# ===========================================================================
+# D6 — client aborts mid-body during the drain → prompt exit 0
+# ===========================================================================
+BASE="http://127.0.0.1:$P_D6"
+make_cfg "$T/d6.toml" d6 $P_D6 ""
+start_daemon "$T/d6.toml" "$BASE" d6; STARTED=$?
+check "d6: daemon starts" test "$STARTED" -eq 0
+D6_PID=$DPID
+TOK=$(login "$BASE" alice alicepass1)
+start_client $P_D6 abort d6c "$TOK"; ABORT_PID=$CLIENT_PID
+check "d6: partial upload established" wait_file "$T/d6c.ready" 10
+check "d6: precondition — spool file exists" spool_nonempty_wait
+kill -TERM "$D6_PID"
+sleep 1
+check "d6: daemon still draining while the client is connected (not yet exited)" kill -0 "$D6_PID"
+touch "$T/d6c.go"
+wait_exit "$D6_PID" 15; EXITED=$?
+check "d6: daemon exits after the client disconnects" test "$EXITED" -eq 0
+check "d6: exit within ${ABORT_EXIT_MAX_MS} ms of the abort (was ${EXIT_MS:-?} ms; drain_timeout_s is 30)" test "${EXIT_MS:-99999}" -le $ABORT_EXIT_MAX_MS
+check "d6: exit status 0" test "${EXIT_RC:-99}" -eq 0
+check "d6: no 'drain timeout' logged" bash -c '! grep -q "drain timeout" "$1"' _ "$T/d6.stderr"
+check "d6: spool removed" spool_empty
+
+# ===========================================================================
+# D7 — TLS: slow upload in flight at SIGTERM completes over HTTPS
+# ===========================================================================
+if [ "$HAVE_OPENSSL" = 1 ] && openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost \
+     -addext subjectAltName=DNS:localhost,IP:127.0.0.1 -keyout "$T/key.pem" -out "$T/cert.pem" >/dev/null 2>&1; then
+  chmod 0600 "$T/key.pem"
+  BASE="https://127.0.0.1:$P_D7"
+  CA=(--cacert "$T/cert.pem")
+  make_cfg "$T/d7.toml" d7 $P_D7 "tls = true
+tls_cert = \"$T/cert.pem\"
+tls_key = \"$T/key.pem\""
+  start_daemon "$T/d7.toml" "$BASE" d7; STARTED=$?
+  check "d7: TLS daemon starts" test "$STARTED" -eq 0
+  D7_PID=$DPID
+  TOK=$(login "$BASE" alice alicepass1)
+  check "d7: alice token over HTTPS" test -n "$TOK"
+  slow_upload "$BASE" "$TOK" "$T/m6.mov" "$T/d7up"; UP_PID=$CURL_PID
+  check "d7: precondition — body is arriving" spool_nonempty_wait
+  sleep 0.7
+  check "d7: precondition — upload still in flight at SIGTERM" kill -0 "$UP_PID"
+  signal_and_wait_refused "$D7_PID" "$BASE"; REF_RC=$?
+  check "d7: new TLS connection after SIGTERM fails" test "$REF_RC" -eq 0
+  wait "$UP_PID" 2>/dev/null; UP_RC=$?
+  check "d7: curl exits 0" test "$UP_RC" -eq 0
+  check "d7: in-flight HTTPS upload → 201" test "$(st $T/d7up)" = 201
+  check "d7: response carries Connection: close" test "$(hdr $T/d7up connection | tr 'A-Z' 'a-z')" = close
+  wait_exit "$D7_PID" $DONE_EXIT_MAX_S; EXITED=$?
+  check "d7: daemon exits" test "$EXITED" -eq 0
+  check "d7: daemon exit status 0" test "${EXIT_RC:-99}" -eq 0
+  check "d7: spool empty" spool_empty
+  start_daemon "$T/d7.toml" "$BASE" d7b; STARTED=$?
+  D7B_PID=$DPID
+  TOK=$(login "$BASE" alice alicepass1)
+  check "d7: uploaded file downloadable after restart" item_downloadable "$BASE" "$TOK" "$SHA6" "$T/m6.mov"
+  kill -TERM "$D7B_PID"; wait_exit "$D7B_PID" 10 || true
+  CA=()
+else
+  echo "SKIP: d7 (openssl missing or cert generation failed)"
+fi
+
+# ===========================================================================
+# D8 — SIGINT drains the same way
+# ===========================================================================
+BASE="http://127.0.0.1:$P_D8"
+make_cfg "$T/d8.toml" d8 $P_D8 ""
+start_daemon "$T/d8.toml" "$BASE" d8; STARTED=$?
+check "d8: daemon starts" test "$STARTED" -eq 0
+D8_PID=$DPID
+TOK=$(login "$BASE" alice alicepass1)
+slow_upload "$BASE" "$TOK" "$T/m7.mov" "$T/d8up"; UP_PID=$CURL_PID
+check "d8: precondition — body is arriving" spool_nonempty_wait
+sleep 0.7
+check "d8: precondition — upload still in flight at SIGINT" kill -0 "$UP_PID"
+signal_and_wait_refused "$D8_PID" "$BASE" INT; REF_RC=$?
+check "d8: new connection after SIGINT fails" test "$REF_RC" -eq 0
+wait "$UP_PID" 2>/dev/null
+check "d8: in-flight upload → 201" test "$(st $T/d8up)" = 201
+wait_exit "$D8_PID" $DONE_EXIT_MAX_S; EXITED=$?
+check "d8: daemon exits" test "$EXITED" -eq 0
+check "d8: daemon exit status 0" test "${EXIT_RC:-99}" -eq 0
+check "d8: spool empty" spool_empty
+
+echo "----"
+echo "drain: $PASS passed, $FAIL failed"
+[ "$FAIL" -eq 0 ]

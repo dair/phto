@@ -55,7 +55,7 @@ Build output is under `build/` (see `CMakePresets.json`). The relevant executabl
 | `trusted_proxies` | array of strings | `[]` | IPv4/IPv6 addresses or CIDRs of reverse proxies whose `X-Forwarded-For` is trusted. Empty means the header is ignored. An invalid entry is a startup error (exit 2). See [Reverse proxy](#reverse-proxy). |
 | `access_log` | boolean | `true` | One log line per request on stderr. See [Access log](#access-log). |
 | `access_log_format` | string | `"text"` | `"text"` (eight-field line) or `"json"` (one JSON object per line). Any other value is a startup error (exit 2). Only matters when `access_log = true`. See [Access log](#access-log). |
-| `drain_timeout_s` | integer | `30` | Seconds to wait for running requests on `SIGINT`/`SIGTERM` before forcing exit `3`. Range 1..3600. |
+| `drain_timeout_s` | integer | `30` | Seconds to wait for in-flight requests (including uploads still sending their body) on `SIGINT`/`SIGTERM` before forcing exit `3`. Also sent as `Retry-After` on the `503` answers during the drain. Range 1..3600. See [Running imagerd](#running-imagerd). |
 
 ### `[auth]`
 
@@ -164,9 +164,21 @@ curl http://127.0.0.1:8443/health
 # {"status":"ok"}
 ```
 
-**Signals.** `SIGINT` and `SIGTERM` are blocked in every thread and consumed by one watcher thread via `sigwait()`, so no code runs in signal-handler context. On a signal the daemon prints `imagerd: signal N, draining (up to 30s)` (the number is `[server].drain_timeout_s`) and calls Crow's `stop()`: the listener stops accepting and no further requests are read. A request whose handler has already started finishes (Crow writes the response, including streamed downloads, synchronously inside that handler, and `run()` joins its workers), so in-flight downloads, and uploads whose body has been fully received, complete. The wait is bounded by `[server].drain_timeout_s` (default 30; 1..3600); if a request is still running after that (for example a client that stopped reading a download), the daemon prints `imagerd: drain timeout, forcing exit` and exits `3`. Otherwise the facade is destroyed (closing the databases), it prints `imagerd: shutdown complete` and exits `0`. Idle keep-alive connections and requests not yet fully received are dropped (an upload whose body is still arriving at SIGTERM is cut off, the client gets no response). There is no reload on `SIGHUP`; restart for config changes. The login throttle counters are in memory and reset on restart.
+**Signals.** `SIGINT` and `SIGTERM` are blocked in every thread and consumed by one watcher thread via `sigwait()`, so no code runs in signal-handler context. On a signal the daemon prints `imagerd: signal N, draining (up to 30s)` (the number is `[server].drain_timeout_s`), closes the listening socket (new connections are refused) and keeps serving what is already running:
 
-**Exit codes:** `0` clean shutdown, `1` wrong argument count, `2` startup error (config, secret, TLS, database open, bind), `3` drain timeout on shutdown.
+- A request is in flight from the moment its headers are complete. That includes an upload whose body is still arriving. In-flight requests, including streamed downloads and slow uploads, finish normally; their responses carry `Connection: close`, so keep-alive connections are closed after the response.
+- A request whose headers complete after the signal (for example on an existing keep-alive connection) is answered `503 ServiceUnavailable` with `Retry-After: <drain_timeout_s>` and `Connection: close`, without its body being read. `GET /health` also returns `503` during the drain, so a load balancer stops routing to the instance.
+- When nothing is in flight, the daemon stops, destroys the facade (closing the databases), prints `imagerd: shutdown complete` and exits `0`. Idle keep-alive connections do not delay this; they are dropped.
+- If requests are still in flight when `[server].drain_timeout_s` (default 30; 1..3600) expires (a client that stopped reading a download or stalled mid-upload), the daemon prints `imagerd: drain timeout, forcing exit`, removes the upload spool files and exits `3`. A client that disconnects mid-upload stops counting as in flight at once.
+- An upload whose client stops sending is dropped by Crow's per-connection timeout, so the drain usually still ends with exit `0`. Exit `3` happens only when `drain_timeout_s` is shorter than that timeout or a request is genuinely still running.
+- TLS behaves the same way.
+- The drain-time `503` answers are access-logged and counted as 5xx in `GET /metrics` and `GET /stats` (no latency sample), so a burst of 503s around a restart is expected.
+
+There is no reload on `SIGHUP`; restart for config changes. The login throttle counters are in memory and reset on restart.
+
+**systemd stop timeout.** systemd sends `SIGKILL` after `TimeoutStopSec` (default 90 s on most distributions, but often overridden). Set `TimeoutStopSec` to at least `drain_timeout_s` plus a margin (for example `drain_timeout_s + 10`), otherwise systemd can kill the daemon before it finishes draining or before it logs the drain timeout.
+
+**Exit codes:** `0` clean shutdown, `1` wrong argument count, `2` startup error (config, secret, TLS, database open, bind), `3` requests were still in flight when `drain_timeout_s` expired on shutdown (a drain that finishes in time exits `0`).
 
 Example systemd unit:
 
@@ -179,6 +191,8 @@ After=network.target
 User=imager
 ExecStart=/usr/local/bin/imagerd /etc/imager/imager.toml
 Restart=on-failure
+# At least drain_timeout_s (default 30) plus a margin
+TimeoutStopSec=40
 # Uploads are spooled to the temp dir; give it room (see Large uploads)
 PrivateTmp=false
 
@@ -279,7 +293,7 @@ Stock Crow buffers the whole request body before any handler runs. `imagerd` bui
   | AAE | negligible |
 
   Apart from the HEIC row, these figures are estimates from reading the code, not measurements. Measured runs ([plan 0018 log](../logs/memory.md)): 8 MOV files (718 MB total) peaked at 75 MiB RSS; JPEG/PNG/MOV imports plateau at about 88 MiB RSS at `--jobs 1` and 136 MiB at 8 jobs; NEF at 83-145 MiB at `--jobs 1` and 231 MiB at 8; large streamed JPEGs (up to 9 MB) peaked at about 120 MiB at 8 jobs. Per concurrent upload, budget about `12 MB + the format's decoder memory` (the 12 MB assumes two targets; for streamed files use `4 MB x number of targets` instead, and 8 MB for files that fit in memory). Peak server memory is that times the number of uploads running at once, which `threads` bounds, plus the base process. Two format limits follow from this: an `.aae` sidecar above 8 MB is rejected with `TooLarge` even if `[file_size_limits]` allows more, and a format without a stream validator is rejected with `UnsupportedFormat` above 8 MB. Rejected requests (413, 401) close the connection.
-- Uploads still arriving at shutdown are cut off and their temp files removed.
+- Uploads still arriving at shutdown are allowed to finish within `drain_timeout_s`. A large upload that cannot finish in time is cut off (exit `3`) and its temp file removed, so size `drain_timeout_s` for your slowest expected upload. See [Signals](#running-imagerd).
 - Downloads do not buffer the file: full responses are streamed in 16 KiB chunks. Range responses buffer up to 8 MiB each.
 
 A reverse proxy limit (`client_max_body_size`, `request_body max_size`) is still worthwhile, but is no longer needed to protect RAM from a declared oversized body.

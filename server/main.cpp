@@ -138,9 +138,10 @@ int main(int argc, char* argv[]) {
   }
 
   // --- Shutdown watcher ---
-  // Crow's stop() halts the io_contexts: nothing new is accepted or read, while a handler that has already
-  // started (Crow writes its response, including streamed static files, synchronously inside that handler)
-  // runs to completion because run() joins its worker threads. The watcher bounds that wait.
+  // Graceful drain: on the signal the listener is closed (beginDrain) but the io_contexts keep running, so
+  // requests already in flight (including uploads still sending their body) finish; new requests get 503. Once
+  // none is in flight, Crow's stop() halts the io_contexts (idle keep-alive connections are simply dropped) and
+  // run() returns. drain_timeout_s bounds the whole thing; past it the process is force-exited (code 3).
   std::mutex mu;
   std::condition_variable cv;
   bool stopped = false; // guarded by mu: app.run() has returned
@@ -154,10 +155,14 @@ int main(int argc, char* argv[]) {
       }
     }
     const std::chrono::seconds drainTimeout{cfg.server.drainTimeoutSeconds};
+    const auto deadline = std::chrono::steady_clock::now() + drainTimeout;
     std::cerr << "imagerd: signal " << sig << ", draining (up to " << drainTimeout.count() << "s)\n";
-    app.stop();
+    app.beginDrain();
+    if (app.waitDrained(deadline)) {
+      app.stop();
+    }
     std::unique_lock lock(mu);
-    if (!cv.wait_for(lock, drainTimeout, [&] { return stopped; })) {
+    if (!cv.wait_until(lock, deadline, [&] { return stopped; })) {
       std::cerr << "imagerd: drain timeout, forcing exit\n";
       server::removeAllSpools(); // destructors will not run: unlink in-flight upload spool files
       std::_Exit(3);

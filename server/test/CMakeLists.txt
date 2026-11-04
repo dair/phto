@@ -381,6 +381,28 @@ add_test(
 
 set_tests_properties(server_loose_ends_test PROPERTIES TIMEOUT 300)
 
+# ---- server_drain_test — graceful shutdown drain: in-flight uploads finish, late requests 503, exit 0/3 (ports 19700–19719) ----
+
+configure_file(
+    "${CMAKE_CURRENT_SOURCE_DIR}/test_drain.sh.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/test_drain.sh"
+    @ONLY
+)
+
+file(CHMOD "${CMAKE_CURRENT_BINARY_DIR}/test_drain.sh"
+    PERMISSIONS
+        OWNER_READ OWNER_WRITE OWNER_EXECUTE
+        GROUP_READ GROUP_EXECUTE
+        WORLD_READ WORLD_EXECUTE
+)
+
+add_test(
+    NAME server_drain_test
+    COMMAND bash "${CMAKE_CURRENT_BINARY_DIR}/test_drain.sh"
+)
+
+set_tests_properties(server_drain_test PROPERTIES TIMEOUT 240 SKIP_RETURN_CODE 77)
+
 # ---- server_streaming_mem_test — bounded ingest memory in imagerd for a 200 MB upload (ports 19620–19639) ----
 
 configure_file(

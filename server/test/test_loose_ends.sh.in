@@ -282,7 +282,7 @@ python3 -I "$T/raw.py" $P_MAIN abort "$TOK" >/dev/null
 check "l1: spool empty after client abort mid-body" spool_empty
 check "l1: daemon still healthy after abort" test "$(wait_ready $P_MAIN)" = 200
 
-# shutdown cut-off with a stalled upload
+# shutdown with a stalled upload (in flight → drained until drain_timeout_s → forced exit 3)
 python3 -I "$T/raw.py" $P_MAIN hold "$TOK" "$T/hold.flag" &
 HOLD_PID=$!; PIDS+=("$HOLD_PID")
 for _ in $(seq 1 50); do [ -e "$T/hold.flag" ] && break; sleep 0.1; done
@@ -290,7 +290,9 @@ kill -TERM "$MAIN_PID"
 wait_exit "$MAIN_PID" 40; MAIN_EXITED=$?
 kill "$HOLD_PID" 2>/dev/null || true
 check "l1: daemon exits on SIGTERM with a stalled upload" test "$MAIN_EXITED" -eq 0
-check "l1: exit code 0 or 3 after cut-off" bash -c '[ "$1" = 0 ] || [ "$1" = 3 ]' _ "${EXIT_RC:-99}"
+# 0 when the connection idle timeout drops the stalled upload first, 3 when drain_timeout_s hits first
+# (the deterministic exit-3 case is server_drain_test D5).
+check "l1: exit code 0 or 3 for a stalled in-flight upload" bash -c '[ "$1" = 0 ] || [ "$1" = 3 ]' _ "${EXIT_RC:-99}"
 check "l1: spool empty after shutdown cut-off" spool_empty
 
 # ===========================================================================

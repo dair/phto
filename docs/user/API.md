@@ -68,6 +68,7 @@ Every error produced by a handler or the auth/size middleware is:
 | 415 | `UnsupportedFormat` | Upload extension/format not supported |
 | 429 | `TooManyRequests` | Login / password-change throttle (with `Retry-After`) |
 | 500 | `Internal` | Storage, database, or config error; unexpected exception |
+| 503 | `ServiceUnavailable` | Server is shutting down (draining) and the request started after the signal; sent with `Retry-After: <drain_timeout_s>` and `Connection: close`. Applies to every route including `GET /health` |
 
 Facade `ErrorCode` mapping (`server/Json.cpp:19`): `BrokenFile`->400/`BrokenFile`, `DuplicateFile`->409/`Conflict`, `UnsupportedFormat`->415, `FileNotFound`->404/`NotFound`, `StorageError`/`DatabaseError`/`ConfigError`->500/`Internal`, `AmbiguousSidecar`->409/`Conflict`, `TooLarge`->413.
 
@@ -113,6 +114,8 @@ Added to every response by the middleware (`server/AuthMiddleware.h:60`):
 Auth: none. Liveness probe.
 
 `200` `{"status":"ok"}`
+
+`503` (error envelope, code `ServiceUnavailable`) while the server is draining for shutdown, so load balancers stop routing to it. See [Running imagerd](DEPLOYMENT.md#running-imagerd).
 
 ### GET /stats
 

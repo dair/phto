@@ -21,7 +21,7 @@ Files: `server/test/test_fixups.sh.in` (ctest `server_fixups_test`, ports 19590�
 | Short JWT secret | exit 2, "JWT secret must be >= 32 bytes", NOT the "no JWT secret" message | 5 |
 | Idle SIGTERM | exits within 10 s, status 0, "shutdown complete" | 6 |
 | Drain: slow download | 6 MB item at `--limit-rate 1500k`, SIGTERM mid-transfer (preconditions: still running, partial bytes); new connection refused; curl rc 0, 200, full size, correct sha256; daemon exit 0 in bound; "draining (up to 30s)" logged, no "drain timeout" | 6 |
-| Drain: slow upload (documented behaviour) | mid-body upload is cut off (not 201), daemon exits 0 promptly, nothing persisted (item → 404 after restart), new connection refused | 6 |
+| Drain: slow upload | upload in flight at SIGTERM (body still arriving) completes: 201 and the item persists (200 after restart); new connection refused; daemon exits 0 (full coverage in [drain.md](drain.md)) | 6 |
 | Drain: stalled half-sent request | daemon still exits within 30 s + slack, status 0 or 3 | 6 |
 | `/auth/password` throttle | first 4 wrong → 401; 5th 401/429; next → 429 + `Retry-After` (positive int) + JSON error body; correct oldPassword during lockout → 429 and password unchanged; other user unaffected; 7 consecutive correct changes → 204 (success not penalised); wrong < threshold then correct → 204; 400 (short newPassword) not counted; counters shared with login (alice login → 429); unauthenticated → 401 | 7 |
 
