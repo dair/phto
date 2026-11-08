@@ -157,7 +157,7 @@ find /photos/vacation -type f | imagestore --config ~/.imagestore.toml
 ls /photos/vacation | imagestore --config ~/.imagestore.toml
 ```
 
-If an `.aae` file arrives before its parent image, it is stored as an orphan. When the parent image is imported later, the orphan sidecar is automatically relocated to use the parent's hash as its storage filename. See [Storage and Data Model: AAE Sidecars](storage.md#aae-sidecars) for details.
+If an `.aae` file arrives before its parent image, it is stored as an orphan. When the parent image is imported later, the orphan sidecar is automatically renamed to `<parentHash>_<aaeHash>.aae`. See [Storage and Data Model: AAE Sidecars](storage.md#aae-sidecars) for details.
 
 ## Large Collections: Best Practices
 

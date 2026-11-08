@@ -356,7 +356,7 @@ Errors: `400` (id format), `401`, `404 NotFound` (unknown item, or file missing 
 
 ### DELETE /items/{id}
 
-Auth: Bearer (any user, not admin-only). Deletes the item from all targets and cascades to its AAE sidecar. `204`. Errors: `400`, `401`, `404 NotFound`, `500`.
+Auth: Bearer (any user, not admin-only). Deletes the item from all targets and cascades to its AAE sidecars (all of them). Deleting an AAE item directly removes only that AAE. `204`. Errors: `400`, `401`, `404 NotFound`, `500`.
 
 ### GET /items/{id}/tags
 

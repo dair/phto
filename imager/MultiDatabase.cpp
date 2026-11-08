@@ -283,6 +283,10 @@ std::vector<db::Database::CompanionInfo> MultiDatabase::getCompanionsForParent(c
   return m_dbs[0]->getCompanionsForParent(parentId);
 }
 
+uint64_t MultiDatabase::countCompanionsByStorageId(const std::string& storageId, const std::string& excludeFileId) {
+  return m_dbs[0]->countCompanionsByStorageId(storageId, excludeFileId);
+}
+
 // ---------------------------------------------------------------------------
 // Read operations (first DB only)
 // ---------------------------------------------------------------------------

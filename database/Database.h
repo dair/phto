@@ -99,6 +99,10 @@ public:
   /// Get all companions of a parent file.
   std::vector<CompanionInfo> getCompanionsForParent(const std::string& parentId);
 
+  /// Number of companion rows other than @p excludeFileId that use @p storageId.
+  /// Non-zero means the stored file is shared and must not be removed.
+  uint64_t countCompanionsByStorageId(const std::string& storageId, const std::string& excludeFileId);
+
   // ---- Tag operations -------------------------------------------------
 
   /// Create a new tag.  Throws ConstraintViolation if name exists.

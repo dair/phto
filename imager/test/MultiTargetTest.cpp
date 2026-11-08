@@ -341,10 +341,11 @@ public:
       return; // skip if AAE storage fails
     }
 
-    // The AAE storage file is named after the parent's hash (not the AAE's own hash).
+    // The AAE storage file is `<parentHash>_<aaeHash>.aae` in the parent's shard directory.
     const std::string shard = jpgHash.substr(0, 2);
-    fs::path aaeInRoot1 = m_root1 / shard / (jpgHash + ".aae");
-    fs::path aaeInRoot2 = m_root2 / shard / (jpgHash + ".aae");
+    const std::string stem = jpgHash + "_" + r2.id;
+    fs::path aaeInRoot1 = m_root1 / shard / (stem + ".aae");
+    fs::path aaeInRoot2 = m_root2 / shard / (stem + ".aae");
 
     CPPUNIT_ASSERT_MESSAGE("AAE should be stored in root1 under parent hash", fs::exists(aaeInRoot1));
     CPPUNIT_ASSERT_MESSAGE("AAE should be stored in root2 under parent hash", fs::exists(aaeInRoot2));

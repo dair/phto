@@ -207,7 +207,7 @@ Rollback is best-effort in the sense that the compensation operations (deleting 
 
 ## AAE Sidecar Integration
 
-AAE sidecar handling is integrated into `Imager::Impl`. The sidecar detection, parent lookup, orphan storage, relocation logic, and cascade delete are all implemented in `Imager.cpp` using the `original_name` and `file_companion` tables in `MultiDatabase`. See [Storage and Data Model](storage.md#aae-sidecars) for a complete description.
+AAE sidecar handling is integrated into `Imager::Impl`. The sidecar detection, parent lookup, orphan storage, relocation logic, and cascade delete are all implemented in `Imager.cpp` using the `original_name` and `file_companion` tables in `MultiDatabase`. Paired sidecars are stored as `<parentHash>_<aaeHash>.aae`, so several AAEs per parent coexist; `storage_id` in `file_companion` is the single source of the on-disk name, which keeps sidecars stored under the legacy `<parentHash>.aae` name readable. See [Storage and Data Model](storage.md#aae-sidecars) for a complete description.
 
 ---
 

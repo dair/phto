@@ -347,6 +347,8 @@ If you imported with bare filenames and have orphan AAE files, you would need to
 
 **Resolution:** If you want to keep the edit metadata, export the AAE file first using `getImageData(aae_id)` before deleting the parent.
 
+A sidecar can also be deleted on its own with `deleteImage(aae_id)`; that removes only that AAE's stored file and leaves the parent and its other AAEs in place.
+
 ---
 
 ## Recovering from a Crashed Import

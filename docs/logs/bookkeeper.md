@@ -135,3 +135,15 @@
 - **Task**: Final count (45, new `server_drain_test`), fixups.md row, stall/timeout note, 503 accounting line.
 - **Outcome**: CLAUDE.md, docs/analysis/ANALYSIS.md, docs/user/getting-started.md (44 -> 45), docs/testing/fixups.md slow-upload row, DEPLOYMENT.md Signals list (503 accounting, client-stall note).
 - **Next Step**: getting-started.md sample ctest output still shows "out of 42" (pre-existing mismatch, not changed).
+
+## [2026-11-08 12:00] — AAE sidecar naming `<parentHash>_<aaeHash>`
+- **Agent**: bookkeeper
+- **Task**: Document the fix for AAE sidecar collision (several AAEs per parent kept, unique names, legacy compat).
+- **Outcome**: Edited docs/plan/0010.AAE.md (status + dated amendment), CLAUDE.md (Sidecar files), README.md, docs/user/{storage,formats,architecture,API,api-reference,troubleshooting,imagestore-cli,DEPLOYMENT}.md, docs/analysis/ANALYSIS.md. Verified against imager/Imager.cpp (sidecarStorageId, deleteSidecarFileIfUnshared, orphan relocation). No CHANGELOG per instruction.
+- **Next Step**: Test count in CLAUDE.md (45) and getting-started.md awaits the final number from team-lead (ae-dev reports 46).
+
+## [2026-11-08 13:00] — Test count 46
+- **Agent**: bookkeeper
+- **Task**: Update test count after AAE sidecar fix.
+- **Outcome**: CLAUDE.md, docs/analysis/ANALYSIS.md, docs/user/getting-started.md: 45 -> 46; added `server_aae_sidecars_test`.
+- **Next Step**: none.

@@ -492,3 +492,25 @@ add_test(
 )
 
 set_tests_properties(server_heic_test PROPERTIES TIMEOUT 120)
+
+# ---- server_aae_sidecars_test — AAE sidecar collision fix, end to end (shell script) ----
+
+configure_file(
+    "${CMAKE_CURRENT_SOURCE_DIR}/test_aae_sidecars.sh.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/test_aae_sidecars.sh"
+    @ONLY
+)
+
+file(CHMOD "${CMAKE_CURRENT_BINARY_DIR}/test_aae_sidecars.sh"
+    PERMISSIONS
+        OWNER_READ OWNER_WRITE OWNER_EXECUTE
+        GROUP_READ GROUP_EXECUTE
+        WORLD_READ WORLD_EXECUTE
+)
+
+add_test(
+    NAME server_aae_sidecars_test
+    COMMAND bash "${CMAKE_CURRENT_BINARY_DIR}/test_aae_sidecars.sh"
+)
+
+set_tests_properties(server_aae_sidecars_test PROPERTIES TIMEOUT 120)

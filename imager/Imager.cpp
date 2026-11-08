@@ -145,6 +145,27 @@ struct Imager::Impl {
   /// Returns Ok, FileNotFound, DatabaseError, or StorageError.
   ErrorCode deleteByIdLocked(const std::string& id);
 
+  /// Storage id (file-name stem) for a sidecar paired with a parent.
+  ///
+  /// A parent may own several sidecars (e.g. a photo re-edited and re-imported gives a second,
+  /// different AAE). Naming every sidecar `<parentId>` made them overwrite each other, so a paired
+  /// sidecar is stored as `<parentId>_<sidecarId>`: the parent-hash prefix (and therefore the
+  /// parent's shard directory) is kept, and the sidecar's own content hash makes the name unique.
+  /// `_` rather than `.` because the storage layer appends `.<ext>`.
+  ///
+  /// Backward compatibility: file_companion.storage_id is persisted per row and every read/delete
+  /// path uses it, so rows written by older versions (storage_id == `<parentId>`) keep working
+  /// unchanged; no migration. Orphans are still stored under their own id and renamed to this
+  /// form when the parent arrives.
+  static std::string sidecarStorageId(const std::string& parentId, const std::string& sidecarId) {
+    return parentId + "_" + sidecarId;
+  }
+
+  /// Remove a sidecar's stored file unless another companion row still uses the same storage id
+  /// (legacy shared `<parentId>` files). MUST be called with writeMutex held, after the row for
+  /// `fileId` has been handled.
+  void deleteSidecarFileIfUnshared(const std::string& fileId, const std::string& storageId, const std::string& ext);
+
   static bool isVideoExtension(const std::string& /* ext */) {
     return false; // All previously extension-only formats now have validators
   }
@@ -403,8 +424,8 @@ AddResult Imager::Impl::addImageImpl(const Blob& blob, const std::string& filena
       parentId = std::nullopt;
     } else if (nonSidecarParents.size() == 1) {
       // Scenario A: exactly one parent
-      storageId = nonSidecarParents[0].id;
       parentId = nonSidecarParents[0].id;
+      storageId = sidecarStorageId(*parentId, id);
     } else {
       // Multiple candidates — try to disambiguate: prefer image over video
       std::vector<db::File> imageParents;
@@ -414,8 +435,8 @@ AddResult Imager::Impl::addImageImpl(const Blob& blob, const std::string& filena
         }
       }
       if (imageParents.size() == 1) {
-        storageId = imageParents[0].id;
         parentId = imageParents[0].id;
+        storageId = sidecarStorageId(*parentId, id);
       } else {
         // Still ambiguous — reject
         metrics.images_failed.add(1);
@@ -449,8 +470,17 @@ AddResult Imager::Impl::addImageImpl(const Blob& blob, const std::string& filena
       dbs.addFile(id, bareName, blob.size(), ext);
     } catch (const db::DatabaseException& e) {
       if (e.code() == db::DatabaseErrorCode::ConstraintViolation) {
-        // Clean up storage — already written with storageId
-        coro::blockOn(pool, storage.deleteFileAsync(storageId, ext));
+        // Another writer inserted this id between our dedup check and insert. The stored file
+        // name derives from the id, so it most likely belongs to that row: never delete it.
+        // Only remove it if that row demonstrably uses a different storage id (our file is stray).
+        try {
+          auto existing = dbs.getCompanion(id);
+          if (existing && existing->storageId != storageId) {
+            deleteSidecarFileIfUnshared(id, storageId, ext);
+          }
+        } catch (const db::DatabaseException&) {
+          // Leaking a file is preferable to deleting one another row owns.
+        }
         return {ErrorCode::DuplicateFile, id, "Duplicate file: " + id};
       }
       coro::blockOn(pool, storage.deleteFileAsync(storageId, ext));
@@ -546,15 +576,17 @@ AddResult Imager::Impl::addImageImpl(const Blob& blob, const std::string& filena
       if (!sidecarFile) {
         continue;
       }
-      // Relocate sidecar file on disk: old storage path -> new storage path
+      // Relocate sidecar file on disk: old storage path -> `<parentId>_<sidecarId>` (unique per
+      // sidecar, so several orphans for one parent cannot overwrite each other)
+      const std::string newStorageId = sidecarStorageId(id, orphan.fileId);
       try {
-        coro::blockOn(pool, storage.relocateFileAsync(orphan.storageId, id, sidecarFile->ext));
+        coro::blockOn(pool, storage.relocateFileAsync(orphan.storageId, newStorageId, sidecarFile->ext));
       } catch (const std::exception&) {
         continue; // Best-effort relocation; don't fail parent add
       }
       // Update companion record to point to this parent
       try {
-        dbs.updateCompanionParent(orphan.fileId, id, id);
+        dbs.updateCompanionParent(orphan.fileId, id, newStorageId);
       } catch (const db::DatabaseException&) {
         // Best-effort
       }
@@ -862,13 +894,14 @@ AddResult Imager::Impl::addFileLarge(
       if (!sidecarFile) {
         continue;
       }
+      const std::string newStorageId = sidecarStorageId(id, orphan.fileId);
       try {
-        coro::blockOn(pool, storage.relocateFileAsync(orphan.storageId, id, sidecarFile->ext));
+        coro::blockOn(pool, storage.relocateFileAsync(orphan.storageId, newStorageId, sidecarFile->ext));
       } catch (const std::exception&) {
         continue;
       }
       try {
-        dbs.updateCompanionParent(orphan.fileId, id, id);
+        dbs.updateCompanionParent(orphan.fileId, id, newStorageId);
       } catch (const db::DatabaseException&) {
         // Best-effort
       }
@@ -1179,6 +1212,19 @@ Imager::ImageList Imager::getUntaggedImagesChecked(uint32_t offset, uint32_t lim
 // Impl::deleteByIdLocked — core delete logic (writeMutex must be held)
 // ---------------------------------------------------------------------------
 
+void Imager::Impl::deleteSidecarFileIfUnshared(
+  const std::string& fileId, const std::string& storageId, const std::string& ext
+) {
+  try {
+    if (dbs.countCompanionsByStorageId(storageId, fileId) != 0) {
+      return; // another row still owns this stored file
+    }
+  } catch (const db::DatabaseException&) {
+    return; // cannot prove it is unshared: leak the file rather than risk deleting an owned one
+  }
+  coro::blockOn(pool, storage.deleteFileAsync(storageId, ext));
+}
+
 ErrorCode Imager::Impl::deleteByIdLocked(const std::string& id) {
   std::optional<db::File> file;
   try {
@@ -1211,8 +1257,17 @@ ErrorCode Imager::Impl::deleteByIdLocked(const std::string& id) {
       } catch (const db::DatabaseException&) {
         // Best-effort
       }
-      coro::blockOn(pool, storage.deleteFileAsync(comp.storageId, sidecarFile->ext));
+      deleteSidecarFileIfUnshared(comp.fileId, comp.storageId, sidecarFile->ext);
     }
+  }
+
+  // A sidecar's stored file is named by its companion storage id, which differs from `id`
+  // for paired sidecars; look it up before the row (and its companion record) is deleted.
+  std::optional<db::Database::CompanionInfo> ownCompanion;
+  try {
+    ownCompanion = dbs.getCompanion(id);
+  } catch (const db::DatabaseException&) {
+    // Falls back to the file's own id below
   }
 
   try {
@@ -1225,7 +1280,11 @@ ErrorCode Imager::Impl::deleteByIdLocked(const std::string& id) {
   }
 
   // Storage cleanup in parallel (best-effort)
-  coro::blockOn(pool, storage.deleteFileAsync(id, ext));
+  if (ownCompanion) {
+    deleteSidecarFileIfUnshared(id, ownCompanion->storageId, ext);
+  } else {
+    coro::blockOn(pool, storage.deleteFileAsync(id, ext));
+  }
   return ErrorCode::Ok;
 }
 

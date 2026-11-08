@@ -218,3 +218,9 @@
 - **Task**: Write `server_drain_test` for the new SIGTERM drain behaviour; update tests asserting the old cut-off.
 - **Outcome**: `server/test/test_drain.sh.in` (85 checks, ports 19700–19707) registered in CMake; fixups drain-ul assertions flipped to 201/persisted; loose_ends l1 comment/check clarified. Suite 45/45 green twice on clang, once on g++. `docs/testing/drain.md` written.
 - **Next Step**: Optionally add drain 503 access-log/metrics checks and a TLS late-request case.
+
+## [2026-11-08 12:00] - AAE sidecar collision tests
+- **Agent**: ae-test
+- **Task**: Write tests for the AAE sidecar collision fix (keep-all semantics, `<parentId>_<aaeId>.aae`, legacy compat).
+- **Outcome**: `AaeSidecarIntegrityTest.cpp` (16 cases, naming-independent integrity helper) and `server_aae_sidecars_test` (32 checks, port 19720). Failed on old code (12 imager_tests, 7 server checks), pass with the fix. 46/46 on clang x2 and g++ x1. See docs/testing/aae-sidecars.md.
+- **Next Step**: None.

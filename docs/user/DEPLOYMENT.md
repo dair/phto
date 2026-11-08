@@ -321,6 +321,7 @@ Each `[[targets]]` entry is a full replica: files are written to every root and 
 - Back up each target root and database. For the SQLite files, stop `imagerd` or use `sqlite3 <db> ".backup <dest>"`; do not copy a live database file with `cp`.
 - Keep the config file and JWT secret out of the media backups or encrypt them.
 - If a target is lost, restore the files and database for that target from a good replica before starting `imagerd`; targets are expected to be identical. See [Storage and Data Model](storage.md).
+- Run only one writer per set of targets. `imagestore` and `imagerd` pointed at the same `[[targets]]` at the same time is not a supported setup: the write lock that serializes ingest and delete is in-process, so two processes bypass it. Sidecar handling is hardened (a process never deletes a stored AAE file that another database row still references), but concurrent writers can still leave targets inconsistent. Stop `imagerd` before a bulk `imagestore` import, or import through the API.
 
 ## Logging
 

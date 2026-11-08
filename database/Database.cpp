@@ -131,6 +131,8 @@ static constexpr std::string_view SQL_UPDATE_COMPANION_PARENT =
   "UPDATE file_companion SET parent_id = ?, storage_id = ? WHERE file_id = ?";
 static constexpr std::string_view SQL_SELECT_COMPANIONS_FOR_PARENT =
   "SELECT file_id, parent_id, storage_id FROM file_companion WHERE parent_id = ?";
+static constexpr std::string_view SQL_COUNT_COMPANIONS_BY_STORAGE_ID =
+  "SELECT COUNT(*) FROM file_companion WHERE storage_id = ? AND file_id <> ?";
 
 // ---------------------------------------------------------------------------
 // Impl
@@ -641,6 +643,18 @@ std::vector<Database::CompanionInfo> Database::getCompanionsForParent(const std:
     result.push_back(std::move(info));
   }
   return result;
+}
+
+uint64_t Database::countCompanionsByStorageId(const std::string& storageId, const std::string& excludeFileId) {
+  auto t = m_impl->readTimer();
+  std::shared_lock lock(m_impl->mutex);
+  auto stmt = m_impl->prepare(SQL_COUNT_COMPANIONS_BY_STORAGE_ID);
+  sqlite3_bind_text(stmt.get(), 1, storageId.c_str(), -1, SQLITE_STATIC);
+  sqlite3_bind_text(stmt.get(), 2, excludeFileId.c_str(), -1, SQLITE_STATIC);
+  if (m_impl->stepRow(stmt.get())) {
+    return static_cast<uint64_t>(sqlite3_column_int64(stmt.get(), 0));
+  }
+  return 0;
 }
 
 std::vector<File> Database::getFilesByTags(const std::vector<std::string>& tagNames, std::optional<Pagination> page) {

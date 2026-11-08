@@ -78,6 +78,8 @@ public:
 
   std::vector<db::Database::CompanionInfo> getCompanionsForParent(const std::string& parentId);
 
+  uint64_t countCompanionsByStorageId(const std::string& storageId, const std::string& excludeFileId);
+
   // --- Read operations (from first DB only) ---
 
   std::optional<db::File> getFile(const std::string& id);

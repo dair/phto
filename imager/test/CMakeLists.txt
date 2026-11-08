@@ -27,7 +27,7 @@ find_package(SQLite3 REQUIRED)
 
 find_package(PNG REQUIRED)
 
-add_executable(imager_tests ImagerTest.cpp MultiTargetTest.cpp LargeFileTest.cpp StreamingEquivalenceTest.cpp StreamValidatorEquivalenceTest.cpp HeicTruncationTest.cpp DuplicateIdTest.cpp)
+add_executable(imager_tests ImagerTest.cpp MultiTargetTest.cpp LargeFileTest.cpp StreamingEquivalenceTest.cpp StreamValidatorEquivalenceTest.cpp HeicTruncationTest.cpp DuplicateIdTest.cpp AaeSidecarIntegrityTest.cpp)
 
 target_include_directories(imager_tests
     PRIVATE ${CPPUNIT_INCLUDE_DIRS}

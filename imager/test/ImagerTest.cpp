@@ -1559,7 +1559,7 @@ public:
 
     // The filename part must be prefixed with the parent's hash (not the AAE's own hash).
     const std::string stem = aePath->stem().string();
-    CPPUNIT_ASSERT_EQUAL_MESSAGE("AAE storage filename must equal the parent's hash", jpgHash, stem);
+    CPPUNIT_ASSERT_EQUAL_MESSAGE("AAE storage filename must be <parentHash>_<aaeHash>", jpgHash + "_" + r2.id, stem);
   }
 };
 

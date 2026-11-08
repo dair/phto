@@ -135,7 +135,7 @@ CREATE TABLE IF NOT EXISTS file_companion (
 |--------|-------------|
 | `file_id` | The sidecar file's own SHA256 hash |
 | `parent_id` | The parent file's SHA256 hash, or `NULL` if the parent has not yet been added (orphan state) |
-| `storage_id` | The hash used for the on-disk filename. Equals `parent_id` when the parent is known; equals `file_id` when orphaned |
+| `storage_id` | The hash used for the on-disk filename. `<parent_id>_<file_id>` when the parent is known; equals `file_id` when orphaned; equals `parent_id` for sidecars stored before the naming change (see [Legacy sidecar names](#legacy-sidecar-names)) |
 
 ---
 
@@ -151,16 +151,18 @@ AAE (Apple Adjustment Expression) files are XML-based plist files created by App
 
 ### The Pairing Problem
 
-If an AAE file were stored by its own content hash (like any other file), the disk filename would be unrelated to its parent image's filename. To preserve the pairing relationship on disk, Imager stores the AAE with the **parent image's hash** as the filename prefix:
+If an AAE file were stored by its own content hash (like any other file), the disk filename would be unrelated to its parent image's filename. To preserve the pairing relationship on disk, Imager stores the AAE with the **parent image's hash** as the filename prefix, followed by the AAE's own hash:
 
 ```
 <root>/
   a1/
     a1b2c3...f4.jpg    ← the JPEG
-    a1b2c3...f4.aae    ← its AAE, stored with the same hash prefix
+    a1b2c3...f4_9f8e7d...01.aae    ← its AAE: <parentHash>_<aaeHash>.aae
 ```
 
-A consumer of the storage root can reconstruct the pair by matching filenames: any two files in the same shard with the same hash prefix are paired.
+A parent can have several different AAE files (for example, after re-editing a photo and re-importing). Each is kept under its own name. Only an identical AAE (same bytes) is rejected, as `DuplicateFile`.
+
+A consumer of the storage root can reconstruct the pair by matching filenames: any AAE whose name starts with the parent's hash and an underscore belongs to that parent.
 
 ### How Pairing Works
 
@@ -184,8 +186,8 @@ This is the common case when importing an already-organized directory.
 2. The AAE is imported with a path-bearing filename: `addFile("/photos/vacation/IMG_1234.AAE")`.
 3. The library looks up `(source_dir="vacation", base_name="img_1234")` in `original_name`.
 4. It finds the parent JPEG's id: `a1b2c3...f4`.
-5. The AAE is stored on disk as `<root>/a1/a1b2c3...f4.aae`.
-6. A `file_companion` record is inserted: `file_id=aae_hash, parent_id=a1b2c3...f4, storage_id=a1b2c3...f4`.
+5. The AAE is stored on every root as `<root>/a1/a1b2c3...f4_<aae_hash>.aae`.
+6. A `file_companion` record is inserted: `file_id=aae_hash, parent_id=a1b2c3...f4, storage_id=a1b2c3...f4_<aae_hash>`.
 
 ### Scenario B: AAE Arrives Before Its Parent (Orphan)
 
@@ -202,8 +204,8 @@ When the parent image is later imported:
 2. The library inserts `(source_dir="vacation", base_name="img_1234", file_id=jpeg_hash)` into `original_name`.
 3. It searches `file_companion` for orphan sidecars with a matching pairing key.
 4. It finds the orphaned AAE.
-5. The AAE file is **relocated** on disk: moved from `<root>/aa/aabb...ee.aae` to `<root>/a1/a1b2c3...f4.aae`.
-6. The `file_companion` record is updated: `parent_id=a1b2c3...f4, storage_id=a1b2c3...f4`.
+5. The AAE file is **relocated** on disk: moved from `<root>/aa/aabb...ee.aae` to `<root>/a1/a1b2c3...f4_aabb...ee.aae`. Several orphans for the same parent each get their own name, so they cannot overwrite one another.
+6. The `file_companion` record is updated: `parent_id=a1b2c3...f4, storage_id=a1b2c3...f4_aabb...ee`.
 
 Relocation is efficient because AAE files are small (1–5 KB) and the move is a filesystem rename within the same storage root, which is atomic.
 
@@ -219,6 +221,8 @@ When a parent image is deleted, all its associated AAE sidecar files are automat
 
 This means you do not need to explicitly delete sidecar files — they follow their parent.
 
+A stored sidecar file is removed only if no other `file_companion` row has the same `storage_id`. Deleting a sidecar directly (by its own id) removes its own stored file and leaves the parent and the parent's other sidecars untouched.
+
 ### Ambiguous Sidecars
 
 If the same source directory contains both `IMG_1234.JPG` and `IMG_1234.HEIC`, an incoming `IMG_1234.AAE` has two potential parents. In this case:
@@ -231,6 +235,10 @@ The `AmbiguousSidecar` error means the user must resolve the ambiguity externall
 ### Retrieving a Sidecar File
 
 `getImage(aae_id)` and `getImageData(aae_id)` work normally using the sidecar's own SHA256 hash as the id. Internally, the library looks up the `storage_id` from `file_companion` and uses that to compute the correct on-disk path.
+
+### Legacy sidecar names
+
+Earlier versions stored a paired sidecar as `<parentHash>.aae` (one per parent, so a second AAE overwrote the first). The `storage_id` is persisted per `file_companion` row and used on every read and delete, so sidecars stored under the old name keep working with no migration. Rows whose file was already overwritten under the old scheme are not repaired. Only new imports use the `<parentHash>_<aaeHash>` name.
 
 ---
 

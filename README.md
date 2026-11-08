@@ -20,7 +20,7 @@ A C++23 library and toolset for local-network media management. Imager ingests, 
 - **Multi-root redundancy** — Files are written synchronously to all configured storage roots; a failure on any root triggers a full rollback
 - **Per-target SQLite databases** — Each storage root maintains its own database, kept in sync via all-or-nothing parallel writes
 - **Tag-based organization** — Images can be tagged and queried by tag combinations (AND semantics) with pagination
-- **AAE sidecar support** — Apple adjustment sidecars are linked to their parent by content hash and relocated automatically if they arrive before the parent image
+- **AAE sidecar support** — Apple adjustment sidecars are linked to their parent by content hash (several per parent are kept) and relocated automatically if they arrive before the parent image
 - **Coroutine-parallel I/O** — Internal operations (validation, hashing, storage, DB writes) run concurrently via C++23 coroutines
 - **Lock-free metrics** — Built-in histograms, counters, and gauges for pipeline bottleneck analysis
 - **Batch import CLI** — `imagestore` reads file paths from stdin with bounded concurrency, progress reporting, dry-run mode, and an error log
@@ -240,7 +240,7 @@ Files are stored sharded by the first two characters of their SHA256 hash:
     ffee12...ab.heic
 ```
 
-AAE sidecar files use their parent image's hash as a filename prefix, preserving the pairing relationship even if the sidecar was imported before the parent.
+AAE sidecar files are stored as `<parentHash>_<aaeHash>.aae` (parent image's hash as prefix), so several AAEs per photo are kept and the pairing is preserved the pairing relationship even if the sidecar was imported before the parent.
 
 ## License
 

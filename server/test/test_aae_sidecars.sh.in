@@ -1,0 +1,210 @@
+#!/usr/bin/env bash
+# server/test/test_aae_sidecars.sh.in — AAE sidecar collision fix, end to end through imagerd
+#
+# Two DIFFERENT AAEs for one parent (and AAEs uploaded before their parent) must never corrupt
+# each other: every item the API still serves returns bytes whose SHA256 equals its id, deleting
+# one sidecar leaves the other readable, deleting the parent cascades, and the storage root
+# holds no file that is not owned by a row.
+#
+# Semantics: keep all (new sidecars stored as <parentId>_<aaeId>.aae); legacy <parentId>.aae still served.
+# Ports 19720-19739 only. Registered as "server_aae_sidecars_test".
+
+set -uo pipefail
+
+IMAGERD_BIN="@IMAGERD_BIN@"
+IMAGERADMIN_BIN="@IMAGERADMIN_BIN@"
+JPEG_FIXTURE="@JPEG_FIXTURE@"
+
+PASS=0
+FAIL=0
+
+check() {
+  local name="$1"; shift
+  local rc=0
+  ( set -euo pipefail; "$@" ) || rc=$?
+  if [ "$rc" -eq 0 ]; then echo "PASS: $name"; PASS=$((PASS + 1))
+  else echo "FAIL: $name"; FAIL=$((FAIL + 1)); fi
+}
+
+for tool in curl python3; do
+  if ! command -v "$tool" >/dev/null 2>&1; then
+    echo "SKIP: $tool not found — server_aae_sidecars_test skipped"
+    exit 0
+  fi
+done
+[ -f "$JPEG_FIXTURE" ] || { echo "FATAL: fixture $JPEG_FIXTURE missing"; exit 1; }
+
+pick_port() {
+  for port in $(seq 19720 19739); do
+    if ! ss -tlnp 2>/dev/null | grep -q ":${port} "; then echo "$port"; return 0; fi
+  done
+  echo "19720"
+}
+PORT=$(pick_port)
+
+TMPDIR_TEST=$(mktemp -d)
+STORAGE_ROOT="$TMPDIR_TEST/storage"
+STORAGE_ROOT2="$TMPDIR_TEST/storage2"
+CFG="$TMPDIR_TEST/test.toml"
+mkdir -p "$STORAGE_ROOT" "$STORAGE_ROOT2"
+
+cat > "$CFG" <<CFGEOF
+[[targets]]
+root = "$STORAGE_ROOT"
+database = "$TMPDIR_TEST/imager.db"
+
+[[targets]]
+root = "$STORAGE_ROOT2"
+database = "$TMPDIR_TEST/imager2.db"
+
+[server]
+bind = "127.0.0.1"
+port = $PORT
+threads = 2
+max_upload_mb = 8
+
+[auth]
+database = "$TMPDIR_TEST/auth.db"
+jwt_secret = "this-is-a-32-byte-test-secret-ok"
+issuer = "phto-test"
+token_ttl_seconds = 3600
+CFGEOF
+
+printf '%s' "alicepass1" | "$IMAGERADMIN_BIN" "$CFG" user add alice "Alice User" --password-stdin || {
+  echo "FATAL: seeding user failed"; rm -rf "$TMPDIR_TEST"; exit 1; }
+
+"$IMAGERD_BIN" "$CFG" >"$TMPDIR_TEST/daemon.stdout" 2>"$TMPDIR_TEST/daemon.stderr" &
+DAEMON_PID=$!
+cleanup() {
+  if [ "${DAEMON_PID:-0}" -gt 0 ] && kill -0 "$DAEMON_PID" 2>/dev/null; then
+    kill -KILL "$DAEMON_PID" 2>/dev/null || true
+    wait "$DAEMON_PID" 2>/dev/null || true
+  fi
+  rm -rf "$TMPDIR_TEST"
+}
+trap cleanup EXIT
+
+BASE_URL="http://127.0.0.1:${PORT}"
+READY=$(curl --silent --output /dev/null --write-out "%{http_code}" --retry 10 \
+  --retry-delay 1 --retry-connrefused --max-time 12 "$BASE_URL/health" 2>/dev/null) || READY="000"
+if [ "$READY" != "200" ]; then
+  echo "FATAL: daemon not ready ($READY)"; cat "$TMPDIR_TEST/daemon.stderr" || true; exit 1
+fi
+
+http() {
+  local prefix="$1"; shift
+  curl --silent --dump-header "$prefix.hdr" --output "$prefix.body" --write-out "%{http_code}" "$@" > "$prefix.status" 2>/dev/null || echo 000 > "$prefix.status"
+}
+sha() { python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$1"; }
+body_id() { python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("id",""))' "$1" 2>/dev/null || true; }
+
+LOGIN=$(curl --silent --request POST --header "Content-Type: application/json" \
+  --data '{"login":"alice","password":"alicepass1"}' "$BASE_URL/auth/login")
+TOKEN=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["token"])' "$LOGIN" 2>/dev/null || true)
+check "setup: login returns a token" test -n "$TOKEN"
+AUTH="Authorization: Bearer $TOKEN"
+T="$TMPDIR_TEST"
+
+# aae <n> <file>: a valid AAE whose content depends on n
+aae() {
+  python3 - "$1" "$2" <<'PY'
+import sys
+n, path = sys.argv[1], sys.argv[2]
+open(path, "w").write('<?xml version="1.0" encoding="UTF-8"?>\n'
+ '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+ '<plist version="1.0">\n<dict>\n    <key>adjustmentFormatVersion</key>\n    <integer>%s</integer>\n</dict>\n</plist>\n' % n)
+PY
+}
+aae 1 "$T/a1.aae"; aae 2 "$T/a2.aae"; aae 3 "$T/a3.aae"
+PID_=$(sha "$JPEG_FIXTURE"); A1=$(sha "$T/a1.aae"); A2=$(sha "$T/a2.aae"); A3=$(sha "$T/a3.aae")
+
+put() { # put <prefix> <name> <file>
+  http "$T/$1" -X PUT -H "$AUTH" -H "X-Filename: $2" --data-binary "@$3" "$BASE_URL/items"
+}
+# served_ok <id>: GET content is 200 and its bytes hash to the id
+served_ok() {
+  http "$T/s_$1" -H "$AUTH" "$BASE_URL/items/$1/content"
+  test "$(cat $T/s_$1.status)" = 200 && test "$(sha $T/s_$1.body)" = "$1"
+}
+# present <id>: 200 on GET /items/{id}
+present() { http "$T/p_$1" -H "$AUTH" "$BASE_URL/items/$1"; test "$(cat $T/p_$1.status)" = 200; }
+# served_if_present <id>: vacuously true if the item is gone, else its bytes must be its own
+served_if_present() { if present "$1"; then served_ok "$1"; fi; }
+# gone <id>: GET /items/{id} is not 200
+gone() { http "$T/g_$1" -H "$AUTH" "$BASE_URL/items/$1"; test "$(cat $T/g_$1.status)" != 200; }
+# status_lt500 <prefix> / status_eq <prefix> <code>...
+status_lt500() { test "$(cat $T/$1.status)" -lt 500; }
+all_201() { local p; for p in "$@"; do test "$(cat $T/$p.status)" = 201 || return 1; done; }
+no_files() { test -z "$(find "$STORAGE_ROOT" "$STORAGE_ROOT2" -type f)"; }
+# integrity: every non-hidden file in every root hashes to a live row id; counts match rows
+# live_ids: ids of listed items
+live_ids() {
+  http "$T/list" -H "$AUTH" "$BASE_URL/items?limit=200"
+  python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); it=d.get("items",d) if isinstance(d,dict) else d; print("\n".join(i["id"] for i in it))' "$T/list.body"
+}
+integrity() {
+  local ids; ids=$(live_ids | sort)
+  local root files
+  for root in "$STORAGE_ROOT" "$STORAGE_ROOT2"; do
+    files=$(find "$root" -type f -exec sha256sum {} + | cut -d' ' -f1 | sort)
+    test "$files" = "$ids" || { echo "root $root files:[$files] ids:[$ids]"; return 1; }
+  done
+}
+
+# ---- scenario 1: parent first, two distinct AAEs ---------------------------------------------
+put par "IMG_9001.JPG" "$JPEG_FIXTURE"
+check "S1 parent uploaded (201)" test "$(cat $T/par.status)" = 201
+put s1a "IMG_9001.AAE" "$T/a1.aae"
+check "S1 first AAE accepted (201)" test "$(cat $T/s1a.status)" = 201
+put s1b "IMG_9001.AAE" "$T/a2.aae"
+check "S1 second distinct AAE accepted (201)" test "$(cat $T/s1b.status)" = 201
+check "S1 first AAE id equals sha256 of its bytes" test "$(body_id $T/s1a.body)" = "$A1"
+check "S1 first AAE content is its own bytes (or item cleanly gone)" served_if_present "$A1"
+check "S1 second AAE content is its own bytes when accepted" served_if_present "$A2"
+check "S1 parent content intact" served_ok "$PID_"
+check "S1 storage integrity (every file hashes to a row; no stray files; all roots)" integrity
+
+# Chosen semantics (keep all): both distinct AAEs served with their own bytes.
+check "S1 both AAEs present" present "$A1"
+check "S1 both AAEs present (2)" present "$A2"
+check "S1 first AAE serves its own bytes" served_ok "$A1"
+check "S1 second AAE serves its own bytes" served_ok "$A2"
+
+# ---- scenario 2: duplicate AAE ---------------------------------------------------------------
+put dup "IMG_9001.AAE" "$T/a1.aae"
+check "S2 duplicate AAE is not a 5xx" status_lt500 dup
+check "S2 duplicate returns the existing id" test "$(body_id $T/dup.body)" = "$A1"
+check "S2 integrity after duplicate" integrity
+
+# ---- scenario 3: delete one sidecar ------------------------------------------------------------
+http "$T/d1" -X DELETE -H "$AUTH" "$BASE_URL/items/$A1"
+check "S3 DELETE first sidecar → 204" test "$(cat $T/d1.status)" = 204
+check "S3 integrity after deleting one sidecar" integrity
+check "S3 other sidecar still serves its own bytes (if kept)" served_if_present "$A2"
+check "S3 other sidecar present and intact" served_ok "$A2"
+check "S3 parent intact" served_ok "$PID_"
+
+# ---- scenario 4: delete parent cascades -------------------------------------------------------
+http "$T/dp" -X DELETE -H "$AUTH" "$BASE_URL/items/$PID_"
+check "S4 DELETE parent → 204" test "$(cat $T/dp.status)" = 204
+check "S4 sidecar cascaded away" gone "$A2"
+check "S4 no files remain in any root" no_files
+check "S4 integrity" integrity
+
+# ---- scenario 5: AAEs first (orphans), then the parent ----------------------------------------
+put o1 "IMG_9002.AAE" "$T/a1.aae"
+put o2 "IMG_9002.AAE" "$T/a2.aae"
+put o3 "IMG_9002.AAE" "$T/a3.aae"
+check "S5 three orphan AAEs accepted (201)" all_201 o1 o2 o3
+put par2 "IMG_9002.JPG" "$JPEG_FIXTURE"
+check "S5 parent uploaded (201)" test "$(cat $T/par2.status)" = 201
+check "S5 integrity after orphan relocation" integrity
+check "S5 orphan AAE 1 serves own bytes" served_ok "$A1"
+check "S5 orphan AAE 2 serves own bytes" served_ok "$A2"
+check "S5 orphan AAE 3 serves own bytes" served_ok "$A3"
+http "$T/dp2" -X DELETE -H "$AUTH" "$BASE_URL/items/$PID_"
+check "S5 parent delete cascades all three" no_files
+
+echo "----"
+echo "passed: $PASS  failed: $FAIL"
+[ "$FAIL" -eq 0 ]

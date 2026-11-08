@@ -202,7 +202,7 @@ The trial decode is a deeper check than container validation alone: it catches f
 
 **Notes on sidecar behavior:**
 
-AAE files are not independent media. They are sidecar files that carry non-destructive edit metadata for a parent image. Their storage filename is derived from the parent image's SHA256 hash, not their own content hash. See [Storage and Data Model: AAE Sidecars](storage.md#aae-sidecars) for a full explanation of how pairing, orphan handling, and cascade deletion work.
+AAE files are not independent media. They are sidecar files that carry non-destructive edit metadata for a parent image. Their storage filename is `<parentHash>_<aaeHash>.aae`: the parent image's SHA256 hash plus their own, so several different AAEs for one photo are all kept. See [Storage and Data Model: AAE Sidecars](storage.md#aae-sidecars) for a full explanation of how pairing, orphan handling, and cascade deletion work.
 
 ---
 

@@ -326,7 +326,7 @@ Returns all known tag names, paginated.
 ErrorCode deleteImage(const std::string& id);
 ```
 
-Removes an image from all storage roots and all databases. If the image has associated AAE sidecar files, they are also deleted from storage and the database (cascade delete).
+Removes an image from all storage roots and all databases. If the image has associated AAE sidecar files, they are also deleted from storage and the database (cascade delete). Deleting a sidecar by its own id removes only that sidecar's stored file; a stored file is never removed while another sidecar row still references it.
 
 Returns `FileNotFound` if no image with that id exists. Returns `StorageError` if a filesystem deletion fails.
 
