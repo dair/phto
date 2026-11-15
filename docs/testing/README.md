@@ -36,3 +36,15 @@ Cross-cutting test structure, build/run commands, and conventions live in
 | Streaming ingest — bounded memory, 8 MB threshold (`ImagerTests` equivalence, `ImagerMemoryTests`, `server_streaming_mem_test`, `imagestore_dryrun_streaming_tests`) | [streaming.md](streaming.md) | complete | 4/4 (100%) |
 | Server request metrics — admin `/stats` sections, Prometheus `/metrics` (`server_metrics_test`, 87 checks) | [metrics.md](metrics.md) | complete | 6/6 (100%) |
 | Fix step fx2 — HEIC truncation, duplicate id from `addFile`, `--memory-report` shutdown (`ImagerTests`, `server_heic_test`, `imagestore_cli_tests`) | [fixes-fx2.md](fixes-fx2.md) | complete | 3/3 (100%) |
+
+## End-to-end suite
+
+[End-to-end implementation and scenario map](e2e.md) records plan 0024's new process
+journeys, reused coverage, integrity fixes, measured local results and deferred matrices.
+Run `python3 tools/run-e2e.py --lane regression` from the project root; the runner
+rejects an empty selection or skipped required tests. `smoke`, `extended` and `fault`
+selections are also available. These are local selections; hosted CI is not configured.
+
+[Follow-up E2E coverage](e2e-followup.md) records the additional capacity, mutable-input,
+sidecar-failure, admission, canceled-transfer, media/large-file, nginx and runner checks
+from plan0025, including open recovery findings and external execution limits.

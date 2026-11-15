@@ -1,0 +1,14 @@
+Crow v1.2.1.2: preserve an explicitly empty error response.
+
+The application declares Content-Length: 0 for an unsatisfiable content range.
+Do not insert Crow's fallback status text into that explicitly empty response:
+doing so sends body bytes beyond the declared length and breaks keep-alive framing.
+
+diff --git a/include/crow/http_connection.h b/include/crow/http_connection.h
+--- a/include/crow/http_connection.h
++++ b/include/crow/http_connection.h
+@@ -388,2 +388,3 @@
+-            if (res.code >= 400 && res.body.empty())
++            if (res.code >= 400 && res.body.empty() &&
++                res.get_header_value("Content-Length") != "0")
+                 res.body = statusCodes[res.code].substr(9);

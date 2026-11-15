@@ -61,6 +61,8 @@ Each plan carries its own `Status` line; this table is a summary. Per-plan desig
 | 0021 REORGANIZATION | Implemented (settings hygiene done 2026-10-31) |
 | 0022 SERVER (Phase 2) | Implemented (incl. JSON access log, request ids); see [API](../user/API.md), [DEPLOYMENT](../user/DEPLOYMENT.md) |
 | 0023 TRANSCODING | Proposal, not implemented |
+| [0024 E2E_TESTING](0024.E2E_TESTING.md) | Local Linux suite implemented; see [coverage and limits](../testing/e2e.md) |
+| [0025 E2E_REMAINING](0025.E2E_REMAINING.md) | Local follow-up coverage implemented; [28-scenario results and limits](../testing/e2e-followup.md) |
 
 ## Next work
 

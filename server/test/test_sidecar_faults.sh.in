@@ -1,0 +1,468 @@
+#!/usr/bin/env bash
+# Plan 0025: DATA-05/06/07 and AUTH2-04 sidecar fault stages and competing mutations. Ports 19900-19919.
+set -euo pipefail
+command -v python3 >/dev/null || { echo 'SKIP: python3 missing'; exit 77; }
+exec python3 -I - '@IMAGERD_BIN@' '@IMAGERADMIN_BIN@' '@IMAGESTORE_BIN@' '@JPEG_FIXTURE@' '@HEIC_FIXTURE@' '@MOV_FIXTURE@' '@AAE_FIXTURE@' <<'PYTHON'
+
+import concurrent.futures as futures
+import hashlib
+import http.client
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import socket
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import traceback
+
+DAEMON, ADMIN, STORE, JPEG, HEIC, MOV, AAE = map(Path, sys.argv[1:])
+for item in (DAEMON, ADMIN, STORE, JPEG, HEIC, MOV, AAE):
+    assert item.is_file(), 'required binary/fixture missing: '+str(item)
+TABLES = ('file','tag','file_tag','original_name','file_companion')
+checks = 0
+password = 'SidecarPass123'
+secret = 'sidecar-followup-secret-with-at-least32bytes'
+active = None
+
+def require(value, label):
+    global checks
+    assert value, label
+    checks += 1
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+def jpeg(label):
+    raw = JPEG.read_bytes()
+    mark = label.encode()
+    return raw[:2]+b'\xff\xfe'+(len(mark)+2).to_bytes(2,'big')+mark+raw[2:]
+
+def aae(label):
+    return AAE.read_bytes().replace(b'</dict>', ('<key>testCase</key><string>'+label+'</string></dict>').encode())
+
+class Case:
+    def __init__(self, label, port):
+        self.label = label
+        self.work = Path(tempfile.mkdtemp(prefix='phto-'+label+'-'))
+        self.roots = [self.work/f'root{i}' for i in range(2)]
+        self.dbs = [self.work/f'db{i}' for i in range(2)]
+        for root in self.roots:
+            root.mkdir()
+        self.cfg = self.work/'config.toml'
+        self.cfg.write_text(''.join(f'[[targets]]\nroot="{root}"\ndatabase="{db}"\n' for root,db in zip(self.roots,self.dbs))+f'''[server]
+bind="127.0.0.1"
+port={port}
+threads=8
+max_upload_mb=16
+drain_timeout_s=3
+[auth]
+database="{self.work}/auth.db"
+jwt_secret="{secret}"
+issuer="sidecar-followup"
+pbkdf2_iterations=1000
+''')
+        self.port = port
+        self.proc = None
+        self.log = None
+        self.token = None
+        self.expected = {}
+        result = subprocess.run([str(ADMIN),str(self.cfg),'user','add','root','Root','--admin','--password-stdin'],input=password.encode(),capture_output=True,timeout=10)
+        require(result.returncode == 0, 'bootstrap '+label)
+        self.start()
+        status, body = self.api('POST','/auth/login',{'login':'root','password':password})
+        require(status == 200, 'login '+label)
+        self.token = body['token']
+        self.anchor = self.upload(jpeg(label+'-unrelated'),'anchor.jpg')
+        require(self.api('PUT',f'/items/{self.anchor}/tags',{'tags':['unrelated']})[0] == 200, 'anchor tags')
+    def start(self):
+        self.log = open(self.work/'daemon.log','ab')
+        self.proc = subprocess.Popen([str(DAEMON),str(self.cfg)],stdout=self.log,stderr=self.log)
+        end=time.monotonic()+10
+        while time.monotonic()<end:
+            require(self.proc.poll() is None, 'daemon remains alive')
+            try:
+                if self.request('GET','/health')[0] == 200:
+                    return
+            except OSError:
+                pass
+            time.sleep(.03)
+        raise AssertionError('startup timeout')
+    def stop(self):
+        if self.proc and self.proc.poll() is None:
+            self.proc.terminate()
+            require(self.proc.wait(timeout=7) == 0,'clean shutdown '+self.label)
+        self.proc=None
+        if self.log:
+            self.log.close()
+    def request(self,method,path,body=None,filename=None):
+        conn=http.client.HTTPConnection('127.0.0.1',self.port,timeout=12)
+        headers={}
+        if self.token:
+            headers['Authorization']='Bearer '+self.token
+        if filename:
+            headers['X-Filename']=filename
+        if isinstance(body,dict):
+            body=json.dumps(body).encode(); headers['Content-Type']='application/json'
+        try:
+            conn.request(method,path,body,headers)
+            response=conn.getresponse()
+            return response.status,response.read()
+        finally:
+            conn.close()
+    def api(self,*args,**kwargs):
+        status,body=self.request(*args,**kwargs)
+        return status,json.loads(body) if body else None
+    def upload(self,data,name,status=201):
+        actual,body=self.api('PUT','/items',data,filename=name)
+        require(actual == status, f'{self.label} upload {name}: {actual}, expected {status}, {body}')
+        if actual in (200,201):
+            ident=sha(data)
+            require(body == {'id':ident,'duplicate':actual == 200},'independent upload identity')
+            self.expected[ident]=data
+            return ident
+        require(body['error']['code'] in ('Internal','Conflict'),'stable error envelope')
+    def sql(self,index,script):
+        with sqlite3.connect(self.dbs[index],timeout=8) as db:
+            db.executescript(script)
+    def trigger(self,index,operation):
+        self.sql(index,"CREATE TRIGGER injected BEFORE "+operation+" BEGIN SELECT RAISE(ABORT,'injected sidecar failure'); END;")
+    def untrigger(self,index):
+        self.sql(index,'DROP TRIGGER injected;')
+    def states(self):
+        states=[]
+        for dbpath,root in zip(self.dbs,self.roots):
+            with sqlite3.connect(dbpath) as db:
+                db.execute('BEGIN')
+                require(db.execute('PRAGMA integrity_check').fetchall() == [('ok',)], 'SQLite integrity')
+                require(not db.execute('PRAGMA foreign_key_check').fetchall(), 'foreign key integrity')
+                rows={table:sorted(db.execute('SELECT * FROM '+table).fetchall(),key=repr) for table in TABLES}
+            files={str(p.relative_to(root)):p.read_bytes() for p in root.rglob('*') if p.is_file()}
+            states.append((rows,files))
+        return states
+    def oracle(self):
+        states=self.states()
+        require(states[0] == states[1], 'all five tables and stored bytes match')
+        for rows,files in states:
+            require({r[0] for r in rows['file']} == set(self.expected),'exact expected media IDs')
+            companions={r[0]:r[2] for r in rows['file_companion']}
+            owned={}
+            for row in rows['file']:
+                ident,_,size,ext=row
+                storage=companions.get(ident,ident)
+                owned[storage[:2]+'/'+storage+ext]=self.expected[ident]
+                require(size == len(self.expected[ident]), 'stored metadata size')
+            require(files == owned, 'exact owned paths; no missing or stray bytes')
+        for ident,data in self.expected.items():
+            status,body=self.request('GET','/items/'+ident+'/content')
+            require(status == 200 and body == data,'HTTP exact bytes '+ident[:12])
+        return states
+    def anchor_ok(self):
+        data=self.expected[self.anchor]
+        status,body=self.request('GET','/items/'+self.anchor+'/content')
+        require(status == 200 and body == data, 'unrelated committed content remains readable')
+        for root in self.roots:
+            require((root/self.anchor[:2]/(self.anchor+'.jpg')).read_bytes() == data,'unrelated replica bytes preserved')
+    def checkpoint(self):
+        self.saved_expected=dict(self.expected)
+        self.saved_files=[{str(p.relative_to(root)):p.read_bytes() for p in root.rglob('*') if p.is_file()} for root in self.roots]
+        for index,path in enumerate(self.dbs):
+            with sqlite3.connect(path) as src, sqlite3.connect(self.work/f'backup{index}') as dst:
+                src.backup(dst)
+    def restore(self):
+        self.stop()
+        for index,path in enumerate(self.dbs):
+            path.unlink(missing_ok=True)
+            Path(str(path)+'-wal').unlink(missing_ok=True)
+            Path(str(path)+'-shm').unlink(missing_ok=True)
+            with sqlite3.connect(self.work/f'backup{index}') as src, sqlite3.connect(path) as dst:
+                src.backup(dst)
+            shutil.rmtree(self.roots[index]); self.roots[index].mkdir()
+            for rel,data in self.saved_files[index].items():
+                p=self.roots[index]/rel; p.parent.mkdir(exist_ok=True); p.write_bytes(data)
+        self.expected=dict(self.saved_expected)
+        self.start()
+        self.oracle()
+    def report(self,label):
+        states=self.states()
+        summary=[]
+        for rows,files in states:
+            companions={r[0]:r[2] for r in rows['file_companion']}
+            missing=[]
+            for ident,_,size,ext in rows['file']:
+                storage=companions.get(ident,ident)
+                rel=storage[:2]+'/'+storage+ext
+                if rel not in files:
+                    missing.append(ident[:12])
+            summary.append({'rows':{table:len(rows[table]) for table in TABLES},'paths':sorted(files),'missing_owned_ids':missing})
+        print('CHARACTERIZATION '+label+': '+json.dumps(summary),flush=True)
+        if states[0] != states[1] or any(x['missing_owned_ids'] for x in summary):
+            print('FINDING '+label+': replica/ownership state diverged; no atomicity guarantee asserted',flush=True)
+        self.anchor_ok()
+    def finish(self):
+        if sys.exc_info()[0] is not None:
+            self.abort(); return
+        self.stop(); shutil.rmtree(self.work)
+    def abort(self):
+        if self.proc and self.proc.poll() is None:
+            self.proc.kill(); self.proc.wait(timeout=5)
+        if self.log:
+            self.log.close()
+        text=(self.work/'daemon.log').read_text(errors='replace')
+        for value in (password,secret,self.token):
+            if value: text=text.replace(value,'[REDACTED]')
+        print(text[-10000:],file=sys.stderr)
+        print('Failed experiment retained: '+str(self.work),file=sys.stderr)
+
+def interrupted(signum,frame):
+    raise SystemExit(128+signum)
+signal.signal(signal.SIGTERM,interrupted)
+signal.signal(signal.SIGINT,interrupted)
+def metadata_stages():
+    global active
+    c=active=Case('sidecar-metadata',19900)
+    try:
+        parent=c.upload(jpeg('metadata-parent'),'paired.jpg')
+        for paired in (False,True):
+            for table in ('file','original_name','file_companion'):
+                for index in (0,1):
+                    payload=aae(f'metadata-{paired}-{table}-{index}')
+                    ident=sha(payload)
+                    name='paired.aae' if paired else f'orphan-{table}-{index}.aae'
+                    before=c.oracle()
+                    c.trigger(index,f"INSERT ON {table} WHEN NEW.{('id' if table=='file' else 'file_id')}='{ident}'")
+                    try:
+                        c.upload(payload,name,status=500)
+                    finally:
+                        c.untrigger(index)
+                    require(c.states()==before,'failed sidecar '+table+' insert restores every row/file')
+                    c.anchor_ok()
+                    c.upload(payload,name)
+                    c.oracle()
+        print('PASS DATA-07: paired/orphan metadata insert failures at both replicas, exact rollback/retry',flush=True)
+        # Parent original_name creation is intentionally best effort, unlike sidecar creation.
+        payload=jpeg('parent-index-characterization'); ident=sha(payload)
+        c.checkpoint()
+        c.trigger(1,f"INSERT ON original_name WHEN NEW.file_id='{ident}'")
+        try:
+            c.upload(payload,'parent-index.jpg')
+        finally:
+            c.untrigger(1)
+        c.report('DATA-07 nonfatal parent original-name indexing')
+        c.restore()
+    finally:
+        c.finish(); active=None
+
+def cascade_failures():
+    global active
+    c=active=Case('cascade-failures',19901)
+    try:
+        parent=c.upload(jpeg('cascade-parent'),'cascade.jpg')
+        children=[c.upload(aae('cascade-child-'+str(i)),'cascade.aae') for i in range(2)]
+        for child in children:
+            require(c.api('PUT',f'/items/{child}/tags',{'tags':['child-tag']})[0]==200,'tag cascade child')
+        c.oracle(); c.checkpoint()
+        for failed_id in (parent,children[0]):
+            c.trigger(1,f"DELETE ON file WHEN OLD.id='{failed_id}'")
+            try:
+                status,body=c.api('DELETE','/items/'+parent)
+                require(status in (204,500),'cascade failure response class')
+                if status==500:
+                    require(body['error']['code']=='Internal','cascade generic error')
+            finally:
+                c.untrigger(1)
+            c.report('DATA-05 secondary deletion rejection '+('parent' if failed_id==parent else 'child'))
+            c.restore()
+        require(os.geteuid()!=0,'permission fault requires designated non-root test environment')
+        shard=c.roots[0]/parent[:2]
+        mode=shard.stat().st_mode & 0o777
+        shard.chmod(0o555)
+        try:
+            require(c.api('DELETE','/items/'+parent)[0]==204,'best-effort file deletion client status')
+        finally:
+            shard.chmod(mode)
+        require(any(c.roots[0].rglob('*.aae')),'permission fault reached stored-sidecar removal')
+        c.report('DATA-05 one-root stored-file unlink denied')
+        c.restore()
+        require(c.api('DELETE','/items/'+parent)[0]==204,'healthy cascade retry')
+        for ident in [parent,*children]:
+            del c.expected[ident]
+            require(c.api('GET','/items/'+ident)[0]==404,'healthy cascade removes row')
+        c.oracle()
+        print('PASS DATA-05: deletion failure experiments preserve unrelated bytes; manual restore/retry exact',flush=True)
+    finally:
+        c.finish(); active=None
+
+def relocation_failures():
+    global active
+    c=active=Case('relocation-failures',19902)
+    try:
+        payload=aae('relocation-orphan')
+        child=c.upload(payload,'relocate.aae')
+        parent_data=jpeg('relocation-parent'); parent=sha(parent_data)
+        require(parent[:2]!=child[:2],'different old/new shards')
+        c.oracle(); c.checkpoint()
+        blocked=c.roots[1]/parent[:2]/(parent+'_'+child+'.aae')
+        blocked.mkdir(parents=True)
+        (blocked/'obstruction').write_text('cannot replace nonempty directory')
+        try:
+            c.upload(parent_data,'relocate.jpg')
+        finally:
+            shutil.rmtree(blocked)
+        moved=c.roots[0]/parent[:2]/(parent+'_'+child+'.aae')
+        original=c.roots[1]/child[:2]/(child+'.aae')
+        require(moved.read_bytes()==payload and original.read_bytes()==payload,'relocation failure phase reached; bytes survive in distinct paths')
+        c.report('DATA-06 one-root rename/copy obstruction')
+        c.restore()
+        c.trigger(0,f"UPDATE ON file_companion WHEN OLD.file_id='{child}'")
+        try:
+            c.upload(parent_data,'relocate.jpg')
+        finally:
+            c.untrigger(0)
+        for root in c.roots:
+            require((root/parent[:2]/(parent+'_'+child+'.aae')).read_bytes()==payload,'files moved before metadata fault')
+        c.report('DATA-06 primary companion update rejection after relocation')
+        c.upload(parent_data,'relocate.jpg',status=200)
+        status,_=c.request('GET','/items/'+child+'/content')
+        print('CHARACTERIZATION DATA-06 duplicate-parent retry sidecar HTTP status: '+str(status),flush=True)
+        c.restore()
+        c.upload(parent_data,'relocate.jpg')
+        c.oracle()
+        print('PASS DATA-06: relocation/update fault observations and clean restored retry',flush=True)
+    finally:
+        c.finish(); active=None
+
+def competing_tags_and_lock():
+    global active
+    c=active=Case('tag-fault-races',19903)
+    try:
+        first=c.upload(jpeg('first-tag-item'),'first.jpg')
+        second=c.upload(jpeg('second-tag-item'),'second.jpg')
+        require(c.api('PUT',f'/items/{first}/tags',{'tags':['before']})[0]==200,'tag first item')
+        require(c.api('PUT',f'/items/{second}/tags',{'tags':['before','adopted']})[0]==200,'tag second item')
+        c.trigger(1,"INSERT ON file_tag WHEN NEW.tag_name='will-fail'")
+        def race(jobs):
+            barrier=threading.Barrier(len(jobs))
+            def run(fn):
+                barrier.wait(timeout=5); return fn()
+            with futures.ThreadPoolExecutor(max_workers=len(jobs)) as pool:
+                return list(pool.map(run,jobs))
+        try:
+            responses=race([lambda:c.api('PUT',f'/items/{first}/tags',{'tags':['will-fail','adopted']}),
+                            lambda:c.api('POST',f'/items/{second}/tags',{'tag':'concurrent-success'})])
+            require([x[0] for x in responses]==[500,200],'failed replacement competes with accepted tagging')
+            require(c.api('GET',f'/items/{first}/tags')[1]['tags']==['before'],'failed tag replacement restores prior bindings')
+            require(set(c.api('GET',f'/items/{second}/tags')[1]['tags'])=={'before','adopted','concurrent-success'},'accepted tag update retained')
+            responses=race([lambda:c.api('PUT',f'/items/{first}/tags',{'tags':['will-fail','adopted']}),
+                            lambda:c.api('DELETE','/tags/adopted')])
+            require([x[0] for x in responses]==[500,204],'failed replacement competes with global deletion')
+            require('adopted' not in c.api('GET','/tags')[1]['tags'],'global deletion persists after compensation')
+            require('will-fail' not in c.api('GET','/tags')[1]['tags'],'failed replacement leaves no new global tag')
+            responses=race([lambda:c.api('PUT',f'/items/{first}/tags',{'tags':['will-fail']}),
+                            lambda:c.api('DELETE','/items/'+first)])
+            require(responses[0][0] in (404,500) and responses[1][0]==204,'failed replacement competes with item deletion')
+            del c.expected[first]
+            require(c.api('GET','/items/'+first)[0]==404,'accepted item deletion remains deleted')
+        finally:
+            c.untrigger(1)
+        c.oracle()
+        # BEGIN IMMEDIATE is an externally verified phase barrier; release after
+        # upload spool exists, well before SQLite's five-second busy timeout.
+        data=jpeg('early-lock-release'); ident=sha(data)
+        with sqlite3.connect(c.dbs[1],timeout=1) as lock:
+            lock.execute('BEGIN IMMEDIATE')
+            with futures.ThreadPoolExecutor(max_workers=1) as pool:
+                started=threading.Event()
+                def put():
+                    started.set(); return c.upload(data,'released.jpg')
+                task=pool.submit(put)
+                require(started.wait(timeout=2),'upload submitted under held DB lock')
+                end=time.monotonic()+2
+                while time.monotonic()<end:
+                    with sqlite3.connect(c.dbs[0]) as db:
+                        visible=db.execute('SELECT count(*) FROM file WHERE id=?',(ident,)).fetchone()[0]
+                    if visible:
+                        break
+                    time.sleep(.01)
+                require(visible==1 and not task.done(),'primary commit visible while secondary is write locked')
+                lock.rollback()
+                require(task.result(timeout=5)==ident,'early lock release finishes successfully')
+        c.oracle()
+        print('PASS AUTH2-04: failed/successful tag races and observed early SQLite lock release',flush=True)
+    finally:
+        c.finish(); active=None
+
+def compensation_delete_phase():
+    global active
+    c=active=Case('compensation-delete-phase',19904)
+    try:
+        victim=c.upload(jpeg('phase-victim'),'phase.jpg')
+        require(c.api('PUT',f'/items/{victim}/tags',{'tags':['prior-phase']})[0]==200,'phase prior tags')
+        c.trigger(1,"INSERT ON file_tag WHEN NEW.tag_name='phase-rejected'")
+        removed_early=False
+        with sqlite3.connect(c.dbs[1],timeout=1) as lock:
+            lock.execute('BEGIN IMMEDIATE')
+            with futures.ThreadPoolExecutor(max_workers=2) as pool:
+                put=pool.submit(c.api,'PUT',f'/items/{victim}/tags',{'tags':['phase-rejected']})
+                try:
+                    end=time.monotonic()+2
+                    visible=0
+                    while time.monotonic()<end:
+                        with sqlite3.connect(c.dbs[0]) as db:
+                            visible=db.execute('SELECT count(*) FROM file_tag WHERE file_id=? AND tag_name=?',(victim,'phase-rejected')).fetchone()[0]
+                        if visible:
+                            break
+                        time.sleep(.005)
+                    require(visible==1 and not put.done(),'replacement committed on A while B is held behind write lock')
+                    delete=pool.submit(c.api,'DELETE','/items/'+victim)
+                    end=time.monotonic()+2
+                    inflight=0
+                    while time.monotonic()<end:
+                        status,body=c.api('GET','/stats')
+                        require(status==200,'phase metrics readable')
+                        inflight=body['server']['in_flight_requests']
+                        if inflight>=3:  # held PUT, competing DELETE, this scrape
+                            break
+                        time.sleep(.005)
+                    require(inflight>=3 and not delete.done(),'both mutation handlers active before lock release')
+                    # Observe serialization while the externally held DB lock
+                    # guarantees compensation has not run yet. No scheduling
+                    # guess is used to establish the mutation phase above.
+                    end=time.monotonic()+.25
+                    while time.monotonic()<end:
+                        with sqlite3.connect(c.dbs[0]) as db:
+                            present=db.execute('SELECT count(*) FROM file WHERE id=?',(victim,)).fetchone()[0]
+                        if not present:
+                            removed_early=True
+                            break
+                        time.sleep(.005)
+                finally:
+                    lock.rollback()
+                put_result=put.result(timeout=8)
+                delete_result=delete.result(timeout=8)
+        c.untrigger(1)
+        require(not removed_early,'delete must not invalidate replica state before failed replacement compensation')
+        require(put_result[0]==500 and delete_result[0]==204,'serialized compensation then delete statuses')
+        del c.expected[victim]
+        require('phase-rejected' not in c.api('GET','/tags')[1]['tags'],'failed operation leaves no global tag on either target')
+        c.oracle()
+        print('PASS AUTH2-04 deterministic phase: compensation completes before competing deletion',flush=True)
+    finally:
+        c.finish();active=None
+
+try:
+    for scenario in (metadata_stages,cascade_failures,relocation_failures,competing_tags_and_lock,compensation_delete_phase):
+        scenario()
+except BaseException:
+    if active:
+        active.abort()
+    traceback.print_exc()
+    raise
+print(f'Results: {checks} assertions passed; DATA-05/06/07 and AUTH2-04 experiments complete')
+
+PYTHON

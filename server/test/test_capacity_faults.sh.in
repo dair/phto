@@ -1,0 +1,175 @@
+#!/usr/bin/env bash
+# DATA-01: real isolated byte/inode ENOSPC (not syscall injection).
+# Only private user/mount namespaces and tiny test-owned tmpfs mounts are used.
+# Ports 20120–20139. No host filesystem is filled or remounted.
+set -euo pipefail
+for tool in python3 unshare mount umount; do
+  command -v "$tool" >/dev/null || { echo "SKIP: required capacity tool $tool missing"; exit 77; }
+done
+if ! unshare --user --map-root-user --mount --propagation private true; then
+  echo 'SKIP: private user/mount namespaces unavailable; actual ENOSPC not tested'
+  exit 77
+fi
+exec unshare --user --map-root-user --mount --propagation private python3 -I - '@IMAGERD_BIN@' '@IMAGERADMIN_BIN@' '@JPEG_FIXTURE@' <<'PY'
+import errno
+import hashlib
+import http.client
+import json
+import os
+from pathlib import Path
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+
+DAEMON, ADMIN, JPEG = sys.argv[1:]
+for path in (DAEMON, ADMIN, JPEG):
+    assert Path(path).is_file(), 'required input missing: '+path
+base=Path(tempfile.mkdtemp(prefix='phto-capacity-'))
+secret='real-capacity-test-secret-at-least-32-bytes'
+password='RealCapacityPass123'
+process=log=None
+mounts=[]
+checks=0
+
+def check(ok,label):
+    global checks
+    checks+=1
+    assert ok,label
+
+def jpeg(label,large=False):
+    original=Path(JPEG).read_bytes()
+    marker=label.encode()
+    data=original[:2]+b'\xff\xfe'+(len(marker)+2).to_bytes(2,'big')+marker+original[2:]
+    if large:
+        remaining=9*1024*1024-len(data); segments=bytearray()
+        while remaining:
+            size=min(65537,remaining)
+            if remaining-size in (1,2,3): size-=4
+            assert size>=4
+            segments+=b'\xff\xfe'+(size-2).to_bytes(2,'big')+b'x'*(size-4)
+            remaining-=size
+        data=data[:2]+segments+data[2:]
+    return bytes(data)
+
+def request(method,path,body=None,name=None):
+    connection=http.client.HTTPConnection('127.0.0.1',20120,timeout=10)
+    headers={'Authorization':'Bearer '+token} if token else {}
+    if name: headers['X-Filename']=name
+    if isinstance(body,dict): headers['Content-Type']='application/json';body=json.dumps(body).encode()
+    try:
+        try: connection.request(method,path,body,headers)
+        except (BrokenPipeError,ConnectionResetError):
+            # Early spool rejection can close while the client still sends.
+            # Read any error response already sent; never infer success from it.
+            pass
+        response=connection.getresponse()
+        return response.status,response.read()
+    finally: connection.close()
+
+def state():
+    result=[]
+    for i in range(2):
+        with sqlite3.connect(work/f'db{i}') as db:
+            check(db.execute('PRAGMA integrity_check').fetchall()==[('ok',)],'capacity SQLite integrity')
+            check(not db.execute('PRAGMA foreign_key_check').fetchall(),'capacity FK integrity')
+            rows={t:sorted(db.execute('SELECT * FROM '+t).fetchall(),key=repr) for t in ('file','tag','file_tag','original_name','file_companion')}
+        files={str(p.relative_to(work/f'root{i}')):hashlib.sha256(p.read_bytes()).hexdigest() for p in (work/f'root{i}').rglob('*') if p.is_file()}
+        result.append((rows,files))
+    check(result[0]==result[1],'all target rows/bytes agree')
+    return result
+
+def stop():
+    global process
+    if process and process.poll() is None:
+        process.terminate();check(process.wait(timeout=8)==0,'clean shutdown after ENOSPC')
+    if log and not log.closed:log.close()
+    process=None
+
+try:
+    for kind in ('target-bytes','target-inodes','spool-bytes'):
+        work=base/kind;work.mkdir()
+        for name in ('root0','root1','spool'):(work/name).mkdir()
+        limited=work/('spool' if kind=='spool-bytes' else 'root1')
+        subprocess.run(['mount','-t','tmpfs','-o','size=2m,nr_inodes=64','phto-e2e-capacity',str(limited)],check=True,capture_output=True)
+        mounts.append(limited)
+        fs=os.statvfs(limited)
+        check(fs.f_blocks*fs.f_frsize<=2*1024*1024,'private filesystem is capped at 2MiB')
+        config=work/'test.toml'
+        config.write_text(''.join(f'[[targets]]\nroot="{work}/root{i}"\ndatabase="{work}/db{i}"\n' for i in range(2))+f'''[server]
+bind="127.0.0.1"
+port=20120
+threads=4
+max_upload_mb=16
+drain_timeout_s=2
+access_log=false
+[auth]
+database="{work}/auth.db"
+jwt_secret="{secret}"
+pbkdf2_iterations=1000
+''')
+        bootstrap=subprocess.run([ADMIN,str(config),'user','add','root','Root','--admin','--password-stdin'],input=password.encode(),capture_output=True,timeout=10)
+        check(bootstrap.returncode==0,'capacity bootstrap')
+        log=open(work/'daemon.log','wb')
+        process=subprocess.Popen([DAEMON,str(config)],stdout=log,stderr=log,env={**os.environ,'TMPDIR':str(work/'spool')})
+        token=None
+        deadline=time.monotonic()+8
+        while time.monotonic()<deadline:
+            check(process.poll() is None,'capacity daemon alive')
+            try:
+                if request('GET','/health')[0]==200:break
+            except OSError:pass
+            time.sleep(.03)
+        else:raise AssertionError('capacity daemon readiness deadline')
+        code,body=request('POST','/auth/login',{'login':'root','password':password})
+        check(code==200,'capacity login');token=json.loads(body)['token']
+        old=jpeg(kind+'-existing');oldid=hashlib.sha256(old).hexdigest()
+        check(request('PUT','/items',old,'existing.jpg')[0]==201,'seed acknowledged content')
+        baseline=state()
+        reservations=[]
+        if kind=='target-inodes':
+            # Consume only the tiny mount's inode quota; directories aren't media.
+            try:
+                for n in range(100):
+                    item=limited/f'reserve-{n}';item.mkdir();reservations.append(item)
+            except OSError as error:check(error.errno==errno.ENOSPC,'kernel inode exhaustion is ENOSPC')
+            else:raise AssertionError('inode exhaustion was not reached')
+        else:
+            # First establish a real kernel ENOSPC independently, then free probe
+            # bytes so the actual request reaches the same capacity naturally.
+            probe=limited/'capacity-probe'
+            try:
+                with probe.open('wb',buffering=0) as output:
+                    for n in range(8):output.write(b'x'*(1024*1024))
+            except OSError as error:check(error.errno==errno.ENOSPC,'kernel byte exhaustion is ENOSPC')
+            else:raise AssertionError('byte exhaustion was not reached')
+            finally:probe.unlink(missing_ok=True)
+        fresh=jpeg(kind+'-failed',large=True)
+        code,body=request('PUT','/items',fresh,'large.jpg')
+        check(code==500 and json.loads(body)['error']['code']=='Internal','real capacity failure never acknowledged')
+        for reservation in reversed(reservations):reservation.rmdir()
+        check(state()==baseline,'actual ENOSPC cleans all target partial files and metadata')
+        check(not list((work/'spool').iterdir()),'actual ENOSPC leaves no request spool')
+        check(request('GET',f'/items/{oldid}/content')==(200,old),'unrelated committed bytes survive actual ENOSPC')
+        # A small distinct retry fits the restored capacity and must work.
+        retry=jpeg(kind+'-retry');retryid=hashlib.sha256(retry).hexdigest()
+        check(request('PUT','/items',retry,'retry.jpg')[0]==201,'healthy retry after capacity fault')
+        check(request('GET',f'/items/{retryid}/content')==(200,retry),'capacity retry exact bytes')
+        state();stop()
+        subprocess.run(['umount',str(limited)],check=True,capture_output=True);mounts.remove(limited)
+        print('PASS: DATA-01 real '+kind+' ENOSPC in private 2MiB tmpfs',flush=True)
+    print(f'Results: {checks} assertions; real capacity and inode faults verified',flush=True)
+except BaseException:
+    if process and process.poll() is None:process.kill();process.wait(timeout=5)
+    if log and not log.closed:log.close()
+    for path in base.glob('*/daemon.log'):
+        text=path.read_text(errors='replace').replace(password,'[REDACTED]').replace(secret,'[REDACTED]')
+        print(text[-6000:])
+    raise
+finally:
+    if process and process.poll() is None:process.kill();process.wait(timeout=5)
+    for path in reversed(mounts):subprocess.run(['umount',str(path)],capture_output=True)
+    shutil.rmtree(base)
+PY

@@ -1,0 +1,262 @@
+#!/usr/bin/env bash
+# Plan0025 NET-01/02/03/05: canceled HTTP/TLS transfers and owned-resource recovery.
+# Ports19960–19979 regression,20160–20179 extended;1000 cancellations.
+set -euo pipefail
+for tool in python3 openssl; do command -v "$tool" >/dev/null || { echo "SKIP: $tool missing"; exit 77; }; done
+exec python3 -I - '@IMAGERD_BIN@' '@IMAGERADMIN_BIN@' '@JPEG_FIXTURE@' "${1:-regression}" <<'PY'
+import concurrent.futures
+import hashlib
+import http.client
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import socket
+import sqlite3
+import ssl
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+daemon,admin,fixture,mode=sys.argv[1:]
+assert mode in ('regression','extended')
+for path in (daemon,admin,fixture):assert Path(path).is_file(),'required input missing: '+path
+if not Path('/proc/self/status').is_file():print('SKIP: Linux /proc required');sys.exit(77)
+work=Path(tempfile.mkdtemp(prefix='phto-transfer-failures-'))
+process=log=None
+context=None
+base_port=20160 if mode=='extended' else 19960
+port=base_port
+secret='transfer-test-secret-with-at-least-32-bytes'
+password='TransferPass123'
+token=None
+checks=0
+expected={}
+
+def check(condition,label):
+    global checks
+    checks+=1
+    assert condition,label
+
+def req(method,path,body=None,headers=None):
+    c=(http.client.HTTPSConnection('localhost',port,timeout=15,context=context) if context else
+       http.client.HTTPConnection('127.0.0.1',port,timeout=15))
+    h=dict(headers or {})
+    if token:h['Authorization']='Bearer '+token
+    if isinstance(body,dict):body=json.dumps(body).encode();h['Content-Type']='application/json'
+    try:
+        c.request(method,path,body,h);r=c.getresponse();return r.status,dict(r.getheaders()),r.read()
+    finally:c.close()
+
+def client():
+    s=socket.create_connection(('127.0.0.1',port),timeout=10)
+    if context:s=context.wrap_socket(s,server_hostname='localhost')
+    s.settimeout(10)
+    return s
+
+def raw_headers(s):
+    data=b''
+    while b'\r\n\r\n' not in data:
+        block=s.recv(4096)
+        check(bool(block),'HTTP headers did not terminate prematurely')
+        data+=block
+        check(len(data)<65536,'HTTP header limit')
+    return data.split(b'\r\n\r\n',1)
+
+def resource():
+    fields={}
+    for line in Path(f'/proc/{process.pid}/status').read_text().splitlines():
+        if line.startswith(('VmRSS:','VmHWM:','Threads:')):fields[line.split(':')[0]]=int(line.split()[1])
+    fields['fds']=len(list(Path(f'/proc/{process.pid}/fd').iterdir()))
+    return fields
+
+def settle(baseline):
+    deadline=time.monotonic()+10
+    while time.monotonic()<deadline:
+        now=resource()
+        if not list((work/'spool').iterdir()) and now['fds']<=baseline['fds']+4:
+            check(now['Threads']<=baseline['Threads']+2,'worker count settles')
+            check(now['VmRSS']<=baseline['VmRSS']+128*1024,'cancellation RSS bounded by warm baseline+128MiB')
+            return now
+        time.sleep(.03)
+    raise AssertionError('canceled requests left descriptors or spool files after10s')
+
+def oracle():
+    states=[]
+    for i in range(2):
+        with sqlite3.connect(work/f'db{i}') as db:
+            check(db.execute('PRAGMA integrity_check').fetchall()==[('ok',)],'SQLite integrity')
+            check(not db.execute('PRAGMA foreign_key_check').fetchall(),'foreign-key integrity')
+            states.append({t:sorted(db.execute('SELECT * FROM '+t).fetchall(),key=repr)
+                           for t in ('file','tag','file_tag','original_name','file_companion')})
+            check({row[0] for row in states[-1]['file']}==set(expected),'only acknowledged media stored')
+        paths=set()
+        for ident,data in expected.items():
+            p=work/f'root{i}'/ident[:2]/(ident+'.jpg');paths.add(p)
+            check(p.is_file() and p.read_bytes()==data,'exact stored replica bytes')
+        check({p for p in (work/f'root{i}').rglob('*') if p.is_file()}==paths,'no partial/stray media')
+    check(states[0]==states[1],'all five target tables equal')
+
+def upload(data,name):
+    s,_,body=req('PUT','/items',data,{'X-Filename':name})
+    return s,json.loads(body)
+
+def sized(size,label):
+    data=Path(fixture).read_bytes()
+    comment=label.encode();head=b'\xff\xfe'+(len(comment)+2).to_bytes(2,'big')+comment
+    remaining=size-len(data)-len(head);parts=[]
+    while remaining:
+        n=min(65537,remaining)
+        if remaining-n in (1,2,3):n-=4
+        assert n>=4
+        parts.append(b'\xff\xfe'+(n-2).to_bytes(2,'big')+b'0'*(n-4));remaining-=n
+    return data[:2]+head+b''.join(parts)+data[2:]
+
+def start(tls=False):
+    global process,log,context,port,token
+    port=base_port+(1 if tls else 0)
+    context=ssl.create_default_context(cafile=str(work/'cert.pem')) if tls else None
+    config=''.join(f'[[targets]]\nroot="{work}/root{i}"\ndatabase="{work}/db{i}"\n' for i in range(2))
+    config+=f'''[server]
+bind="127.0.0.1"
+port={port}
+threads=8
+max_upload_mb=16
+drain_timeout_s=3
+access_log=false
+'''
+    if tls:config+=f'tls=true\ntls_cert="{work}/cert.pem"\ntls_key="{work}/key.pem"\n'
+    config+=f'[auth]\ndatabase="{work}/auth.db"\njwt_secret="{secret}"\npbkdf2_iterations=1000\n'
+    (work/'config.toml').write_text(config)
+    if not (work/'auth.db').exists():
+        result=subprocess.run([admin,str(work/'config.toml'),'user','add','root','Root','--admin','--password-stdin'],input=password.encode(),capture_output=True,timeout=10)
+        check(result.returncode==0,'bootstrap')
+    log=open(work/('tls.log' if tls else 'http.log'),'wb')
+    process=subprocess.Popen([daemon,str(work/'config.toml')],stdout=log,stderr=log,env={**os.environ,'TMPDIR':str(work/'spool')})
+    deadline=time.monotonic()+10
+    while True:
+        check(process.poll() is None,'daemon alive at readiness')
+        try:
+            if req('GET','/health')[0]==200:break
+        except OSError:pass
+        check(time.monotonic()<deadline,'readiness deadline');time.sleep(.03)
+    s,_,b=req('POST','/auth/login',{'login':'root','password':password})
+    check(s==200,'login');token=json.loads(b)['token']
+
+def stop():
+    global process
+    process.terminate();check(process.wait(timeout=8)==0,'owned daemon exits0 after all cancellations')
+    log.close();process=None
+
+def abort_upload(data,length,chunked=False):
+    with client() as s:
+        headers=(f'PUT /items HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nX-Filename: aborted.jpg\r\n'
+                 +('Transfer-Encoding: chunked\r\n' if chunked else f'Content-Length: {len(data)}\r\n')+'\r\n')
+        s.sendall(headers.encode())
+        if length:
+            if chunked:s.sendall(f'{length:x}\r\n'.encode()+data[:length]+b'\r\n')
+            else:s.sendall(data[:length])
+        # Withhold final bytes/zero chunk; closure must never dispatch this body.
+
+def abort_download(ident,offset,range_request=False):
+    with client() as s:
+        h=f'GET /items/{ident}/content HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n'
+        if range_request:h+='Range: bytes=0-8388607\r\n'
+        s.sendall((h+'\r\n').encode())
+        headers,prefix=raw_headers(s)
+        wanted=b'206' if range_request else b'200'
+        check(headers.split(b'\r\n',1)[0].split()[1]==wanted,'download status before client cancellation')
+        received=len(prefix)
+        while received<offset:
+            block=s.recv(min(16384,offset-received));check(bool(block),'response must still be streaming');received+=len(block)
+
+def run_transport(tls):
+    start(tls)
+    label='TLS' if tls else 'HTTP'
+    aborted=sized(9*1024*1024+200,label+'-cancelled-retry')
+    ident=hashlib.sha256(large).hexdigest()
+    s,result=upload(large,'seed.jpg')
+    check(s==(200 if ident in expected else 201) and result['id']==ident,'seed exact valid streaming file')
+    expected[ident]=large
+    # Warm all paths before resource baseline; allocator growth should not be mistaken for leakage.
+    abort_upload(aborted,65536);abort_download(ident,32768,True)
+    s,_,received=req('GET',f'/items/{ident}/content');check(s==200 and received==large,'warm full exact retrieval')
+    baseline=resource();settle(baseline);baseline=resource()
+    count=250 if mode=='extended' else 16
+    positions=(0,1,65535,65536,65537,8*1024*1024-1,8*1024*1024,8*1024*1024+1,len(aborted)-1)
+    for n in range(count):
+        abort_upload(aborted,positions[n%len(positions)],n%2==1)
+        abort_download(ident,(0,1,16383,16384,65537)[n%5],n%2==1)
+        if n%25==0:
+            settle(baseline)
+            check(req('GET','/health')[0]==200,'health after canceled batch')
+    now=settle(baseline)
+    print(f'MEASURE {label} cancellations={count*2}: baseline={baseline}, settled={now}',flush=True)
+    oracle()
+    # Several stalled ingress bodies coexist while another socket makes useful progress.
+    stalled=[]
+    try:
+        for _ in range(8):
+            s=client();s.sendall((f'PUT /items HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nX-Filename: stalled.jpg\r\nContent-Length: 1000000\r\n\r\n').encode()+b'x')
+            stalled.append(s)
+        began=time.monotonic();s,_,_=req('GET','/health')
+        check(s==200 and time.monotonic()-began<3,'NET-03 health completes within3s with8 stalled ingress clients')
+        payload=sized(20000,label+'-healthy')
+        s,body=upload(payload,'healthy.jpg');check(s==201 and body['id']==hashlib.sha256(payload).hexdigest(),'useful upload under stalled ingress')
+        expected[body['id']]=payload
+    finally:
+        for s in stalled:s.close()
+    settle(baseline)
+    # Four unread large responses occupy part of the eight-worker budget;
+    # remaining workers must still make progress. Full saturation/idle timeout
+    # policy is a separate characterization, not an assumed admission guarantee.
+    slow_readers=[]
+    try:
+        for _ in range(4):
+            s=client();s.setsockopt(socket.SOL_SOCKET,socket.SO_RCVBUF,4096)
+            s.sendall((f'GET /items/{ident}/content HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n\r\n').encode())
+            h,_=raw_headers(s);check(h.split(b'\r\n',1)[0].split()[1]==b'200','slow receiver admitted200')
+            slow_readers.append(s)
+        began=time.monotonic();s,_,_=req('GET','/health')
+        check(s==200 and time.monotonic()-began<3,'NET-03 health progresses with4 unread large responses and8workers')
+    finally:
+        for s in slow_readers:s.close()
+    settle(baseline)
+    # None of the canceled attempts can have registered this ID as a duplicate.
+    cancelled_id=hashlib.sha256(aborted).hexdigest()
+    s,body=upload(aborted,'retried.jpg')
+    check(s==(200 if cancelled_id in expected else 201),'first complete retry is fresh except previous transport completion')
+    check(body['id']==cancelled_id,'complete retry content identity')
+    expected[cancelled_id]=aborted
+    s,body=upload(aborted,'retried.jpg');check(s==200 and body['duplicate'],'second complete retry is the only duplicate')
+    s,_,received=req('GET',f'/items/{cancelled_id}/content');check(s==200 and received==aborted,'retry full response bytes exact')
+    oracle();stop()
+    print(f'PASS: NET-01/02/03 {label} interrupted transfers, retry, resources and healthy progress',flush=True)
+
+def interrupted(signum,frame):raise SystemExit(128+signum)
+signal.signal(signal.SIGTERM,interrupted);signal.signal(signal.SIGINT,interrupted)
+try:
+    for i in range(2):(work/f'root{i}').mkdir()
+    (work/'spool').mkdir()
+    subprocess.run(['openssl','req','-x509','-newkey','rsa:2048','-nodes','-days','1','-subj','/CN=localhost','-addext','subjectAltName=DNS:localhost','-keyout',str(work/'key.pem'),'-out',str(work/'cert.pem')],stdout=subprocess.PIPE,stderr=subprocess.PIPE,check=True,timeout=15)
+    large=sized(9*1024*1024+100,'download-seed')
+    aborted=sized(9*1024*1024+200,'cancelled-retry')
+    run_transport(False);run_transport(True)
+    print(f'Results: {checks} transfer assertions passed; mode={mode}',flush=True)
+except BaseException:
+    if process and process.poll() is None:process.kill();process.wait(timeout=5)
+    if log and not log.closed:log.flush()
+    for path in work.glob('*.log'):
+        text=path.read_text(errors='replace')
+        for value in (secret,password,token):
+            if value:text=text.replace(value,'<redacted>')
+        print(text[-6000:],file=sys.stderr)
+    raise
+finally:
+    if process and process.poll() is None:process.kill();process.wait(timeout=5)
+    if log and not log.closed:log.close()
+    shutil.rmtree(work)
+PY

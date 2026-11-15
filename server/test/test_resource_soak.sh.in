@@ -1,0 +1,276 @@
+#!/usr/bin/env bash
+# RES-01/02/04: real daemon resource envelope, repeated workload and catalog.
+# Ports 19860–19879 regression; 19880–19899 extended. Linux /proc required.
+set -euo pipefail
+command -v python3 >/dev/null || { echo 'SKIP: python3 missing'; exit 77; }
+exec python3 -I - '@IMAGERD_BIN@' '@IMAGERADMIN_BIN@' '@JPEG_FIXTURE@' '@HEIC_FIXTURE@' "${1:-regression}" <<'PY'
+import concurrent.futures
+import hashlib
+import http.client
+import json
+import os
+from pathlib import Path
+import random
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+
+daemon, admin, jpeg_path, heic_path, mode = sys.argv[1:]
+assert mode in ('regression', 'extended', 'model'), 'unknown resource-test mode'
+if not Path('/proc/self/status').exists():
+    print('SKIP: Linux /proc resource measurements required')
+    sys.exit(77)
+for path in (daemon, admin, jpeg_path, heic_path):
+    assert Path(path).is_file(), f'required input missing: {path}'
+work = Path(tempfile.mkdtemp(prefix='phto-resource-'))
+port = {'regression':19860, 'extended':19880, 'model':20080}[mode]
+process = None
+log = None
+token = None
+password = 'ResourcePass123'
+secret = 'resource-secret-with-at-least-32-bytes'
+expected = {}
+checks = 0
+
+def check(ok, message):
+    global checks
+    assert ok, message
+    checks += 1
+    print('PASS:', message, flush=True)
+
+def request(method, path, body=None, filename=None, auth=True):
+    connection = http.client.HTTPConnection('127.0.0.1', port, timeout=15)
+    headers = {}
+    if token and auth:
+        headers['Authorization'] = 'Bearer '+token
+    if filename:
+        headers['X-Filename'] = filename
+    if isinstance(body, dict):
+        body = json.dumps(body).encode()
+        headers['Content-Type'] = 'application/json'
+    try:
+        connection.request(method, path, body, headers)
+        response = connection.getresponse()
+        return response.status, response.read()
+    finally:
+        connection.close()
+
+def resources():
+    fields = {}
+    for line in Path(f'/proc/{process.pid}/status').read_text().splitlines():
+        if line.startswith(('VmRSS:', 'VmHWM:', 'Threads:')):
+            name, value, *_ = line.split()
+            fields[name.rstrip(':')] = int(value)
+    fields['fds'] = len(list(Path(f'/proc/{process.pid}/fd').iterdir()))
+    return fields
+
+def start(override=None):
+    global process, log, token
+    env = dict(os.environ)
+    env.pop('MALLOC_ARENA_MAX', None)
+    if override is not None:
+        env['MALLOC_ARENA_MAX'] = override
+    env['TMPDIR'] = str(work/'spool')
+    log = open(work/'daemon.log','ab')
+    process = subprocess.Popen([daemon,str(work/'config.toml')],stdout=log,stderr=log,env=env)
+    deadline = time.monotonic()+8
+    while time.monotonic()<deadline:
+        assert process.poll() is None, 'daemon exited at startup'
+        try:
+            if request('GET','/health',auth=False)[0] == 200:
+                break
+        except OSError:
+            pass
+        time.sleep(.04)
+    else:
+        raise AssertionError('readiness timeout')
+    status, body = request('POST','/auth/login',{'login':'root','password':password},auth=False)
+    check(status == 200, 'resource test login')
+    token = json.loads(body)['token']
+
+def stop():
+    global process
+    process.terminate()
+    check(process.wait(timeout=10) == 0, 'clean shutdown after resource workload')
+    log.close()
+    process = None
+
+def upload(data, name, duplicate=False):
+    ident = hashlib.sha256(data).hexdigest()
+    status, body = request('PUT','/items',data,name)
+    result = json.loads(body)
+    assert status == (200 if duplicate else 201) and result == {'id':ident,'duplicate':duplicate}, 'upload result/identity'
+    expected[ident] = (len(data), name.rsplit('.',1)[1])
+    return ident
+
+def variant(n):
+    value = f'fixed-seed-0024-{n:08}'.encode()
+    return jpeg[:2]+b'\xff\xfe'+(len(value)+2).to_bytes(2,'big')+value+jpeg[2:]
+
+def verify():
+    states = []
+    for i in range(2):
+        with sqlite3.connect(work/f'db{i}') as db:
+            check(db.execute('PRAGMA integrity_check').fetchall() == [('ok',)], 'resource SQLite integrity')
+            check(not db.execute('PRAGMA foreign_key_check').fetchall(), 'resource FK integrity')
+            states.append({t:sorted(db.execute(f'SELECT * FROM {t}').fetchall(),key=repr)
+                           for t in ('file','tag','file_tag','original_name','file_companion')})
+        found = {}
+        for p in (work/f'root{i}').rglob('*'):
+            if p.is_file():
+                digest = hashlib.file_digest(p.open('rb'),'sha256').hexdigest()
+                found[digest] = (p.stat().st_size,p.suffix[1:])
+                assert p.stem == digest and p.parent.name == digest[:2], 'stored shard/path'
+        check(found == expected, f'target {i} exact independent media manifest')
+    check(states[0] == states[1], 'all five resource workload tables identical')
+    check({row[0] for row in states[0]['file']} == set(expected), 'DB contains precisely acknowledged IDs')
+    check(not list((work/'spool').iterdir()), 'resource workload leaves no spools')
+
+try:
+    (work/'spool').mkdir()
+    text = ''
+    for i in range(2):
+        (work/f'root{i}').mkdir()
+        text += f'[[targets]]\nroot = "{work}/root{i}"\ndatabase = "{work}/db{i}"\n'
+    text += f'''[server]
+bind = "127.0.0.1"
+port = {port}
+threads = 8
+max_upload_mb = 128
+access_log = false
+[auth]
+database = "{work}/auth.db"
+jwt_secret = "{secret}"
+pbkdf2_iterations = 1000
+'''
+    (work/'config.toml').write_text(text)
+    result = subprocess.run([admin,str(work/'config.toml'),'user','add','root','Root','--admin','--password-stdin'],
+                            input=password.encode(),capture_output=True,timeout=10)
+    check(result.returncode == 0, 'resource bootstrap')
+    jpeg = Path(jpeg_path).read_bytes()
+    start()
+    if mode == 'regression':
+        heic = Path(heic_path).read_bytes()
+        baseline = resources()
+        # Existing fixture has real 12MP decoder cost; trailing zeros change SHA, not pixels.
+        for n in range(1,41):
+            upload(heic+b'\0'*n, f'h{n}.heic')
+        measured = resources()
+        print('MEASURE default HEIC sequential: '+json.dumps({'baseline':baseline,'after':measured}),flush=True)
+        check(measured['VmHWM'] < 400*1024, '40 server HEIC decodes peak below 400 MiB')
+        verify()
+        stop()
+        start(override='1')
+        environ = Path(f'/proc/{process.pid}/environ').read_bytes().split(b'\0')
+        check(b'MALLOC_ARENA_MAX=1' in environ, 'operator malloc override reaches daemon environment')
+        for n in range(1,9):
+            upload(heic+b'override'+bytes([n]),f'override{n}.heic')
+        print('MEASURE explicit malloc override: '+json.dumps(resources()),flush=True)
+        check(resources()['VmHWM'] < 400*1024, 'operator override remains within measured HEIC envelope')
+    elif mode == 'model':
+        # RUN-02: model every acknowledgement across mixed mutations and restarts.
+        rng=random.Random(25)
+        count=10000
+        tags={}
+        global_tags=set()
+        def put(n):
+            return upload(variant(n),f'model{n}.jpg')
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            for ident in pool.map(put,range(count)): tags[ident]=set()
+        def model_oracle():
+            verify()
+            for i in range(2):
+                with sqlite3.connect(work/f'db{i}') as db:
+                    actual_tags={row[0] for row in db.execute('SELECT name FROM tag')}
+                    actual_bindings=set(db.execute('SELECT file_id,tag_name FROM file_tag'))
+                    check(actual_tags==global_tags,'model global tag set')
+                    check(actual_bindings=={(ident,tag) for ident,values in tags.items() for tag in values},'model exact item-tag bindings')
+        next_index=count
+        for step in range(1000):
+            operation=rng.randrange(5)
+            ident=rng.choice(sorted(expected)) if expected else None
+            if operation==0 or ident is None:
+                ident=put(next_index); next_index+=1; tags[ident]=set()
+            elif operation==1:
+                status,_=request('DELETE','/items/'+ident)
+                assert status==204
+                del expected[ident]; del tags[ident]
+            elif operation==2:
+                selected={f'model-tag-{rng.randrange(20)}' for _ in range(rng.randrange(4))}
+                status,_=request('PUT','/items/'+ident+'/tags',{'tags':sorted(selected)})
+                assert status==200
+                tags[ident]=selected; global_tags.update(selected)
+            elif operation==3 and global_tags:
+                tag=rng.choice(sorted(global_tags))
+                status,_=request('DELETE','/tags/'+tag)
+                assert status==204
+                global_tags.remove(tag)
+                for values in tags.values(): values.discard(tag)
+            else:
+                status,body=request('GET','/items/'+ident+'/content')
+                assert status==200 and hashlib.sha256(body).hexdigest()==ident
+            if (step+1)%100==0:
+                model_oracle()
+                print(f'MEASURE RUN-02 seed=25 step={step+1} items={len(expected)} resources='+json.dumps(resources()),flush=True)
+            if (step+1)%250==0:
+                stop(); start(); model_oracle()
+        model_oracle()
+    else:
+        # Fixed seed, no randomized flaky scheduling or network fixture fetches.
+        for n in range(32):
+            upload(variant(n),f'warm{n}.jpg')
+        warm = resources()
+        for batch in range(5):
+            for n in range(200):
+                if n%4 == 0:
+                    status, _ = request('PUT','/items',b'corrupt','broken.jpg')
+                    assert status == 400, 'broken file must fail'
+                elif n%4 == 1:
+                    upload(variant(n%32),f'duplicate{n}.jpg',duplicate=True)
+                elif n%4 == 2:
+                    assert request('GET','/items?limit=50')[0] == 200
+                else:
+                    assert request('GET','/health',auth=False)[0] == 200
+            now = resources()
+            print(f'MEASURE soak batch {batch}: '+json.dumps(now),flush=True)
+            check(now['fds'] <= warm['fds']+8, 'soak FD count bounded by warm baseline +8')
+            check(now['Threads'] <= warm['Threads']+8, 'soak thread count bounded by warm baseline +8')
+            check(now['VmRSS'] <= warm['VmRSS']+64*1024, 'soak RSS bounded by warm baseline +64 MiB')
+        # 10k real valid unique JPEGs; two roots, ordinary public requests, no SQL seeding.
+        count = 10000
+        def put(n):
+            upload(variant(n),f'catalog{n}.jpg')
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            list(pool.map(put,range(32,count)))
+        ids = []
+        for offset in range(0,count+500,500):
+            status, body = request('GET',f'/items?offset={offset}&limit=500')
+            assert status == 200
+            ids.extend(item['id'] for item in json.loads(body)['items'])
+        check(len(ids)==count and len(set(ids))==count and set(ids)==set(expected), '10k catalog paginates exactly once')
+    verify()
+    stop()
+    print(f'Results: {checks} resource assertions passed ({mode})')
+except BaseException:
+    if process and process.poll() is None:
+        process.kill()
+        process.wait(timeout=5)
+    if log and not log.closed:
+        log.close()
+    text = (work/'daemon.log').read_text(errors='replace') if (work/'daemon.log').exists() else ''
+    for sensitive in (password, secret, token):
+        if sensitive:
+            text = text.replace(sensitive,'<redacted>')
+    print(text[-8000:])
+    raise
+finally:
+    if process and process.poll() is None:
+        process.kill()
+        process.wait(timeout=5)
+    if log and not log.closed:
+        log.close()
+    shutil.rmtree(work)
+PY

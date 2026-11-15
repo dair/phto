@@ -9,8 +9,41 @@
 #include <system_error>
 
 #include "FileTimestamp.h"
+#include "StreamHasher.h"
 
 namespace imager {
+
+namespace {
+
+// A root that failed after opening its output may still own a partial file.
+// Parallel rollback handles successful roots; this guard handles the failing one.
+class IncompleteWrite {
+public:
+  IncompleteWrite(std::ofstream& stream, std::filesystem::path path)
+    : m_stream(stream),
+      m_path(std::move(path)) {}
+
+  ~IncompleteWrite() {
+    if (!m_complete) {
+      if (m_stream.is_open()) {
+        m_stream.close();
+      }
+      std::error_code ignored;
+      std::filesystem::remove(m_path, ignored);
+    }
+  }
+
+  void complete() {
+    m_complete = true;
+  }
+
+private:
+  std::ofstream& m_stream;
+  std::filesystem::path m_path;
+  bool m_complete = false;
+};
+
+} // namespace
 
 FileStorage::FileStorage(std::vector<std::filesystem::path> roots, coro::ThreadPool& pool, metrics::Metrics& metrics)
   : m_roots(std::move(roots)),
@@ -37,10 +70,17 @@ coro::Task<void> FileStorage::writeToRoot(std::filesystem::path root, std::strin
   if (!out) {
     throw std::runtime_error("Cannot open for writing: " + path.string());
   }
+  IncompleteWrite cleanup(out, path);
   out.write(reinterpret_cast<const char*>(blob.data()), static_cast<std::streamsize>(blob.size()));
   if (!out) {
     throw std::runtime_error("Write failed: " + path.string());
   }
+  // Buffered errors can appear only while closing, after write() succeeded.
+  out.close();
+  if (!out) {
+    throw std::runtime_error("Cannot finish writing: " + path.string());
+  }
+  cleanup.complete();
   m_metrics.storage_bytes_written.add(blob.size());
 }
 
@@ -175,7 +215,9 @@ coro::Task<void> FileStorage::writeToRootFromDisk(
   if (!out) {
     throw std::runtime_error("Cannot open dest: " + destPath.string());
   }
+  IncompleteWrite cleanup(out, destPath);
 
+  StreamHasher copiedHash;
   std::vector<char> buf(STREAM_CHUNK_SIZE);
   while (in) {
     in.read(buf.data(), static_cast<std::streamsize>(buf.size()));
@@ -185,12 +227,23 @@ coro::Task<void> FileStorage::writeToRootFromDisk(
       if (!out) {
         throw std::runtime_error("Write failed: " + destPath.string());
       }
+      copiedHash.update(reinterpret_cast<const uint8_t*>(buf.data()), static_cast<size_t>(n));
       m_metrics.storage_bytes_written.add(static_cast<uint64_t>(n));
     }
   }
   if (in.bad()) {
     throw std::runtime_error("Read error: " + sourcePath.string());
   }
+  // Validation/hash and each root's copy use separate source reads. A source
+  // replacement or modification must not commit bytes under the previous hash.
+  if (copiedHash.finalize() != id) {
+    throw std::runtime_error("Source changed while storing: " + sourcePath.string());
+  }
+  out.close();
+  if (!out) {
+    throw std::runtime_error("Cannot finish writing: " + destPath.string());
+  }
+  cleanup.complete();
 }
 
 // ---------------------------------------------------------------------------

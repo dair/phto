@@ -45,7 +45,7 @@ record_fail() {
 # ---------------------------------------------------------------------------
 if ! command -v curl >/dev/null 2>&1; then
   echo "SKIP: curl not found — server_auth_test skipped"
-  exit 0
+  exit 77
 fi
 
 # ---------------------------------------------------------------------------

@@ -30,7 +30,7 @@ check() {
   else echo "FAIL: $name"; FAIL=$((FAIL + 1)); fi
 }
 
-if ! command -v python3 >/dev/null 2>&1; then echo "SKIP: python3 not found"; exit 0; fi
+if ! command -v python3 >/dev/null 2>&1; then echo "SKIP: python3 not found"; exit 77; fi
 for f in "$JPEG_FIXTURE" "$MOV_FIXTURE" "$HEIC_FIXTURE" "$AAE_FIXTURE"; do
   if [ ! -f "$f" ]; then echo "FATAL: fixture $f missing"; exit 1; fi
 done

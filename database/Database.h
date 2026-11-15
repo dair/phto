@@ -111,6 +111,10 @@ public:
   /// Delete a tag and all its bindings.  Throws NotFound if absent.
   void deleteTag(const std::string& name);
 
+  /// Delete only if the tag has no bindings, atomically; return whether deleted.
+  /// Used by compensation so a newly adopted tag cannot lose its bindings.
+  bool deleteTagIfUnbound(const std::string& name);
+
   /// Return all tags, optionally paginated.
   std::vector<std::string> getAllTags(std::optional<Pagination> page = std::nullopt);
 

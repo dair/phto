@@ -99,9 +99,21 @@ Config is read once at startup (no hot reload).
 
 ## Testing
 
-CPPUnit-based. Test suites (`ctest --preset default -N`, 46 tests): `metrics_tests`, `blob_tests`, `coro_tests`, `DatabaseTests`, `jpeg_validator_tests`, `test_validate_png`, `heic_validator_tests`, `nef_validator_tests`, `mov_validator_tests`, `aae_validator_tests`, `config_tests`, `auth_tests`, `auth_userstore_tests`, `auth_token_tests`, `auth_validation_tests`, `ImagerTests`, `ImagerMemoryTests`, `TimestampTests`, `imagestore_cli_tests`, `imagestore_memcheck`, `imagestore_heic_rss_test`, `imagestore_output_tests`, `imagestore_dryrun_streaming_tests`, `imageradmin_cli_tests`, and the server tests `server_health_test`, `server_auth_test`, `server_authz_test`, `server_json_tests`, `server_clientip_tests` (CPPUnit: client IP / `X-Forwarded-For`, access-log format incl. JSON lines), `server_items_test`, `server_content_test`, `server_list_test`, `server_item_tags_test`, `server_tags_test`, `server_users_test`, `server_hardening_test`, `server_tls_test`, `server_api_test`, `server_fixups_test`, `server_loose_ends_test`, `server_streaming_mem_test`, `server_metrics_test`, `server_access_log_json_test`, `server_heic_test`, `server_drain_test`, `server_aae_sidecars_test` (AAE sidecar naming, several AAEs per parent, legacy names; `AaeSidecarIntegrityTest` cases run inside `ImagerTests`) (shell tests run a live `imagerd`).
+CPPUnit-based. Test suites (`ctest --preset default -N`, 69 tests): `metrics_tests`, `blob_tests`, `coro_tests`, `DatabaseTests`, `jpeg_validator_tests`, `test_validate_png`, `heic_validator_tests`, `nef_validator_tests`, `mov_validator_tests`, `aae_validator_tests`, `config_tests`, `auth_tests`, `auth_userstore_tests`, `auth_token_tests`, `auth_validation_tests`, `ImagerTests`, `ImagerMemoryTests`, `TimestampTests`, `imagestore_cli_tests`, `imagestore_memcheck`, `imagestore_heic_rss_test`, `imagestore_output_tests`, `imagestore_dryrun_streaming_tests`, `imageradmin_cli_tests`, and the server tests `server_health_test`, `server_auth_test`, `server_authz_test`, `server_json_tests`, `server_clientip_tests` (CPPUnit: client IP / `X-Forwarded-For`, access-log format incl. JSON lines), `server_items_test`, `server_content_test`, `server_list_test`, `server_item_tags_test`, `server_tags_test`, `server_users_test`, `server_hardening_test`, `server_tls_test`, `server_api_test`, `server_fixups_test`, `server_loose_ends_test`, `server_streaming_mem_test`, `server_metrics_test`, `server_access_log_json_test`, `server_heic_test`, `server_drain_test`, `server_aae_sidecars_test` (AAE sidecar naming, several AAEs per parent, legacy names; `AaeSidecarIntegrityTest` cases run inside `ImagerTests`) (shell tests run a live `imagerd`).
 
 Use temporary directories for test databases and file storage; clean up in `tearDown()`.
+
+New standalone E2E journeys cover storage/DB compensation, CLI/API interoperability,
+persistence/replica restoration, concurrency, formats/transport, token/process lifecycle,
+and server resources. See [docs/testing/e2e.md](docs/testing/e2e.md) for scenario mapping
+and limits; use `python3 tools/run-e2e.py --lane regression` for a strict local run.
+The suite includes a fixture manifest prerequisite and an extended 10,000-item catalog.
+Crow also carries `crow-static-file-handle.patch` (pin an opened stream across deletion)
+and `crow-empty-response.patch` (respect explicit empty errors), applied idempotently.
+
+Follow-up scenarios, real capacity/nginx/large-file requirements, sanitizer results
+and known sidecar recovery findings are in [docs/testing/e2e-followup.md](docs/testing/e2e-followup.md).
+Package installation remains user-controlled; test scripts/workflow do not install packages.
 
 ## Design documents
 
@@ -130,6 +142,8 @@ Detailed plans live in `docs/plan/`:
 - **[0020.TIMESTAMPS](docs/plan/0020.TIMESTAMPS.md)** — Preserve original file timestamps
 - **[0021.REORGANIZATION](docs/plan/0021.REORGANIZATION.md)** — Workspace/submodule reorganization
 - **[0022.SERVER](docs/plan/0022.SERVER.md)** — Phase 2 HTTP(S) REST server: Crow, JWT auth, users, items, tags, TLS
+- **[0025.E2E_REMAINING](docs/plan/0025.E2E_REMAINING.md)** — Follow-up scenarios; results and limits in docs/testing/e2e-followup.md
+- **[0024.E2E_TESTING](docs/plan/0024.E2E_TESTING.md)** — E2E scenarios, current implementation/coverage in docs/testing/e2e.md
 - **[0023.TRANSCODING](docs/plan/0023.TRANSCODING.md)** — Content transcoding and format negotiation for `GET /items/{id}/content` (proposal, not implemented)
 
 Implementation status is tracked in **[docs/analysis/ANALYSIS.md](docs/analysis/ANALYSIS.md)** — Phase 1 core complete; 0002 (multi-target DB), 0003 (coroutine parallelism), 0004 (refactoring), 0007–0010 (HEIC/NEF/MOV/AAE validators), and 0013 (progress tracking) implemented. 0005 (metrics) partially wired. 0006 (`imagestore` CLI) substantially implemented. **Phase 2 (0022) is implemented** (`auth/`, `server/`/`imagerd`, `imageradmin`; checkpoints A1–J4); see [docs/user/API.md](docs/user/API.md) and [docs/user/DEPLOYMENT.md](docs/user/DEPLOYMENT.md). ANALYSIS.md covers Phase 1 in detail and has a dated Phase 2 summary section.

@@ -1,0 +1,287 @@
+#!/usr/bin/env bash
+# Plan0025 AUTH2-01/02/03, NET-05: admission-time auth and complete route-policy matrix.
+# Reserved port block19940–19959; independent real two-target daemon.
+set -euo pipefail
+command -v python3 >/dev/null || { echo 'SKIP: python3 missing'; exit 77; }
+exec python3 -I - '@IMAGERD_BIN@' '@IMAGERADMIN_BIN@' '@JPEG_FIXTURE@' <<'PY'
+import base64
+import concurrent.futures
+import hashlib
+import hmac
+import http.client
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import socket
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+daemon, admin, fixture = sys.argv[1:]
+for path in (daemon,admin,fixture):
+    assert Path(path).is_file(), 'missing required input: '+path
+work=Path(tempfile.mkdtemp(prefix='phto-auth-admission-'))
+process=log=None
+port=19940
+secret='admission-test-secret-with-at-least-32-bytes'
+password='AdmissionPass123'
+tokens=[]
+checks=0
+expected={}
+
+def check(condition,message):
+    global checks
+    checks+=1
+    assert condition,message
+
+def req(method,path,body=None,token=None,headers=None,connection=None):
+    own=connection is None
+    c=connection or http.client.HTTPConnection('127.0.0.1',port,timeout=8)
+    h=dict(headers or {})
+    if token is not None:
+        h['Authorization']='Bearer '+token
+    if isinstance(body,dict):
+        body=json.dumps(body).encode();h['Content-Type']='application/json'
+    try:
+        c.request(method,path,body,h)
+        r=c.getresponse()
+        return r.status,dict(r.getheaders()),r.read()
+    finally:
+        if own:c.close()
+
+def api(method,path,body=None,token=None,status=None):
+    s,h,b=req(method,path,body,token)
+    if status is not None:check(s==status,f'{method} {path}: expected {status}, got {s}')
+    return json.loads(b) if b else None
+
+def login(name):
+    result=api('POST','/auth/login',{'login':name,'password':password},status=200)
+    tokens.append(result['token'])
+    return result['token']
+
+def user(name,is_admin=False):
+    api('POST','/users',{'login':name,'fullName':name,'password':password,'isAdmin':is_admin},root,201)
+    return login(name)
+
+def snapshot():
+    states=[]
+    for i in range(2):
+        with sqlite3.connect(work/f'db{i}') as db:
+            check(db.execute('PRAGMA integrity_check').fetchall()==[('ok',)],'database integrity')
+            check(not db.execute('PRAGMA foreign_key_check').fetchall(),'foreign-key integrity')
+            state={table:sorted(db.execute('SELECT * FROM '+table).fetchall(),key=repr)
+                   for table in ('file','tag','file_tag','original_name','file_companion')}
+            states.append(state)
+            check({row[0] for row in state['file']}==set(expected),'exact acknowledged item set')
+        media={}
+        for p in (work/f'root{i}').rglob('*'):
+            if p.is_file():media[p.relative_to(work/f'root{i}').as_posix()]=p.read_bytes()
+        check(set(media)=={ident[:2]+'/'+ident+'.jpg' for ident in expected},'no extra stored files')
+        for ident,data in expected.items():check(media[ident[:2]+'/'+ident+'.jpg']==data,'stored exact bytes')
+    check(states[0]==states[1],'all five replica tables match')
+    return states[0]
+
+def jwt(source,exp):
+    header,payload,_=source.split('.')
+    claims=json.loads(base64.urlsafe_b64decode(payload+'='*(-len(payload)%4)))
+    claims['exp']=exp
+    encode=lambda b:base64.urlsafe_b64encode(b).rstrip(b'=').decode()
+    unsigned=header+'.'+encode(json.dumps(claims,separators=(',',':')).encode())
+    result=unsigned+'.'+encode(hmac.new(secret.encode(),unsigned.encode(),hashlib.sha256).digest())
+    tokens.append(result)
+    return result
+
+def wait_no_spools():
+    deadline=time.monotonic()+5
+    while list((work/'spool').iterdir()) and time.monotonic()<deadline:time.sleep(.02)
+    check(not list((work/'spool').iterdir()),'request spool cleaned after rejected admission')
+
+def pending(method,path,body,token,spooled=False):
+    s=socket.create_connection(('127.0.0.1',port),timeout=8)
+    s.sendall((f'{method} {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n'
+               f'X-Filename: held.jpg\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n').encode()+body[:1])
+    if spooled:
+        deadline=time.monotonic()+5
+        while not list((work/'spool').iterdir()) and time.monotonic()<deadline:time.sleep(.01)
+        check(bool(list((work/'spool').iterdir())),'receive spool proves header admission occurred')
+    return s
+
+def finish(s,body,wanted):
+    try:
+        s.sendall(body[1:])
+        response=http.client.HTTPResponse(s);response.begin()
+        status=response.status; data=response.read()
+        check(status==wanted,f'held request admission expected {wanted}, got {status}')
+        if wanted in (401,403):
+            check(json.loads(data)['error']['code'] in ('Unauthorized','Forbidden'),'rejection envelope')
+            if wanted==401:check(response.getheader('WWW-Authenticate')=='Bearer','Bearer challenge after revocation')
+    finally:s.close()
+    wait_no_spools()
+
+def admission():
+    before=snapshot()
+    for action in ('disable','delete','expire'):
+        name='held_'+action
+        token=user(name)
+        if action=='expire':token=jwt(token,int(time.time())+2)
+        check(req('GET','/auth/me',token=token)[0]==200,'token valid before request')
+        s=pending('PUT','/items',image,token,True)
+        if action=='disable':api('PATCH','/users/'+name,{'enabled':False},root,204)
+        elif action=='delete':api('DELETE','/users/'+name,token=root,status=204)
+        else:
+            deadline=time.monotonic()+6
+            while req('GET','/auth/me',token=token)[0]==200 and time.monotonic()<deadline:time.sleep(.05)
+            check(req('GET','/auth/me',token=token)[0]==401,'token expires before final body byte')
+        finish(s,image,401)
+        check(snapshot()==before,'revoked upload never mutates media')
+    role=user('held_admin',True)
+    body=json.dumps({'login':'must_not_exist','fullName':'No','password':password,'isAdmin':False}).encode()
+    s=pending('POST','/users',body,role)
+    api('PATCH','/users/held_admin',{'isAdmin':False},root,204)
+    finish(s,body,403)
+    api('GET','/users/must_not_exist',token=root,status=404)
+    # Password changes do not revoke an existing token, including an admitted upload.
+    token=user('held_password')
+    data=image[:2]+b'\xff\xfe\x00\x06PASS'+image[2:]
+    s=pending('PUT','/items',data,token,True)
+    api('PATCH','/users/held_password',{'password':'ChangedAdmission123'},root,204)
+    finish(s,data,201)
+    expected[hashlib.sha256(data).hexdigest()]=data
+    snapshot()
+    print('PASS: AUTH2-01 request admission rechecks expiry, disabled/deleted accounts and role; password semantics retained',flush=True)
+
+def matrix():
+    token=user('matrix_user')
+    ident=next(iter(expected))
+    api('POST','/tags',{'name':'matrix'},root,201)
+    api('PUT',f'/items/{ident}/tags',{'tags':['matrix']},root,200)
+    target=user('matrix_target')
+    cases=[('GET','/auth/me',None,False),('POST','/auth/password',{'oldPassword':password,'newPassword':'MatrixPass123'},False),
+           ('GET','/stats',None,False),('GET','/metrics',None,True),('PUT','/items',image,False),('GET','/items',None,False),
+           ('GET',f'/items/{ident}',None,False),('DELETE',f'/items/{ident}',None,False),
+           ('GET',f'/items/{ident}/content',None,False),('GET',f'/items/{ident}/tags',None,False),
+           ('PUT',f'/items/{ident}/tags',{'tags':[]},False),('POST',f'/items/{ident}/tags',{'tag':'extra'},False),
+           ('DELETE',f'/items/{ident}/tags/matrix',None,False),('GET','/tags',None,False),
+           ('POST','/tags',{'name':'mustnotcreate'},False),('DELETE','/tags/matrix',None,False),
+           ('GET','/users',None,True),('POST','/users',{'login':'mustnotcreate','fullName':'No','password':password,'isAdmin':False},True),
+           ('GET','/users/matrix_target',None,True),('PATCH','/users/matrix_target',{'enabled':False},True),('DELETE','/users/matrix_target',None,True)]
+    before=snapshot()
+    with sqlite3.connect(work/'auth.db') as db:auth_before=db.execute('SELECT * FROM user ORDER BY login').fetchall()
+    expired=jwt(token,int(time.time())-60)
+    for method,path,body,admin_only in cases:
+        for bad in (None,'malformed.jwt.token',expired):
+            s,h,b=req(method,path,body,bad,{'X-Filename':'matrix.jpg'})
+            check(s==401,f'route auth {method} {path}: {s}')
+            check(h.get('WWW-Authenticate')=='Bearer','all protected401 responses include Bearer challenge')
+        if admin_only:
+            check(req(method,path,body,token)[0]==403,f'nonadmin route denied {method} {path}')
+    # Both Range and cache short-circuit paths must still authenticate.
+    for headers in ({'Range':'bytes=0-19'},{'If-None-Match':'*'},{'If-None-Match':'"'+ident+'"','Range':'bytes=0-19'}):
+        check(req('GET',f'/items/{ident}/content',token=expired,headers=headers)[0]==401,'conditional/range401')
+    check(snapshot()==before,'all matrix rejections preserve media')
+    with sqlite3.connect(work/'auth.db') as db:check(db.execute('SELECT * FROM user ORDER BY login').fetchall()==auth_before,'all matrix rejections preserve accounts')
+    check(req('GET','/health')[0]==200,'public health remains anonymous')
+    # Reuse the actual socket before and after live revocation, no cached identity.
+    connection=http.client.HTTPConnection('127.0.0.1',port,timeout=8)
+    check(req('GET',f'/items/{ident}/content',token=token,connection=connection)[0]==200,'keepalive content initially allowed')
+    api('PATCH','/users/matrix_user',{'enabled':False},root,204)
+    check(req('GET',f'/items/{ident}/content',token=token,headers={'If-None-Match':'*'},connection=connection)[0]==401,'NET-05 keepalive conditional request sees revocation')
+    connection.close()
+    print(f'PASS: AUTH2-02 all {len(cases)} protected method/route pairs reject three bad-token states without mutation',flush=True)
+
+def mutation(actor,target,action):
+    if action=='delete':return req('DELETE','/users/'+target,token=actor)[0]
+    return req('PATCH','/users/'+target,{'enabled':False} if action=='disable' else {'isAdmin':False},actor)[0]
+
+def admin_races():
+    global root
+    for index,(left,right) in enumerate((('disable','delete'),('delete','demote'),('disable','demote'))):
+        a=user('race_a'+str(index),True);b=user('race_b'+str(index),True)
+        # Remove every enabled admin except these two, retaining ordinary root session for restoration.
+        api('PATCH','/users/root',{'isAdmin':False},root,204)
+        spare='disabled_spare'+str(index)
+        api('POST','/users',{'login':spare,'fullName':spare,'password':password,'isAdmin':True},a,201)
+        api('PATCH','/users/'+spare,{'enabled':False},a,204)
+        barrier=threading.Barrier(2)
+        def run(actor,target,action):
+            barrier.wait(timeout=5);return mutation(actor,target,action)
+        with concurrent.futures.ThreadPoolExecutor(2) as pool:
+            outcomes=list(pool.map(lambda args:run(*args),[(a,'race_b'+str(index),left),(b,'race_a'+str(index),right)]))
+        check(all(s in (204,401,403,409) for s in outcomes),'guarded race has only legal statuses')
+        with sqlite3.connect(work/'auth.db') as db:
+            rows=db.execute('SELECT login FROM user WHERE is_admin=1 AND enabled=1').fetchall()
+        check(len(rows)==1,'one enabled admin survives mixed last-admin race')
+        survivor=a if rows[0][0]=='race_a'+str(index) else b
+        api('PATCH','/users/root',{'isAdmin':True},survivor,204)
+        root=login('root')
+        for name in ('race_a'+str(index),'race_b'+str(index)):
+            status=req('GET','/users/'+name,token=root)[0]
+            if status==200:api('PATCH','/users/'+name,{'isAdmin':False},root,204)
+    # One API-vs-CLI pair exercises the distinct UserStore connections/SQLite locks.
+    other=user('cli_race',True)
+    barrier=threading.Barrier(2)
+    def cli_action():
+        barrier.wait(timeout=5)
+        return subprocess.run([admin,str(work/'config.toml'),'user','disable','root'],capture_output=True,timeout=12).returncode
+    def api_action():
+        barrier.wait(timeout=5);return mutation(root,'cli_race','delete')
+    with concurrent.futures.ThreadPoolExecutor(2) as pool:
+        f1=pool.submit(cli_action);f2=pool.submit(api_action);codes=(f1.result(),f2.result())
+    check(codes[0] in (0,2) and codes[1] in (204,401,409),'CLI/API mixed guard outcome')
+    with sqlite3.connect(work/'auth.db') as db:rows=db.execute('SELECT login FROM user WHERE is_admin=1 AND enabled=1').fetchall()
+    check(len(rows)==1,'cross-process disable/delete cannot remove final admin')
+    if rows[0][0]=='cli_race':api('PATCH','/users/root',{'enabled':True},other,204)
+    root=login('root')
+    print('PASS: AUTH2-03 disable/delete/demote API races, disabled spare and CLI/API guarded race',flush=True)
+
+def interrupted(signum,frame):raise SystemExit(128+signum)
+signal.signal(signal.SIGTERM,interrupted);signal.signal(signal.SIGINT,interrupted)
+try:
+    for i in range(2):(work/f'root{i}').mkdir()
+    (work/'spool').mkdir()
+    (work/'config.toml').write_text(''.join(f'[[targets]]\nroot="{work}/root{i}"\ndatabase="{work}/db{i}"\n' for i in range(2))+f'''[server]
+bind="127.0.0.1"
+port={port}
+threads=8
+max_upload_mb=16
+access_log=false
+[auth]
+database="{work}/auth.db"
+jwt_secret="{secret}"
+issuer="admission"
+pbkdf2_iterations=1000
+max_login_failures=1000
+max_ip_failures=100000
+''')
+    result=subprocess.run([admin,str(work/'config.toml'),'user','add','root','Root','--admin','--password-stdin'],input=password.encode(),capture_output=True,timeout=10)
+    check(result.returncode==0,'bootstrap succeeds')
+    log=open(work/'daemon.log','wb')
+    process=subprocess.Popen([daemon,str(work/'config.toml')],stdout=log,stderr=log,env={**os.environ,'TMPDIR':str(work/'spool')})
+    deadline=time.monotonic()+10
+    while True:
+        check(process.poll() is None,'daemon remains alive')
+        try:
+            if req('GET','/health')[0]==200:break
+        except OSError:pass
+        check(time.monotonic()<deadline,'readiness deadline');time.sleep(.03)
+    root=login('root');image=Path(fixture).read_bytes()
+    admission();matrix();admin_races();snapshot()
+    process.terminate();check(process.wait(timeout=8)==0,'daemon drains after admission tests')
+    print(f'Results: {checks} auth-admission assertions passed',flush=True)
+except BaseException:
+    if process and process.poll() is None:process.kill();process.wait(timeout=5)
+    if log:log.flush()
+    text=(work/'daemon.log').read_text(errors='replace') if (work/'daemon.log').exists() else ''
+    for value in [secret,password,*tokens]:text=text.replace(value,'<redacted>')
+    print(text[-8000:],file=sys.stderr)
+    raise
+finally:
+    if process and process.poll() is None:process.kill();process.wait(timeout=5)
+    if log:log.close()
+    shutil.rmtree(work)
+PY

@@ -1,0 +1,380 @@
+#!/usr/bin/env bash
+# ING-03/04/05/12, GET-02/03, OPS-01/02 deltas; ports 19820–19839.
+# Tests exact thresholds with structurally valid JPEG COM segments; no renamed
+# MOV fixture is presented as independent MP4 coverage. All networking is local.
+set -euo pipefail
+for tool in python3 openssl; do
+    command -v "$tool" >/dev/null || { echo "SKIP: $tool unavailable"; exit 77; }
+done
+exec python3 -I - '@IMAGERD_BIN@' '@IMAGERADMIN_BIN@' '@JPEG_FIXTURE@' '@PNG_FIXTURE@' '@MOV_FIXTURE@' '@HEIC_FIXTURE@' '@NEF_FIXTURE@' '@AAE_FIXTURE@' <<'PY'
+import hashlib
+import http.client
+import json
+import pathlib
+import shutil
+import signal
+import socket
+import sqlite3
+import ssl
+import subprocess
+import sys
+import tempfile
+import time
+import traceback
+import urllib.parse
+
+DAEMON, ADMIN, JPEG, PNG, MOV, HEIC, NEF, AAE = sys.argv[1:]
+for path in sys.argv[1:]:
+    if not pathlib.Path(path).is_file():
+        raise SystemExit('FAIL: required input missing: ' + path)
+work = pathlib.Path(tempfile.mkdtemp(prefix='phto-formats-'))
+process = None
+log = None
+expected = {}
+checks = failures = 0
+token = None
+context = None
+hostname = '127.0.0.1'
+
+def require(condition, message):
+    global checks
+    checks += 1
+    if not condition:
+        raise AssertionError(message)
+
+def request(method, path, body=None, headers=None, authenticated=True):
+    conn = (http.client.HTTPSConnection(hostname, port, timeout=30, context=context) if context else http.client.HTTPConnection(hostname, port, timeout=30))
+    headers = dict(headers or {})
+    if token and authenticated:
+        headers['Authorization'] = 'Bearer ' + token
+    if isinstance(body, dict):
+        body = json.dumps(body).encode()
+        headers['Content-Type'] = 'application/json'
+    try:
+        conn.request(method, path, body=body, headers=headers)
+        response = conn.getresponse()
+        return response.status, {k.lower(): v for k, v in response.getheaders()}, response.read()
+    finally:
+        conn.close()
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+def api(method, path, body=None):
+    status, headers, data = request(method, path, body)
+    return status, json.loads(data) if data else None
+
+def upload(payload, name, path='/items'):
+    status, headers, data = request('PUT', path, payload, {'X-Filename': name} if name else {})
+    return status, json.loads(data)
+
+def jpeg_sized(size, label='boundary'):
+    original = pathlib.Path(JPEG).read_bytes()
+    remain = size - len(original)
+    pieces = [original[:2]]
+    require(remain >= 4, 'fixture size below minimum')
+    while remain:
+        length = min(remain, 65537)
+        if 0 < remain - length < 4:
+            length -= 4 - (remain - length)
+        text = (label.encode() + bytes(length))[:length-4]
+        pieces.append(b'\xff\xfe' + (length - 2).to_bytes(2, 'big') + text)
+        remain -= length
+    pieces.append(original[2:])
+    result = b''.join(pieces)
+    require(len(result) == size, 'exact fixture size')
+    return result
+
+def oracle():
+    snapshots = []
+    for n in (1, 2):
+        root = work / ('root%d' % n)
+        with sqlite3.connect(work / ('media%d.db' % n)) as db:
+            require(db.execute('PRAGMA integrity_check').fetchall() == [('ok',)], 'SQLite integrity')
+            require(not db.execute('PRAGMA foreign_key_check').fetchall(), 'foreign key integrity')
+            snapshots.append({table: sorted(db.execute('SELECT * FROM ' + table).fetchall(), key=repr) for table in ('file', 'tag', 'file_tag', 'original_name', 'file_companion')})
+            rows = db.execute('SELECT id,ext FROM file').fetchall()
+            require({ident for ident, _ in rows} == set(expected), 'unexpected stored IDs')
+            companions = dict(db.execute('SELECT file_id,storage_id FROM file_companion'))
+            owned = set()
+            for ident, ext in rows:
+                sid = companions.get(ident, ident)
+                path = root / sid[:2] / (sid + ext)
+                require(path.is_file() and path.read_bytes() == expected[ident], 'stored exact bytes ' + ident)
+                owned.add(path.relative_to(root))
+            require(owned == {p.relative_to(root) for p in root.rglob('*') if p.is_file()}, 'stray stored files')
+    require(snapshots[0] == snapshots[1], 'five-table target parity')
+
+def formats():
+    fixtures = [(JPEG, 'photo.JPG', 'image/jpeg'), (PNG, 'image.png', 'image/png'), (MOV, 'clip.mov', 'video/quicktime'), (HEIC, 'image.heic', 'image/heic'), (NEF, 'image.nef', 'image/x-nikon-nef'), (AAE, 'orphan.aae', 'application/xml')]
+    for path, name, mime in fixtures:
+        data = pathlib.Path(path).read_bytes()
+        status, body = upload(data, name)
+        require(status == 201 and body['id'] == sha(data) and not body['duplicate'], 'valid fixture ' + name)
+        expected[sha(data)] = data
+        status, headers, received = request('GET', '/items/' + sha(data) + '/content')
+        require(status == 200 and received == data and headers['content-type'] == mime, 'retrieved format ' + name)
+        status, body = upload(b'invalid-format-fixture', name)
+        require(status == 400 and body['error']['code'] == 'BrokenFile', 'invalid format ' + name)
+    # These exercise documented suffix aliases, not independent container fixtures.
+    for path, alias in ((JPEG, 'photo.jpeg'), (HEIC, 'photo.heif')):
+        data = pathlib.Path(path).read_bytes()
+        status, body = upload(data, alias)
+        require(status == 200 and body['duplicate'] and body['id'] == sha(data), 'suffix alias identity ' + alias)
+    for suffix in ('.heic', '.heif'):
+        data = pathlib.Path(HEIC).read_bytes()
+        status, body = upload(data[:len(data)//2], 'truncated' + suffix)
+        require(status == 400 and body['error']['code'] == 'BrokenFile', 'strict HEIC truncation rejection ' + suffix)
+    for data, name, expected_status in ((b'', 'empty.jpg', 400), (b'garbage', 'unknown.xyz', 415), (pathlib.Path(JPEG).read_bytes(), 'mismatch.png', 400)):
+        require(upload(data, name)[0] == expected_status, 'invalid input ' + name)
+    oracle()
+
+def filenames():
+    original = pathlib.Path(JPEG).read_bytes()
+    for name in ('../escaped.JPG', r'C:\source\escaped.JPG'):
+        require(upload(original, name)[0] == 200, 'basename normalization ' + name)
+    require(upload(original, 'header.jpg', '/items?filename=query.png')[0] == 200, 'filename header precedence')
+    require(upload(original, '', '/items?filename=' + urllib.parse.quote('space + ü.jpg'))[0] == 200, 'Unicode/query filename')
+    for name in ('a'*252 + '.jpg', '.', '..', 'bad\x00.jpg', 'bad\x7f.jpg'):
+        status, _ = upload(original, '', '/items?filename=' + urllib.parse.quote(name))
+        require(status == 400, 'invalid filename ' + repr(name))
+    require(upload(original, '')[0] == 400, 'missing filename')
+    require(not (work / 'escaped.JPG').exists(), 'no traversal write')
+    oracle()
+
+def boundaries():
+    for size in (8*1024*1024 - 1, 8*1024*1024, 8*1024*1024 + 1, 9*1024*1024):
+        data = jpeg_sized(size)
+        status, body = upload(data, 'boundary%d.jpg' % size)
+        require(status == 201 and body['id'] == sha(data), 'threshold ingest %d' % size)
+        expected[sha(data)] = data
+        status, _, content = request('GET', '/items/' + sha(data) + '/content')
+        require(status == 200 and content == data, 'threshold exact bytes %d' % size)
+    too_large = pathlib.Path(AAE).read_bytes() + b' ' * (8*1024*1024 + 1 - pathlib.Path(AAE).stat().st_size)
+    status, body = upload(too_large, 'oversize.aae')
+    require(status == 413 and body['error']['code'] == 'TooLarge', 'AAE beyond stream threshold')
+    # Valid JSON objects padded with legal JSON whitespace: boundary is body length,
+    # not field validation or a syntactically invalid giant string.
+    for size in (65535, 65536, 65537):
+        name = 'json-boundary-%d' % size
+        data = json.dumps({'name': name}).encode()
+        data += b' ' * (size-len(data))
+        status, _, response = request('POST', '/tags', data, {'Content-Type': 'application/json'})
+        require(status == (201 if size <= 65536 else 413), 'JSON exact cap %d: %d' % (size, status))
+    oracle()
+
+def expect_rejection():
+    for path, length, authenticated, wanted in (('/items', 9*1024*1024+1, True, 413), ('/tags', 65537, True, 413), ('/items', 9*1024*1024+1, False, 401)):
+        with socket.create_connection(('127.0.0.1', port), timeout=5) as client:
+            headers = ['PUT %s HTTP/1.1' % path if path == '/items' else 'POST %s HTTP/1.1' % path, 'Host: localhost', 'X-Filename: large.jpg', 'Content-Length: %d' % length, 'Expect: 100-continue', 'Connection: close']
+            if authenticated:
+                headers.append('Authorization: Bearer ' + token)
+            client.sendall(('\r\n'.join(headers) + '\r\n\r\n').encode())
+            # Do not send any body: early rejection must arrive on headers alone.
+            reader = client.makefile('rb')
+            status_line = reader.readline(4096)
+            require(status_line.startswith(('HTTP/1.1 %d ' % wanted).encode()), 'Expect early status: ' + repr(status_line))
+            received_headers = {}
+            while True:
+                line = reader.readline(65536)
+                if line in (b'\r\n', b'\n', b''):
+                    break
+                k, v = line.decode('latin1').split(':', 1)
+                received_headers[k.lower()] = v.strip()
+            if wanted == 413:
+                require(received_headers.get('connection', '').lower() == 'close', 'early 413 must close connection')
+    oracle()
+
+def ranges_and_etags():
+    data = max(expected.values(), key=len)
+    ident = sha(data)
+    size = len(data)
+    cases = [('bytes=0-99', 206, data[:100], 'bytes 0-99/%d' % size), ('bytes=100-', 206, data[100:100+8*1024*1024], 'bytes 100-%d/%d' % (min(size-1, 100+8*1024*1024-1), size)), ('bytes=-73', 206, data[-73:], 'bytes %d-%d/%d' % (size-73, size-1, size)), ('bytes=%d-%d' % (size-10, size+10), 206, data[-10:], 'bytes %d-%d/%d' % (size-10, size-1, size)), ('bytes=-0', 416, b'', 'bytes */%d' % size), ('bytes=%d-' % size, 416, b'', 'bytes */%d' % size), ('bytes=garbage', 200, data, None), ('bytes=0-10,20-30', 200, data, None), ('bytes=20-10', 200, data, None)]
+    for value, wanted, content, crange in cases:
+        status, headers, body = request('GET', '/items/' + ident + '/content', headers={'Range': value})
+        require(status == wanted and body == content, 'exact range ' + value)
+        if crange:
+            require(headers.get('content-range') == crange, 'Content-Range ' + value)
+    for etag in ('"' + ident + '"', 'W/"' + ident + '"', '"other", W/"' + ident + '"', '*'):
+        status, headers, body = request('GET', '/items/' + ident + '/content', headers={'If-None-Match': etag, 'Range': 'bytes=0-99'})
+        require(status == 304 and not body and headers['etag'] == '"' + ident + '"', 'conditional range ' + etag)
+    require(request('GET', '/items/' + ident + '/content', headers={'If-None-Match': '"other"'})[0] == 200, 'nonmatching ETag')
+    require(request('GET', '/items/' + ident + '/content', headers={'If-None-Match': '*'}, authenticated=False)[0] == 401, 'conditional content must authenticate')
+    # Read two keep-alive responses through one buffered reader: an undeclared
+    # fallback error body would corrupt the next status line even when a client
+    # trusting Content-Length:0 incorrectly appeared to see an empty response.
+    with socket.create_connection(('127.0.0.1', port), timeout=5) as client:
+        path = '/items/' + ident + '/content'
+        first = 'GET %s HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer %s\r\nRange: bytes=-0\r\n\r\n' % (path, token)
+        second = 'GET %s HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer %s\r\nRange: bytes=0-5\r\nConnection: close\r\n\r\n' % (path, token)
+        client.sendall(first.encode())
+        reader = client.makefile('rb')
+        for index, (wanted, content) in enumerate(((416, b''), (206, data[:6]))):
+            if index == 1:
+                client.sendall(second.encode())
+            line = reader.readline(4096)
+            require(line.startswith(('HTTP/1.1 %d ' % wanted).encode()), 'keep-alive range response framing ' + repr(line))
+            headers = {}
+            while True:
+                line = reader.readline(65536)
+                if line == b'\r\n':
+                    break
+                require(bool(line) and b':' in line, 'complete keep-alive response header')
+                key, value = line.decode('latin1').split(':', 1)
+                headers[key.lower()] = value.strip()
+            body = reader.read(int(headers['content-length']))
+            require(body == content, 'keep-alive range body bytes')
+
+def start():
+    global process, log
+    log = open(work / ('tls.log' if context else 'http.log'), 'wb')
+    process = subprocess.Popen([DAEMON, str(work / 'test.toml')], stdout=log, stderr=log)
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            raise RuntimeError('daemon exited during startup')
+        try:
+            if request('GET', '/health', authenticated=False)[0] == 200:
+                return
+        except OSError:
+            time.sleep(.05)
+    raise RuntimeError('daemon readiness deadline')
+
+def stop():
+    process.terminate()
+    require(process.wait(timeout=15) == 0, 'clean shutdown')
+    log.close()
+
+def tls_journey():
+    global port, context, hostname
+    stop()
+    cert = work / 'cert.pem'
+    key = work / 'key.pem'
+    subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1', '-subj', '/CN=localhost', '-addext', 'subjectAltName=DNS:localhost', '-keyout', str(key), '-out', str(cert)], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
+    config = (work / 'test.toml').read_text().replace('port=%d' % port, 'port=%d' % (port+1))
+    config = config.replace('[server]', '[server]\ntls=true\ntls_cert="%s"\ntls_key="%s"' % (cert, key))
+    (work / 'test.toml').write_text(config)
+    port += 1
+    context = ssl.create_default_context(cafile=str(cert))
+    hostname = 'localhost'
+    start()
+    data = jpeg_sized(20000, 'TLS-JOURNEY')
+    status, body = upload(data, 'verified-tls.jpg')
+    require(status == 201 and body['id'] == sha(data), 'verified TLS upload')
+    expected[sha(data)] = data
+    status, headers, body = request('GET', '/items/' + sha(data) + '/content', headers={'X-Request-Id': 'tls-content-check'})
+    require(status == 200 and body == data, 'verified TLS download')
+    require(headers.get('x-request-id') == 'tls-content-check', 'request ID round trip over TLS')
+    hostname = '127.0.0.1'
+    try:
+        request('GET', '/health', authenticated=False)
+    except ssl.SSLCertVerificationError:
+        require(True, 'hostname mismatch rejected')
+    else:
+        require(False, 'hostname mismatch unexpectedly trusted')
+    hostname = 'localhost'
+    oracle()
+    # Prime a keep-alive connection before drain, and hold another request in its
+    # upload body. The latter keeps the process alive while we test a late request.
+    late = http.client.HTTPSConnection(hostname, port, timeout=10, context=context)
+    holding = http.client.HTTPSConnection(hostname, port, timeout=10, context=context)
+    drain_data = jpeg_sized(24000, 'TLS-DRAIN')
+    try:
+        late.request('GET', '/health')
+        response = late.getresponse()
+        require(response.status == 200, 'prime TLS keep-alive')
+        response.read()
+        holding.putrequest('PUT', '/items')
+        holding.putheader('Authorization', 'Bearer ' + token)
+        holding.putheader('X-Filename', 'tls-drain.jpg')
+        holding.putheader('Content-Length', str(len(drain_data)))
+        holding.endheaders()
+        holding.send(drain_data[:1])
+        # A fresh health response establishes that the server has scheduled work
+        # after accepting the TLS upload headers; listener closure is the drain barrier.
+        require(request('GET', '/health')[0] == 200, 'server responsive before TLS drain')
+        process.terminate()
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            with socket.socket() as probe:
+                if probe.connect_ex(('127.0.0.1', port)) != 0:
+                    break
+            time.sleep(.02)
+        else:
+            raise AssertionError('TLS listener did not stop accepting during drain')
+        late.request('GET', '/health', headers={'X-Request-Id': 'tls-drain-check'})
+        response = late.getresponse()
+        headers = {k.lower(): v for k, v in response.getheaders()}
+        body = response.read()
+        require(response.status == 503 and json.loads(body)['error']['code'] == 'ServiceUnavailable', 'late TLS request gets drain503')
+        require(headers.get('retry-after', '').isdigit() and headers.get('connection', '').lower() == 'close', 'TLS503 retry/close headers')
+        require(headers.get('x-request-id') == 'tls-drain-check', 'TLS503 request ID')
+        holding.send(drain_data[1:])
+        response = holding.getresponse()
+        body = json.loads(response.read())
+        require(response.status == 201 and body['id'] == sha(drain_data), 'accepted TLS upload completes during drain')
+        expected[sha(drain_data)] = drain_data
+        require(process.wait(timeout=15) == 0, 'TLS drain clean exit')
+    finally:
+        late.close()
+        holding.close()
+    oracle()
+
+def interrupted(signum, frame):
+    raise SystemExit(128+signum)
+signal.signal(signal.SIGTERM, interrupted)
+signal.signal(signal.SIGINT, interrupted)
+try:
+    # Two consecutive ports are needed for HTTP then TLS.
+    for port in range(19820, 19839, 2):
+        probes = []
+        try:
+            for n in (port, port+1):
+                probe = socket.socket()
+                probes.append(probe)
+                probe.bind(('127.0.0.1', n))
+            break
+        except OSError:
+            continue
+        finally:
+            for probe in probes:
+                probe.close()
+    else:
+        raise RuntimeError('no available formats ports')
+    for n in (1, 2):
+        (work / ('root%d' % n)).mkdir()
+    cfg = work / 'test.toml'
+    cfg.write_text(''.join('[[targets]]\nroot="%s/root%d"\ndatabase="%s/media%d.db"\n' % (work, n, work, n) for n in (1, 2)) + '\n[server]\nbind="127.0.0.1"\nport=%d\nthreads=4\nmax_upload_mb=9\n[auth]\ndatabase="%s/auth.db"\njwt_secret="formats-test-secret-at-least-32-bytes"\nissuer="e2e"\ntoken_ttl_seconds=3600\n' % (port, work))
+    subprocess.run([ADMIN, str(cfg), 'user', 'add', 'root', 'Root', '--admin', '--password-stdin'], input=b'rootpass123', stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True, timeout=20)
+    start()
+    status, body = api('POST', '/auth/login', {'login': 'root', 'password': 'rootpass123'})
+    require(status == 200, 'bootstrap login')
+    token = body['token']
+    for name, fn in [('ING-03/04 valid formats and rejected payloads', formats), ('ING-05 filenames', filenames), ('ING-12 / OPS-02 exact limits', boundaries), ('OPS-02 Expect header-only rejection', expect_rejection), ('GET-02/03 exact ranges and ETags', ranges_and_etags), ('OPS-01 verified TLS content journey', tls_journey)]:
+        try:
+            fn()
+            print('PASS:', name, flush=True)
+        except Exception:
+            failures += 1
+            print('FAIL:', name, flush=True)
+            traceback.print_exc()
+    if process.poll() is None:
+        stop()
+except Exception:
+    failures += 1
+    traceback.print_exc()
+finally:
+    if process is not None and process.poll() is None:
+        process.kill()
+        process.wait(timeout=5)
+    if log and not log.closed:
+        log.close()
+    if failures:
+        for name in ('http.log', 'tls.log'):
+            path = work / name
+            if path.exists():
+                print(path.read_text(errors='replace')[-12000:])
+    shutil.rmtree(work)
+print('Results: %d assertions, %d failed scenarios' % (checks, failures))
+sys.exit(1 if failures else 0)
+PY

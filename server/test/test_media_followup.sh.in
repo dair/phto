@@ -1,0 +1,249 @@
+#!/usr/bin/env bash
+# MEDIA-01/02/04/05. Ports20020–20079, independent blocks per mode.
+set -euo pipefail
+command -v python3 >/dev/null || { echo 'SKIP: python3 missing'; exit 77; }
+exec python3 -I - '@IMAGERD_BIN@' '@IMAGERADMIN_BIN@' '@IMAGESTORE_BIN@' '@JPEG_FIXTURE@' '@MOV_FIXTURE@' '@HEIC_FIXTURE@' '@NEF_FIXTURE@' '@PNG_FIXTURE@' '@AAE_FIXTURE@' '@MEDIA_FIXTURE_BIN@' '@CMAKE_BINARY_DIR@' "${1:-limits}" <<'PY'
+import concurrent.futures
+import hashlib
+import http.client
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import sqlite3
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+
+daemon, admin, store, jpeg_path, mov_path, heic_path, nef_path, png_path, aae_path, generator, build, mode = sys.argv[1:]
+assert mode in ('limits','corpus','large')
+if mode == 'corpus' and not shutil.which('ffmpeg'):
+    print('SKIP: ffmpeg needed for generated MP4/HEVC corpus'); sys.exit(77)
+parent = Path(build)/'e2e-large' if mode == 'large' else None
+if parent:
+    parent.mkdir(exist_ok=True)
+    if shutil.disk_usage(parent).free < 15*1024**3:
+        print('SKIP: 15 GiB free workspace disk required for real >4GiB copies'); sys.exit(77)
+work = Path(tempfile.mkdtemp(prefix='phto-media-',dir=parent))
+port = {'limits':20020,'corpus':20040,'large':20060}[mode]
+process = None
+log = None
+token = None
+secret = 'media-followup-secret-at-least-32-bytes'
+password = 'MediaPassword123'
+checks = 0
+expected = {}
+
+def check(ok, name):
+    global checks
+    assert ok,name
+    checks += 1
+    print('PASS:',name,flush=True)
+
+def digest(path):
+    with open(path,'rb') as source:
+        return hashlib.file_digest(source,'sha256').hexdigest()
+
+def cli(binary,*args,data=None,code=0):
+    run = subprocess.run([binary,*map(str,args)],input=data,capture_output=True,timeout=240)
+    assert run.returncode==code,(str(args),run.returncode,run.stderr.decode(errors='replace')[-2000:])
+    return run.stdout+run.stderr
+
+def config(limits=None,cap=16):
+    text=''
+    for i in range(2):
+        (work/f'root{i}').mkdir(exist_ok=True)
+        text+=f'[[targets]]\nroot="{work}/root{i}"\ndatabase="{work}/db{i}"\n'
+    if limits:
+        text+='[file_size_limits]\n'+''.join(f'{ext}="{size}B"\n' for ext,size in limits.items())
+    text+=f'''[server]
+bind="127.0.0.1"
+port={port}
+threads=8
+max_upload_mb={cap}
+access_log=false
+[auth]
+database="{work}/auth.db"
+jwt_secret="{secret}"
+pbkdf2_iterations=1000
+'''
+    (work/'config.toml').write_text(text)
+
+def request(method,path,body=None,filename=None,extra_headers=None):
+    connection=http.client.HTTPConnection('127.0.0.1',port,timeout=30)
+    headers={'Authorization':'Bearer '+token} if token else {}
+    headers.update(extra_headers or {})
+    if filename: headers['X-Filename']=filename
+    if isinstance(body,dict):
+        body=json.dumps(body).encode(); headers['Content-Type']='application/json'
+    try:
+        connection.request(method,path,body,headers)
+        response=connection.getresponse()
+        return response.status,dict(response.getheaders()),response.read()
+    finally: connection.close()
+
+def start():
+    global process,log,token
+    log=open(work/'daemon.log','ab')
+    process=subprocess.Popen([daemon,str(work/'config.toml')],stdout=log,stderr=log)
+    deadline=time.monotonic()+10
+    while time.monotonic()<deadline:
+        assert process.poll() is None,'startup failed'
+        try:
+            if request('GET','/health')[0]==200: break
+        except OSError: pass
+        time.sleep(.04)
+    else: raise AssertionError('readiness timeout')
+    status,_,body=request('POST','/auth/login',{'login':'root','password':password})
+    check(status==200,'media login'); token=json.loads(body)['token']
+
+def stop():
+    global process
+    process.terminate(); check(process.wait(timeout=10)==0,'media clean shutdown')
+    log.close(); process=None
+
+def oracle():
+    snapshots=[]
+    for i in range(2):
+        with sqlite3.connect(work/f'db{i}') as db:
+            check(db.execute('PRAGMA integrity_check').fetchall()==[('ok',)],'media DB integrity')
+            check(not db.execute('PRAGMA foreign_key_check').fetchall(),'media FK integrity')
+            snapshots.append({t:sorted(db.execute('SELECT * FROM '+t).fetchall(),key=repr) for t in ('file','tag','file_tag','original_name','file_companion')})
+            rows=db.execute('SELECT id,size,ext FROM file').fetchall()
+            check({r[0] for r in rows}==set(expected),'precise expected IDs')
+        paths=set()
+        for ident,size,ext in rows:
+            path=work/f'root{i}'/ident[:2]/(ident+ext)
+            check(path.stat().st_size==size and digest(path)==ident,'independent stored size and full hash')
+            paths.add(path)
+        check(paths=={p for p in (work/f'root{i}').rglob('*') if p.is_file()},'no stray media')
+    check(snapshots[0]==snapshots[1],'all five media tables agree')
+
+def accept(data,name):
+    ident=hashlib.sha256(data).hexdigest()
+    status,_,body=request('PUT','/items',data,name)
+    check(status==201 and json.loads(body)=={'id':ident,'duplicate':False},'fresh content '+name+' status='+str(status)+' response='+body[:200].decode(errors='replace'))
+    expected[ident]=len(data)
+    status,headers,body=request('GET','/items/'+ident+'/content')
+    check(status==200 and body==data,'exact HTTP content '+name)
+    return ident,headers
+
+def sized_jpeg(size):
+    base=Path(jpeg_path).read_bytes(); remaining=size-len(base); pieces=[base[:2]]
+    while remaining:
+        length=min(remaining,65537)
+        if remaining-length in (1,2,3): length-=4
+        assert length>=4
+        pieces.append(b'\xff\xfe'+(length-2).to_bytes(2,'big')+b'x'*(length-4)); remaining-=length
+    return b''.join(pieces)+base[2:]
+
+def limits():
+    # Payload remains fixed and valid; vary each independent format cap by one byte.
+    sources={'jpg':Path(jpeg_path),'mov':Path(mov_path),'heic':Path(heic_path),'nef':Path(nef_path),'png':Path(png_path),'aae':Path(aae_path)}
+    for delta in (-1,0,1):
+        config({ext:path.stat().st_size+delta for ext,path in sources.items()})
+        start()
+        for ext,path in sources.items():
+            payload=path.read_bytes(); status,_,body=request('PUT','/items',payload,'limit-'+ext+'.'+ext)
+            ident=hashlib.sha256(payload).hexdigest()
+            want=413 if delta<0 else (200 if ident in expected else 201)
+            check(status==want,'per-format API limit '+ext+' delta='+str(delta))
+            if delta<0: check(json.loads(body)['error']['code']=='TooLarge','per-format cap error code')
+            else: expected[ident]=len(payload)
+        stop()
+        for path in sources.values():
+            code=2 if delta<0 else 0
+            cli(store,'--config',work/'config.toml','--dry-run','--quiet',data=(str(path)+'\n').encode(),code=code)
+            cli(store,'--config',work/'config.toml','--quiet',data=(str(path)+'\n').encode(),code=code)
+            check(True,'CLI real/dry-run cap '+path.suffix)
+        oracle()
+    # Independent transport cap can reject a format-legal payload.
+    config({'jpg':2*1024**2},cap=1); start()
+    status,_,_=request('PUT','/items',sized_jpeg(1024**2+1),'transport.jpg')
+    check(status==413,'server cap takes effect below format cap'); stop(); oracle()
+
+def corpus():
+    cli(generator,work/'corpus')
+    # Generated containers are independently encoded, not renamed existing fixtures.
+    for name,codec,size in [('genuine.mp4','libx264','128x96'),('hevc4k.mov','libx265','3840x2160')]:
+        args=['-hide_banner','-loglevel','error','-f','lavfi','-i','testsrc2=size='+size+':rate=2','-frames:v','2','-c:v',codec,'-threads','1']
+        if codec=='libx265': args+=['-x265-params','pools=1:frame-threads=1:log-level=error','-tag:v','hvc1']
+        cli(shutil.which('ffmpeg'),*args,str(work/'corpus'/name))
+    config(cap=64); start()
+    fixtures=list((work/'corpus').iterdir())+[Path(heic_path),Path(nef_path)]
+    for path in fixtures:
+        _,headers=accept(path.read_bytes(),path.name)
+        mime={'.heif':'image/heic','.mp4':'video/mp4','.mov':'video/quicktime','.jpg':'image/jpeg','.png':'image/png','.heic':'image/heic','.nef':'image/x-nikon-nef'}[path.suffix]
+        check(headers.get('Content-Type')==mime,'fresh extension MIME '+path.suffix)
+        if path.suffix in ('.mov','.mp4'):
+            original=path.read_bytes(); padding=9*1024**2-len(original)
+            padded=original+struct.pack('>I4s',padding,b'free')+b'\0'*(padding-8)
+            accept(padded,'streamed-short'+path.suffix)
+    # Real decoder diversity, fixed worker counts; measurements, not arbitrary global RSS thresholds.
+    for workers in (1,4,8):
+        def put(path):
+            status,_,body=request('PUT','/items',path.read_bytes(),path.name)
+            assert status==200 and json.loads(body)['duplicate']
+        start_time=time.monotonic()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool: list(pool.map(put,fixtures*2))
+        fields=[line for line in Path(f'/proc/{process.pid}/status').read_text().splitlines() if line.startswith(('VmRSS:','VmHWM:'))] if Path('/proc').exists() else []
+        print('MEASURE MEDIA-05 workers='+str(workers)+' seconds='+str(round(time.monotonic()-start_time,3))+' '+repr(fields),flush=True)
+        check(True,'mixed decoder workload workers='+str(workers))
+    oracle(); stop()
+
+def large():
+    config(cap=5000); start()
+    for size in (2*1024**3+65536,4*1024**3+65536):
+        source=work/'large.mov'; base=Path(mov_path).read_bytes(); atom=size-len(base)
+        with source.open('wb') as file:
+            file.write(base)
+            file.write(struct.pack('>I4s',atom,b'free') if atom<2**32 else struct.pack('>I4sQ',1,b'free',atom))
+            file.seek(size-1); file.write(b'\0')
+        ident=digest(source)
+        for duplicate in (False,True):
+            connection=http.client.HTTPConnection('127.0.0.1',port,timeout=240)
+            connection.putrequest('PUT','/items'); connection.putheader('Authorization','Bearer '+token)
+            connection.putheader('X-Filename','large.mov'); connection.putheader('Content-Length',str(size)); connection.endheaders()
+            with source.open('rb') as file:
+                while block:=file.read(4*1024**2): connection.send(block)
+            response=connection.getresponse(); body=json.loads(response.read()); status=response.status; connection.close()
+            check(status==(200 if duplicate else 201) and body=={'id':ident,'duplicate':duplicate},'real large upload/duplicate size='+str(size))
+        expected[ident]=size
+        connection=http.client.HTTPConnection('127.0.0.1',port,timeout=240)
+        connection.request('GET','/items/'+ident+'/content',headers={'Authorization':'Bearer '+token})
+        response=connection.getresponse(); hash=hashlib.sha256(); received=0
+        while block:=response.read(4*1024**2): hash.update(block); received+=len(block)
+        check(response.status==200 and int(response.getheader('Content-Length'))==size and received==size and hash.hexdigest()==ident,'complete large download exact hash/length')
+        connection.close()
+        status,headers,body=request('GET','/items/'+ident+'/content',extra_headers={'Range':f'bytes={size-73}-'})
+        with source.open('rb') as file:
+            file.seek(size-73); ending=file.read(73)
+        check(status==206 and body==ending and headers.get('Content-Range')==f'bytes {size-73}-{size-1}/{size}',
+              'near-EOF large Range uses full-width offsets')
+        oracle(); stop()
+        cli(store,'--config',work/'config.toml','--dry-run','--quiet',data=(str(source)+'\n').encode())
+        cli(store,'--config',work/'config.toml','--delete','--quiet',data=(str(source)+'\n').encode())
+        expected.pop(ident); oracle(); check(source.exists(),'CLI delete preserves large source')
+        source.unlink(); start()
+    stop()
+
+def interrupted(signum,frame): raise SystemExit(128+signum)
+signal.signal(signal.SIGTERM,interrupted); signal.signal(signal.SIGINT,interrupted)
+try:
+    config(); cli(admin,work/'config.toml','user','add','root','Root','--admin','--password-stdin',data=password.encode())
+    {'limits':limits,'corpus':corpus,'large':large}[mode]()
+    print(f'Results: {checks} media assertions passed ({mode})',flush=True)
+except BaseException:
+    if log: log.flush()
+    text=(work/'daemon.log').read_text(errors='replace') if (work/'daemon.log').exists() else ''
+    for value in (secret,password,token):
+        if value: text=text.replace(value,'<redacted>')
+    print(text[-6000:]); raise
+finally:
+    if process and process.poll() is None: process.kill(); process.wait(timeout=5)
+    if log and not log.closed: log.close()
+    shutil.rmtree(work)
+PY

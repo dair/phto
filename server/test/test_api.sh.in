@@ -25,7 +25,7 @@ check() {   # check <name> <cmd...>
 
 for tool in curl python3; do
   if ! command -v "$tool" >/dev/null 2>&1; then
-    echo "SKIP: $tool not found — server_api_test skipped"; exit 0
+    echo "SKIP: $tool not found — server_api_test skipped"; exit 77
   fi
 done
 

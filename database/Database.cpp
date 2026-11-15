@@ -87,6 +87,8 @@ static constexpr std::string_view SQL_FILE_COUNT = "SELECT COUNT(*) FROM file";
 
 static constexpr std::string_view SQL_INSERT_TAG = "INSERT INTO tag (name) VALUES (?)";
 static constexpr std::string_view SQL_DELETE_TAG = "DELETE FROM tag WHERE name = ?";
+static constexpr std::string_view SQL_DELETE_UNBOUND_TAG =
+  "DELETE FROM tag WHERE name = ? AND NOT EXISTS (SELECT 1 FROM file_tag WHERE tag_name = ?)";
 static constexpr std::string_view SQL_SELECT_ALL_TAGS = "SELECT name FROM tag ORDER BY name";
 static constexpr std::string_view SQL_SELECT_ALL_TAGS_PAGE = "SELECT name FROM tag ORDER BY name LIMIT ? OFFSET ?";
 static constexpr std::string_view SQL_TAG_EXISTS = "SELECT 1 FROM tag WHERE name = ? LIMIT 1";
@@ -200,7 +202,10 @@ struct Database::Impl {
   // Step a statement that must produce SQLITE_DONE; throws on any other code.
   void mustDone(sqlite3_stmt* stmt, DatabaseErrorCode onConstraint, const std::string& constraintMsg) {
     int rc = sqlite3_step(stmt);
-    if (rc == SQLITE_CONSTRAINT) {
+    // A trigger's RAISE(ABORT) is not a duplicate/foreign-key violation.
+    // In particular addFile callers translate ConstraintViolation to a
+    // successful duplicate result, so preserve trigger failures as errors.
+    if (rc == SQLITE_CONSTRAINT && sqlite3_extended_errcode(db.get()) != SQLITE_CONSTRAINT_TRIGGER) {
       throw DatabaseException(onConstraint, constraintMsg);
     }
     if (rc != SQLITE_DONE) {
@@ -372,6 +377,16 @@ void Database::deleteTag(const std::string& name) {
   if (sqlite3_changes(m_impl->db.get()) == 0) {
     throw DatabaseException(DatabaseErrorCode::NotFound, "Tag not found: " + name);
   }
+}
+
+bool Database::deleteTagIfUnbound(const std::string& name) {
+  auto t = m_impl->writeTimer();
+  std::unique_lock lock(m_impl->mutex);
+  auto stmt = m_impl->prepare(SQL_DELETE_UNBOUND_TAG);
+  sqlite3_bind_text(stmt.get(), 1, name.c_str(), -1, SQLITE_STATIC);
+  sqlite3_bind_text(stmt.get(), 2, name.c_str(), -1, SQLITE_STATIC);
+  m_impl->mustDone(stmt.get(), DatabaseErrorCode::QueryFailed, "deleteTagIfUnbound failed");
+  return sqlite3_changes(m_impl->db.get()) != 0;
 }
 
 std::vector<std::string> Database::getAllTags(std::optional<Pagination> page) {

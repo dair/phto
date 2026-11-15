@@ -514,3 +514,92 @@ add_test(
 )
 
 set_tests_properties(server_aae_sidecars_test PROPERTIES TIMEOUT 120)
+
+# Plan 0024: standalone process journeys; port blocks documented in each script.
+set(IMAGESTORE_BIN "${CMAKE_BINARY_DIR}/imagestore/imagestore")
+set(NEF_FIXTURE "${CMAKE_SOURCE_DIR}/validations/nef/test/fixtures/valid.nef")
+set(PNG_FIXTURE "${CMAKE_SOURCE_DIR}/validations/png/test/testimg.png")
+set(AAE_FIXTURE "${CMAKE_SOURCE_DIR}/validations/aae/test/fixtures/valid.aae")
+foreach(journey storage_faults interop persistence concurrency formats lifecycle_e2e resource_soak)
+    configure_file("${CMAKE_CURRENT_SOURCE_DIR}/test_${journey}.sh.in"
+                   "${CMAKE_CURRENT_BINARY_DIR}/test_${journey}.sh" @ONLY)
+    add_test(NAME server_${journey}_test
+             COMMAND bash "${CMAKE_CURRENT_BINARY_DIR}/test_${journey}.sh")
+    set_tests_properties(server_${journey}_test PROPERTIES
+        TIMEOUT 240 SKIP_RETURN_CODE 77 LABELS "e2e;regression")
+endforeach()
+add_test(NAME server_resource_extended_test
+         COMMAND bash "${CMAKE_CURRENT_BINARY_DIR}/test_resource_soak.sh" extended)
+set_tests_properties(server_resource_extended_test PROPERTIES
+    TIMEOUT 600 SKIP_RETURN_CODE 77 LABELS "e2e;extended")
+# Preserve each existing test's timeout while making missing-tool skips visible.
+get_property(server_tests DIRECTORY PROPERTY TESTS)
+foreach(test_name IN LISTS server_tests)
+    if(NOT test_name MATCHES "(json_tests|clientip_tests|resource_extended_test)$")
+        set_tests_properties(${test_name} PROPERTIES
+            SKIP_RETURN_CODE 77 LABELS "e2e;regression")
+    endif()
+endforeach()
+set_property(TEST server_api_test server_interop_test server_persistence_test
+             APPEND PROPERTY LABELS smoke)
+set_property(TEST server_storage_faults_test APPEND PROPERTY LABELS fault)
+
+# Hash-check the real corpus before any new process journey is launched.
+find_program(E2E_PYTHON python3)
+if(E2E_PYTHON)
+    add_test(NAME server_fixture_manifest_test
+             COMMAND "${E2E_PYTHON}" "${CMAKE_CURRENT_SOURCE_DIR}/check_e2e_fixtures.py"
+                     "${CMAKE_SOURCE_DIR}")
+else()
+    add_test(NAME server_fixture_manifest_test
+             COMMAND bash -c "echo 'SKIP: python3 missing'; exit 77")
+endif()
+set_tests_properties(server_fixture_manifest_test PROPERTIES
+    TIMEOUT 10 SKIP_RETURN_CODE 77 LABELS "e2e;smoke;regression;extended;fault"
+    FIXTURES_SETUP e2e_corpus)
+foreach(journey storage_faults interop persistence concurrency formats lifecycle_e2e resource_soak resource_extended)
+    set_tests_properties(server_${journey}_test PROPERTIES FIXTURES_REQUIRED e2e_corpus)
+endforeach()
+
+# Plan0025: follow-up failure windows, admission and media coverage.
+find_package(JPEG REQUIRED)
+find_package(PNG REQUIRED)
+find_package(libheif REQUIRED)
+add_executable(e2e_media_fixtures E2eMediaFixtures.cpp)
+target_link_libraries(e2e_media_fixtures PRIVATE JPEG::JPEG PNG::PNG heif)
+set(MEDIA_FIXTURE_BIN "${CMAKE_CURRENT_BINARY_DIR}/e2e_media_fixtures")
+add_executable(e2e_mutable_source_driver mutable_source_driver.cpp)
+target_link_libraries(e2e_mutable_source_driver PRIVATE libimager)
+set(MUTABLE_SOURCE_DRIVER "${CMAKE_CURRENT_BINARY_DIR}/e2e_mutable_source_driver")
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_library(e2e_fault_io SHARED fault_io.c)
+    target_link_libraries(e2e_fault_io PRIVATE ${CMAKE_DL_LIBS})
+    set(FAULT_IO_LIB "${CMAKE_CURRENT_BINARY_DIR}/libe2e_fault_io.so")
+endif()
+function(phto_followup_test name source labels timeout)
+        configure_file("${CMAKE_CURRENT_SOURCE_DIR}/${source}"
+                       "${CMAKE_CURRENT_BINARY_DIR}/${name}.sh" @ONLY)
+        add_test(NAME ${name} COMMAND bash "${CMAKE_CURRENT_BINARY_DIR}/${name}.sh" ${ARGN})
+        set_tests_properties(${name} PROPERTIES TIMEOUT ${timeout}
+            SKIP_RETURN_CODE 77 LABELS "e2e;${labels}" FIXTURES_REQUIRED e2e_corpus)
+endfunction()
+phto_followup_test(server_sidecar_faults_test test_sidecar_faults.sh.in "regression;fault" 240)
+phto_followup_test(server_pairing_matrix_test test_pairing_matrix.sh.in regression 180)
+phto_followup_test(server_auth_admission_test test_auth_admission.sh.in regression 240)
+phto_followup_test(server_transfer_failures_test test_transfer_failures.sh.in regression 300)
+phto_followup_test(server_transfer_extended_test test_transfer_failures.sh.in extended 600 extended)
+phto_followup_test(server_raw_protocol_test test_raw_protocol.sh.in regression 240)
+phto_followup_test(server_data_recovery_test test_data_recovery.sh.in "regression;fault" 300)
+phto_followup_test(server_media_limits_test test_media_followup.sh.in regression 240 limits)
+phto_followup_test(server_media_corpus_test test_media_followup.sh.in "extended;media" 600 corpus)
+phto_followup_test(server_large_files_test test_media_followup.sh.in large 1200 large)
+if(E2E_PYTHON)
+    add_test(NAME server_e2e_runner_test COMMAND "${E2E_PYTHON}"
+             "${CMAKE_CURRENT_SOURCE_DIR}/test_e2e_runner.py" "${CMAKE_SOURCE_DIR}")
+    set_tests_properties(server_e2e_runner_test PROPERTIES TIMEOUT 60 LABELS "e2e;regression")
+endif()
+phto_followup_test(server_model_journey_test test_resource_soak.sh.in extended 600 model)
+
+phto_followup_test(server_capacity_faults_test test_capacity_faults.sh.in fault 240)
+find_program(NGINX_BIN nginx HINTS /usr/sbin /sbin)
+phto_followup_test(server_proxy_journey_test test_proxy_journey.sh.in proxy 240)

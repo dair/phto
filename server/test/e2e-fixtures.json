@@ -1,0 +1,96 @@
+{
+  "schema_version": 1,
+  "fixtures": [
+    {
+      "path": "validations/jpeg/test/testimg.jpg",
+      "size_bytes": 5770,
+      "sha256": "b7ea0b521397c20176b809eb19fd4b51ea83368a3d8becb89ff430dcf8ea4e57",
+      "format": "jpg",
+      "expected": "valid",
+      "provenance": "Existing repository validator fixture, retained unchanged.",
+      "license": "No separate per-file provenance/license recorded in this manifest."
+    },
+    {
+      "path": "validations/png/test/testimg.png",
+      "size_bytes": 3172,
+      "sha256": "676c3c856b2b165e11dd8510eb8165007de998b0823704ef8607de0544382b5c",
+      "format": "png",
+      "expected": "valid",
+      "provenance": "Existing repository validator fixture, retained unchanged.",
+      "license": "No separate per-file provenance/license recorded in this manifest."
+    },
+    {
+      "path": "validations/heic/test/fixtures/valid.heic",
+      "size_bytes": 2699807,
+      "sha256": "b053229721127cf8a708d27b510aa00d8f42286dc5c0d0b6fa89f122bf3e820f",
+      "format": "heic",
+      "expected": "valid",
+      "provenance": "Existing repository validator fixture, retained unchanged.",
+      "license": "No separate per-file provenance/license recorded in this manifest."
+    },
+    {
+      "path": "validations/nef/test/fixtures/valid.nef",
+      "size_bytes": 5383092,
+      "sha256": "d32f209a0b32566da06a9411dbca34a4b368cea11089701b6fe80e63c1d82806",
+      "format": "nef",
+      "expected": "valid",
+      "provenance": "Existing repository validator fixture, retained unchanged.",
+      "license": "No separate per-file provenance/license recorded in this manifest."
+    },
+    {
+      "path": "validations/mov/test/fixtures/valid.mov",
+      "size_bytes": 1416,
+      "sha256": "89e8532d5cefeed65fb546accc6508ca97bc9a4de963b450f968b2740a58fc86",
+      "format": "mov",
+      "expected": "valid",
+      "provenance": "Existing repository validator fixture, retained unchanged.",
+      "license": "No separate per-file provenance/license recorded in this manifest."
+    },
+    {
+      "path": "validations/aae/test/fixtures/valid.aae",
+      "size_bytes": 314,
+      "sha256": "c03752eb4013e64b3865c283e4523332c4f98b74f0594adb583a8677e2742760",
+      "format": "aae",
+      "expected": "valid",
+      "provenance": "Existing repository validator fixture, retained unchanged.",
+      "license": "No separate per-file provenance/license recorded in this manifest."
+    }
+  ],
+  "generated": [
+    {
+      "format": "JPEG",
+      "recipe": "Insert deterministic length-delimited COM segments immediately after SOI; preserve encoded image.",
+      "purpose": "Unique identities and exact 8 MiB boundaries"
+    },
+    {
+      "format": "PNG",
+      "recipe": "Python standard-library zlib/struct PNG chunks with correct CRCs.",
+      "purpose": "Small valid PNG HTTP fixture"
+    },
+    {
+      "format": "AAE",
+      "recipe": "Append distinct XML keys inside the existing plist dictionary.",
+      "purpose": "Multiple sidecar content identities"
+    },
+    {
+      "format": "HEIC",
+      "recipe": "Existing real decoder fixture with trailing zero bytes.",
+      "purpose": "Distinct SHA256 with unchanged real decoder workload; not diverse camera coverage"
+    },
+    {
+      "format": "JPEG/PNG/HEIF",
+      "recipe": "server/test/E2eMediaFixtures.cpp uses existing libjpeg progressive encoding, libpng Adam7 and libheif HEVC for procedural deterministic pixels.",
+      "purpose": "Independent first-import fixtures and decoder workload variety; hashes verified per run"
+    },
+    {
+      "format": "MP4/MOV",
+      "recipe": "Installed ffmpeg encodes two-frame testsrc2: H264 128x96 MP4 and HEVC 3840x2160 MOV. Command and constrained encoder threads in test_media_followup.sh.in.",
+      "purpose": "Actual new containers and delayed-frame small/streamed validation"
+    },
+    {
+      "format": "MOV large",
+      "recipe": "Existing valid.mov plus a valid sparse free atom, extended box length above4GiB; byte identities computed/verified in bounded chunks.",
+      "purpose": "Real 2GiB+65536 and4GiB+65536 transfer/storage offsets, not decoder complexity"
+    }
+  ]
+}

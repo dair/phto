@@ -1,0 +1,194 @@
+#!/usr/bin/env bash
+# NET-06: actual nginx process, buffered/streamed forwarding and trust boundary.
+# Ports20140–20159. Does not use or reconfigure the system nginx service.
+set -euo pipefail
+command -v python3 >/dev/null || { echo 'SKIP: python3 missing'; exit 77; }
+exec python3 -I - '@IMAGERD_BIN@' '@IMAGERADMIN_BIN@' '@JPEG_FIXTURE@' '@NGINX_BIN@' <<'PY'
+import hashlib
+import http.client
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+
+daemon,admin,jpeg,nginx=sys.argv[1:]
+if not Path(nginx).is_file():
+    print('SKIP: nginx required for real proxy coverage; install separately');sys.exit(77)
+work=Path(tempfile.mkdtemp(prefix='phto-nginx-'))
+backend=proxy=None
+logs=[]
+token=None
+checks=0
+expected={}
+secret='proxy-e2e-test-secret-with-at-least32bytes'
+password='ProxyPassword123'
+
+def check(ok,label):
+    global checks
+    assert ok,label
+    checks+=1;print('PASS:',label,flush=True)
+
+def request(method,path,body=None,headers=None,edge=True):
+    c=http.client.HTTPConnection('127.0.0.1',20141 if edge else 20140,timeout=10,
+                                source_address=('127.0.0.2',0) if edge else None)
+    hdr=dict(headers or {})
+    if token:hdr['Authorization']='Bearer '+token
+    if isinstance(body,dict):body=json.dumps(body).encode();hdr['Content-Type']='application/json'
+    try:
+        c.request(method,path,body,hdr);r=c.getresponse()
+        return r.status,dict(r.getheaders()),r.read()
+    finally:c.close()
+
+def start_backend():
+    global backend
+    log=open(work/'daemon.log','ab');logs.append(log)
+    backend=subprocess.Popen([daemon,str(work/'daemon.toml')],stdout=log,stderr=log)
+    wait_ready(backend,False)
+
+def wait_ready(process,edge):
+    deadline=time.monotonic()+8
+    while time.monotonic()<deadline:
+        assert process.poll() is None,'process exited at startup'
+        try:
+            if request('GET','/health',edge=edge)[0]==200:return
+        except OSError:pass
+        time.sleep(.04)
+    raise AssertionError('proxy/backend readiness timeout')
+
+def stop(process):
+    if process and process.poll() is None:
+        process.terminate();check(process.wait(timeout=10)==0,'owned proxy/backend clean shutdown')
+
+def start_proxy(buffered,cap='2m'):
+    global proxy
+    text=f'''daemon off;
+master_process off;
+pid {work}/nginx.pid;
+error_log {work}/nginx-error.log warn;
+events {{ worker_connections 256; }}
+http {{
+ client_body_temp_path {work}/client-body;
+ proxy_temp_path {work}/proxy-temp;
+ access_log {work}/nginx-access.log;
+ server {{
+  listen 127.0.0.1:20141;
+  client_max_body_size {cap};
+  location / {{
+   proxy_pass http://127.0.0.1:20140;
+   proxy_http_version 1.1;
+   proxy_set_header Connection "";
+   proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+   proxy_request_buffering {'on' if buffered else 'off'};
+   proxy_buffering {'on' if buffered else 'off'};
+   proxy_connect_timeout 2s;
+   proxy_read_timeout 8s;
+   proxy_send_timeout 8s;
+  }}
+ }}
+}}
+'''
+    (work/'nginx.conf').write_text(text)
+    log=open(work/'nginx.log','ab');logs.append(log)
+    proxy=subprocess.Popen([nginx,'-p',str(work)+'/', '-c',str(work/'nginx.conf')],stdout=log,stderr=log)
+    wait_ready(proxy,True)
+
+def oracle():
+    states=[]
+    for i in range(2):
+        with sqlite3.connect(work/f'db{i}') as db:
+            check(db.execute('PRAGMA integrity_check').fetchall()==[('ok',)],'proxy DB integrity')
+            check(not db.execute('PRAGMA foreign_key_check').fetchall(),'proxy FK integrity')
+            states.append({t:sorted(db.execute('SELECT * FROM '+t).fetchall(),key=repr) for t in ('file','tag','file_tag','original_name','file_companion')})
+            check({r[0] for r in states[-1]['file']}==set(expected),'proxy exact committed IDs')
+        actual={p.stem:p.read_bytes() for p in (work/f'root{i}').rglob('*') if p.is_file()}
+        check(actual==expected,'proxy exact stored bytes with no partial/orphan files')
+    check(states[0]==states[1],'proxy all-target five-table parity')
+
+def interrupted(signum,frame):raise SystemExit(128+signum)
+signal.signal(signal.SIGTERM,interrupted);signal.signal(signal.SIGINT,interrupted)
+try:
+    text=''
+    for i in range(2):
+        (work/f'root{i}').mkdir()
+        text+=f'[[targets]]\nroot="{work}/root{i}"\ndatabase="{work}/db{i}"\n'
+    text+=f'''[server]
+bind="127.0.0.1"
+port=20140
+threads=4
+max_upload_mb=1
+access_log_format="json"
+trusted_proxies=["127.0.0.1/32"]
+[auth]
+database="{work}/auth.db"
+jwt_secret="{secret}"
+pbkdf2_iterations=1000
+'''
+    (work/'daemon.toml').write_text(text)
+    run=subprocess.run([admin,str(work/'daemon.toml'),'user','add','root','Root','--admin','--password-stdin'],input=password.encode(),capture_output=True,timeout=10)
+    check(run.returncode==0,'proxy bootstrap')
+    start_backend()
+    original=Path(jpeg).read_bytes()
+    for buffered in (False,True):
+        start_proxy(buffered)
+        status,_,body=request('POST','/auth/login',{'login':'root','password':password})
+        check(status==200,'login through nginx');token=json.loads(body)['token']
+        marker=('buffered='+str(buffered)).encode()
+        data=original[:2]+b'\xff\xfe'+(len(marker)+2).to_bytes(2,'big')+marker+original[2:]
+        ident=hashlib.sha256(data).hexdigest()
+        status,headers,body=request('PUT','/items',data,{'X-Filename':'proxy.jpg','X-Request-Id':'proxy-request-24'})
+        check(status==201 and json.loads(body)['id']==ident,'proxy upload exact identity')
+        check(headers.get('X-Request-Id')=='proxy-request-24','proxy request-ID round trip')
+        expected[ident]=data
+        status,headers,body=request('GET',f'/items/{ident}/content',headers={'Range':'bytes=11-103'})
+        check(status==206 and body==data[11:104] and headers.get('Content-Range')==f'bytes 11-103/{len(data)}','proxy Range exact slice')
+        status,headers,body=request('GET',f'/items/{ident}/content',headers={'If-None-Match':'"'+ident+'"'})
+        check(status==304 and not body,'proxy ETag and empty304 preserved')
+        saved=token;token=None
+        check(request('GET',f'/items/{ident}/content')[0]==401,'proxy does not bypass authentication');token=saved
+        # App rejects a proxy-legal request; nginx has its own larger cap.
+        status,_,body=request('PUT','/items',b'x'*(1024**2+1),{'X-Filename':'oversized.jpg'})
+        check(status==413 and json.loads(body)['error']['code']=='TooLarge','backend upload cap passes through nginx')
+        status,_,_=request('PUT','/items',b'x'*(2*1024**2+1),{'X-Filename':'proxy-cap.jpg'})
+        check(status==413,'nginx independently enforces larger edge cap')
+        request('GET','/health',headers={'X-Forwarded-For':'198.51.100.123','X-Request-Id':'proxy-trust-24'})
+        records=[]
+        deadline=time.monotonic()+2
+        while time.monotonic()<deadline:
+            records=[]
+            for line in (work/'daemon.log').read_text(errors='replace').splitlines():
+                try:record=json.loads(line)
+                except json.JSONDecodeError:continue
+                if record.get('request_id')=='proxy-trust-24':records.append(record)
+            if records:break
+            time.sleep(.02)
+        check(records and records[-1]['client_ip']=='127.0.0.2','proxy appends real untrusted peer; leftmost spoof cannot override it')
+        oracle()
+        stop(backend)
+        status,_,_=request('GET','/health')
+        check(status in (502,504),'backend unavailable cannot become proxy success')
+        start_backend()
+        check(request('GET',f'/items/{ident}/content')[2]==data,'proxy recovers after graceful backend restart')
+        stop(proxy);proxy=None
+    oracle();stop(backend);backend=None
+    print(f'Results: {checks} nginx assertions passed; buffering on/off tested',flush=True)
+except BaseException:
+    for log in logs:log.flush()
+    for name in ('daemon.log','nginx.log','nginx-error.log'):
+        if (work/name).exists():
+            text=(work/name).read_text(errors='replace')
+            for value in (secret,password,token):
+                if value:text=text.replace(value,'<redacted>')
+            print(name+':\n'+text[-6000:])
+    raise
+finally:
+    for process in (proxy,backend):
+        if process and process.poll() is None:process.kill();process.wait(timeout=5)
+    for log in logs:log.close()
+    shutil.rmtree(work)
+PY

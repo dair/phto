@@ -37,7 +37,7 @@ check() {
 for tool in curl python3; do
   if ! command -v "$tool" >/dev/null 2>&1; then
     echo "SKIP: $tool not found — server_list_test skipped"
-    exit 0
+    exit 77
   fi
 done
 for f in "$JPEG_FIXTURE" "$MOV_FIXTURE"; do

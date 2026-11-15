@@ -1,0 +1,309 @@
+#!/usr/bin/env bash
+# E2E LIFE-01/03/07/08 and GET-04/05: persistence, replica loss/restore, live content fallback.
+# Ports 19780-19799. Python stdlib orchestrates actual standalone CLI/server processes.
+set -euo pipefail
+command -v python3 >/dev/null 2>&1 || { echo 'SKIP: python3 unavailable'; exit 77; }
+exec python3 -I - '@IMAGERD_BIN@' '@IMAGERADMIN_BIN@' '@IMAGESTORE_BIN@' '@JPEG_FIXTURE@' <<'PY'
+import hashlib, json, os, pathlib, shutil, signal, socket, sqlite3, subprocess, sys, tempfile, time, traceback
+import urllib.error, urllib.request
+
+DAEMON, ADMIN, STORE, FIXTURE = map(pathlib.Path, sys.argv[1:])
+for p in (DAEMON, ADMIN, STORE, FIXTURE):
+    if not p.is_file():
+        raise SystemExit('Required binary/fixture missing: ' + str(p))
+T = pathlib.Path(tempfile.mkdtemp(prefix='phto-persistence-'))
+roots = [T/'root1', T/'root2']
+dbs = [T/'media1.db', T/'media2.db']
+for p in roots: p.mkdir()
+cfg = T/'test.toml'
+secret = 'persistence-local-secret-at-least-32-bytes'
+passwords = ['adminpass1', 'alicepass1', 'changedpass1']
+tokens = []
+process = None
+logs = []
+checks = 0
+expected = {}
+TABLES = ('file', 'tag', 'file_tag', 'original_name', 'file_companion')
+
+def ok(condition, label):
+    global checks
+    if not condition: raise AssertionError(label)
+    checks += 1
+    print('PASS: ' + label, flush=True)
+
+def cli(binary, *args, data=None, code=0, cwd=None):
+    r = subprocess.run([str(binary), *map(str, args)], input=data, stdout=subprocess.PIPE,
+                       stderr=subprocess.PIPE, timeout=35, cwd=cwd)
+    if r.returncode != code:
+        raise AssertionError(f'CLI {binary.name} expected exit {code}, got {r.returncode}: '
+                             + r.stderr.decode(errors='replace'))
+    return r.stdout.decode(errors='replace') + r.stderr.decode(errors='replace')
+
+def port():
+    for p in range(19780, 19800):
+        with socket.socket() as s:
+            try: s.bind(('127.0.0.1', p))
+            except OSError: continue
+            return p
+    raise AssertionError('No free port in owned block')
+
+PORT = port()
+base = f'http://127.0.0.1:{PORT}'
+cfg.write_text(''.join(f'[[targets]]\nroot = "{r}"\ndatabase = "{d}"\n' for r,d in zip(roots,dbs)) + f'''
+[server]
+bind = "127.0.0.1"
+port = {PORT}
+threads = 4
+max_upload_mb = 16
+drain_timeout_s = 5
+[auth]
+database = "{T/'auth.db'}"
+jwt_secret = "{secret}"
+issuer = "phto-persistence"
+token_ttl_seconds = 3600
+max_login_failures = 20
+max_ip_failures = 100
+''')
+
+def request(method, path, token=None, obj=None, payload=None, filename=None, status=200):
+    headers = {}
+    if token: headers['Authorization'] = 'Bearer ' + token
+    if obj is not None:
+        payload = json.dumps(obj).encode(); headers['Content-Type'] = 'application/json'
+    if filename: headers['X-Filename'] = filename
+    req = urllib.request.Request(base+path, data=payload, method=method, headers=headers)
+    try: response = urllib.request.urlopen(req, timeout=15)
+    except urllib.error.HTTPError as error: response = error
+    with response:
+        body = response.read(); actual = response.status
+    ok(actual == status, f'{method} {path} status {status} (got {actual})')
+    return json.loads(body) if body and path.rsplit('/',1)[-1] != 'content' else body
+
+def login(user, password, status=200):
+    result = request('POST', '/auth/login', obj={'login':user,'password':password}, status=status)
+    if status == 200:
+        token = result['token']; tokens.append(token); return token
+    return result
+
+def start():
+    global process
+    log = T/f'daemon-{len(logs)}.log'; logs.append(log)
+    with log.open('wb') as out:
+        process = subprocess.Popen([str(DAEMON), str(cfg)], stdout=out, stderr=out)
+    deadline = time.monotonic()+12
+    while time.monotonic() < deadline:
+        if process.poll() is not None: raise AssertionError('Daemon exited during startup')
+        try:
+            with urllib.request.urlopen(base+'/health', timeout=.4) as r:
+                if r.status == 200: return
+        except (OSError, urllib.error.URLError): time.sleep(.05)
+    raise AssertionError('Daemon readiness timed out')
+
+def stop():
+    global process
+    process.terminate()
+    ok(process.wait(timeout=10) == 0, 'clean daemon shutdown exit 0')
+    process = None
+
+def snapshot():
+    result = []
+    for db in dbs:
+        with sqlite3.connect(db) as con:
+            result.append({table: sorted(con.execute(f'SELECT * FROM {table}').fetchall(), key=repr)
+                           for table in TABLES})
+    return result
+
+def oracle():
+    states = snapshot()
+    ok(all(s == states[0] for s in states), 'all five logical tables identical across every target')
+    for db, root in zip(dbs, roots):
+        with sqlite3.connect(db) as con:
+            ok(con.execute('PRAGMA integrity_check').fetchall() == [('ok',)], 'SQLite integrity')
+            ok(con.execute('PRAGMA foreign_key_check').fetchall() == [], 'SQLite foreign keys')
+            files = con.execute('SELECT id,ext FROM file').fetchall()
+            companions = dict(con.execute('SELECT file_id,storage_id FROM file_companion'))
+        ok({f[0] for f in files} == set(expected), 'DB IDs equal independent expected set')
+        paths = set()
+        for identity, ext in files:
+            storage = companions.get(identity, identity)
+            p = root/storage[:2]/(storage+ext)
+            paths.add(p.relative_to(root).as_posix())
+            ok(p.read_bytes() == expected[identity], 'stored bytes exact: '+identity[:12])
+        ok({p.relative_to(root).as_posix() for p in root.rglob('*') if p.is_file()} == paths,
+           'no unowned stored media or partial files')
+
+def upload(data, name, tok):
+    identity = hashlib.sha256(data).hexdigest()
+    result = request('PUT','/items',tok,payload=data,filename=name,status=201)
+    ok(result == {'id':identity,'duplicate':False}, 'API upload independently hashed ID')
+    expected[identity] = data
+    return identity
+
+def image(mark, size=None):
+    raw = FIXTURE.read_bytes()
+    payload = mark.encode()
+    if size:
+        remaining = size-len(raw)
+        pieces = []
+        while remaining:
+            length = min(65537, remaining)
+            if remaining-length in (1,2,3): length -= 4
+            assert length >= 4
+            pieces.append(b'\xff\xfe'+(length-2).to_bytes(2,'big')+
+                          (payload*((length-4)//len(payload)+1))[:length-4])
+            remaining -= length
+        return raw[:2]+b''.join(pieces)+raw[2:]
+    return raw[:2]+b'\xff\xfe'+(len(payload)+2).to_bytes(2,'big')+payload+raw[2:]
+
+def rewrite(order=None, new_port=None):
+    global PORT, base
+    if new_port is not None: PORT = new_port
+    base = f'http://127.0.0.1:{PORT}'
+    selected = list(range(len(roots))) if order is None else order
+    cfg.write_text(''.join(f'[[targets]]\nroot = "{roots[i]}"\ndatabase = "{dbs[i]}"\n' for i in selected) + f'''
+[server]
+bind = "127.0.0.1"
+port = {PORT}
+threads = 4
+max_upload_mb = 16
+drain_timeout_s = 5
+[auth]
+database = "{T/'auth.db'}"
+jwt_secret = "{secret}"
+issuer = "phto-persistence"
+token_ttl_seconds = 3600
+''')
+
+def backup(source, target):
+    with sqlite3.connect(source) as origin, sqlite3.connect(target) as destination:
+        origin.backup(destination)
+
+def clear_database(db):
+    for suffix in ('', '-wal', '-shm'):
+        path = pathlib.Path(str(db)+suffix)
+        if path.exists(): path.unlink()
+
+def verify_api(token, tags):
+    result = request('GET','/items?limit=500',token)
+    ok({r['id'] for r in result['items']} == set(expected), 'restart/API IDs match known dataset')
+    for identity, raw in expected.items():
+        ok(request('GET',f'/items/{identity}/content',token) == raw, 'content exact across restart/restore')
+    for identity, names in tags.items():
+        result = request('GET',f'/items/{identity}',token)
+        ok(set(result['tags']) == set(names), 'tags preserved across restart/restore')
+    stats = request('GET','/stats',token)
+    ok(stats['imageCount'] == len(expected), 'persisted stats match expected dataset')
+
+def terminated(signum, frame):
+    raise KeyboardInterrupt('test terminated')
+
+signal.signal(signal.SIGTERM, terminated)
+
+try:
+    rewrite()
+    cli(ADMIN,cfg,'user','add','root','Root Admin','--admin','--password-stdin',data=b'adminpass1\n')
+    cli(ADMIN,cfg,'user','add','alice','Alice','--password-stdin',data=b'alicepass1\n')
+    start()
+    admin = login('root','adminpass1'); alice = login('alice','alicepass1')
+    photo = upload(image('persisted photo'),'pair.jpg',alice)
+    other = upload(image('other photo'),'other.jpg',alice)
+    aae = b'<?xml version="1.0"?><plist version="1.0"><dict><key>adjustmentData</key><data>REVG</data></dict></plist>'
+    sidecar = upload(aae,'pair.aae',alice)
+    for identity, tags in ((photo,['holiday','family']), (other,['family']), (sidecar,['edits'])):
+        request('PUT',f'/items/{identity}/tags',alice,obj={'tags':tags},status=200)
+    expected_tags = {photo:['holiday','family'],other:['family'],sidecar:['edits']}
+    oracle()
+    before = snapshot()
+    stop(); start()
+    request('GET','/auth/me',alice)
+    request('GET','/users',admin)
+    verify_api(alice, expected_tags)
+    result = request('PUT','/items',alice,payload=expected[photo],filename='renamed.JPG',status=200)
+    ok(result == {'id':photo,'duplicate':True}, 'duplicate identity persists across restart')
+    ok(snapshot() == before, 'all logical rows preserved through restart and duplicate')
+    # File-only loss is independent of metadata. Check actual HTTP fallback, then all-copies-missing.
+    stored_paths = [root/photo[:2]/(photo+'.jpg') for root in roots]
+    stored_paths[0].unlink()
+    ok(request('GET',f'/items/{photo}/content',alice) == expected[photo], 'read falls back to secondary media root')
+    ok(snapshot() == before, 'fallback does not mutate metadata')
+    stored_paths[1].unlink()
+    request('GET',f'/items/{photo}',alice)
+    request('GET',f'/items/{photo}/content',alice,status=404)
+    for path in stored_paths: path.write_bytes(expected[photo])
+    ok(request('GET',f'/items/{photo}/content',alice) == expected[photo], 'restored copies readable without restart')
+    oracle()
+    # Config is read once. A different listening port applies only after restart.
+    old_base = base
+    old_port = PORT
+    new_port = port()  # live old listener and any TIME_WAIT sockets are excluded by bind probe
+    rewrite(new_port=new_port)
+    with urllib.request.urlopen(old_base+'/health',timeout=2) as health:
+        ok(health.status == 200, 'on-disk config edit leaves running listener unchanged')
+    try:
+        urllib.request.urlopen(base+'/health',timeout=.3)
+    except urllib.error.URLError:
+        ok(True, 'new configured port not active before restart')
+    else: raise AssertionError('Unexpected listener on new port before restart')
+    stop(); start()
+    request('GET','/auth/me',alice)
+    verify_api(alice, expected_tags)
+    # Healthy target order must not affect public reads or persisted state.
+    stop(); rewrite(order=[1,0]); start()
+    verify_api(alice, expected_tags)
+    oracle()
+    stop()
+    # Entire first media replica is lost. Observe startup behavior without writing through divergence.
+    rewrite(order=[0,1])
+    clear_database(dbs[0]); shutil.rmtree(roots[0]); roots[0].mkdir()
+    start()
+    lost = request('GET','/items?limit=500',alice)
+    print('CHARACTERIZATION LIFE-08: missing primary DB startup exposes '
+          +str(len(lost['items']))+' items; healthy replica still has '+str(len(expected))+'.',flush=True)
+    if len(lost['items']) == 0:
+        print('FINDING LIFE-08: an empty recreated primary hides the populated secondary; restore before serving.',flush=True)
+    with sqlite3.connect(dbs[1]) as con:
+        ok(con.execute('SELECT count(*) FROM file').fetchone()[0] == len(expected),
+           'lost-primary observation does not destroy surviving replica rows')
+    stop()
+    # Follow documented offline operator restore, using SQLite backup API rather than raw DB-file copy.
+    clear_database(dbs[0]); backup(dbs[1],dbs[0])
+    shutil.copytree(roots[1],roots[0],dirs_exist_ok=True)
+    start(); verify_api(alice, expected_tags); oracle(); stop()
+    # An added empty replica is not automatically populated. Restore it before any mutation.
+    roots.append(T/'root3'); roots[-1].mkdir(); dbs.append(T/'media3.db')
+    rewrite(); start()
+    with sqlite3.connect(dbs[2]) as con:
+        empty_count = con.execute('SELECT count(*) FROM file').fetchone()[0]
+    print('CHARACTERIZATION LIFE-08: adding empty third target leaves '
+          +str(empty_count)+' metadata rows before operator restore.',flush=True)
+    verify_api(alice, expected_tags)
+    stop()
+    clear_database(dbs[2]); backup(dbs[1],dbs[2])
+    shutil.copytree(roots[1],roots[2],dirs_exist_ok=True)
+    start(); verify_api(alice,expected_tags); oracle()
+    before_delete = len(expected)
+    request('DELETE',f'/items/{photo}',admin,status=204)
+    expected.pop(photo); expected.pop(sidecar)
+    request('GET',f'/items/{sidecar}/content',alice,status=404)
+    expected_tags.pop(photo); expected_tags.pop(sidecar)
+    ok(len(expected) == before_delete-2, 'parent deletion expected dataset includes sidecar cascade')
+    oracle()
+    stop(); start(); verify_api(alice,expected_tags); oracle(); stop()
+    with sqlite3.connect(T/'auth.db') as con:
+        ok(con.execute('PRAGMA integrity_check').fetchall() == [('ok',)], 'auth DB integrity after replica restores')
+    print(f'Results: {checks} assertions passed')
+except BaseException:
+    traceback.print_exc()
+    output = pathlib.Path.cwd()/'e2e-artifacts'/('persistence-'+T.name)
+    output.mkdir(parents=True,exist_ok=True)
+    for log in logs:
+        text = log.read_text(errors='replace')
+        for value in [secret,*passwords,*tokens]: text = text.replace(value,'[REDACTED]')
+        (output/log.name).write_text(text)
+    print('Sanitized daemon diagnostics: '+str(output),file=sys.stderr)
+    raise
+finally:
+    if process is not None and process.poll() is None:
+        process.kill(); process.wait(timeout=5)
+    shutil.rmtree(T)
+PY

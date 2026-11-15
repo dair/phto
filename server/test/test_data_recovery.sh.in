@@ -1,0 +1,342 @@
+#!/usr/bin/env bash
+# Plan 0025 DATA-01/02/03/04/08/09/10. Ports 20000–20019.
+# ENOSPC below is explicitly syscall-injected, not a capacity-filesystem claim.
+set -euo pipefail
+command -v python3 >/dev/null || { echo 'SKIP: python3 missing'; exit 77; }
+exec python3 -I - '@IMAGERD_BIN@' '@IMAGERADMIN_BIN@' '@IMAGESTORE_BIN@' '@JPEG_FIXTURE@' '@FAULT_IO_LIB@' '@MUTABLE_SOURCE_DRIVER@' <<'PY'
+import concurrent.futures
+import hashlib
+import http.client
+import json
+import os
+from pathlib import Path
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import traceback
+
+DAEMON, ADMIN, STORE, JPEG, FAULT, MUTABLE = sys.argv[1:]
+for required in (DAEMON, ADMIN, STORE, JPEG, FAULT, MUTABLE):
+    assert Path(required).is_file(), f'required input missing: {required}'
+if not Path('/proc/self/fd').exists():
+    print('SKIP: Linux descriptor-scoped fault helper requires /proc')
+    sys.exit(77)
+BASE = Path(tempfile.mkdtemp(prefix='phto-data-recovery-'))
+PASSWORD = 'DataRecoveryPass123'
+SECRET = 'data-recovery-secret-at-least-32-bytes'
+TABLES = ('file', 'tag', 'file_tag', 'original_name', 'file_companion')
+checks = failures = 0
+cases = []
+
+def require(condition, label):
+    global checks
+    checks += 1
+    assert condition, label
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+def variant(label, size=None):
+    data = Path(JPEG).read_bytes()
+    value = label.encode()
+    data = data[:2]+b'\xff\xfe'+(len(value)+2).to_bytes(2,'big')+value+data[2:]
+    if size:
+        remain = size-len(data)
+        segments = bytearray()
+        while remain:
+            length = min(65537,remain)
+            if remain-length in (1,2,3): length -= 4
+            assert length >= 4
+            segments += b'\xff\xfe'+(length-2).to_bytes(2,'big')+b'x'*(length-4)
+            remain -= length
+        data = data[:2]+segments+data[2:]
+    return bytes(data)
+
+def wait_for(predicate, label, timeout=8):
+    deadline = time.monotonic()+timeout
+    while time.monotonic()<deadline:
+        if predicate(): return
+        time.sleep(.01)
+    raise AssertionError('deadline: '+label)
+
+class Case:
+    def __init__(self, name):
+        self.directory = BASE/name
+        self.directory.mkdir()
+        self.roots = [self.directory/f'root{i}' for i in range(2)]
+        self.dbs = [self.directory/f'db{i}' for i in range(2)]
+        for root in self.roots: root.mkdir()
+        self.spool = self.directory/'spool'; self.spool.mkdir()
+        self.cfg = self.directory/'config.toml'
+        self.cfg.write_text(''.join(f'[[targets]]\nroot="{root}"\ndatabase="{db}"\n' for root,db in zip(self.roots,self.dbs))+f'''[server]
+bind="127.0.0.1"
+port=20000
+threads=4
+max_upload_mb=32
+access_log=false
+drain_timeout_s=2
+[auth]
+database="{self.directory}/auth.db"
+jwt_secret="{SECRET}"
+pbkdf2_iterations=1000
+token_ttl_seconds=3600
+''')
+        self.process = None; self.log = None; self.token = None
+        run = subprocess.run([ADMIN,str(self.cfg),'user','add','root','Root','--admin','--password-stdin'],input=PASSWORD.encode(),capture_output=True,timeout=10)
+        require(run.returncode==0,'bootstrap '+name)
+        cases.append(self)
+
+    def req(self, method, path, data=None, name=None, extra_headers=None):
+        c = http.client.HTTPConnection('127.0.0.1',20000,timeout=12)
+        headers = {'Authorization':'Bearer '+self.token} if self.token else {}
+        headers.update(extra_headers or {})
+        if name: headers['X-Filename']=name
+        if isinstance(data,dict):
+            headers['Content-Type']='application/json'; data=json.dumps(data).encode()
+        try:
+            try: c.request(method,path,data,headers)
+            except (BrokenPipeError,ConnectionResetError): pass
+            response=c.getresponse()
+            return response.status,dict(response.getheaders()),response.read()
+        finally: c.close()
+
+    def start(self, extra=None):
+        self.log=open(self.directory/'daemon.log','ab')
+        env={**os.environ,'TMPDIR':str(self.spool),**(extra or {})}
+        self.process=subprocess.Popen([DAEMON,str(self.cfg)],env=env,stdout=self.log,stderr=self.log)
+        def ready():
+            require(self.process.poll() is None,'daemon alive before readiness')
+            try: return self.req('GET','/health')[0]==200
+            except OSError: return False
+        wait_for(ready,'ready')
+        code,_,body=self.req('POST','/auth/login',{'login':'root','password':PASSWORD})
+        require(code==200,'login')
+        self.token=json.loads(body)['token']
+
+    def stop(self, kill=False):
+        if self.process and self.process.poll() is None:
+            self.process.kill() if kill else self.process.terminate()
+            rc=self.process.wait(timeout=8)
+            require(rc==(-9 if kill else 0),'daemon expected exit')
+        if self.log: self.log.close()
+        self.process=None
+
+    def upload(self,data,name='image.jpg',expected=201):
+        code,_,body=self.req('PUT','/items',data,name)
+        require(code==expected,f'upload {name}: status {code}, expected {expected}')
+        result=json.loads(body)
+        if expected in (200,201): require(result['id']==digest(data),'independent upload ID')
+        return result
+
+    def sql(self,index,text,args=()):
+        with sqlite3.connect(self.dbs[index],timeout=8) as db:
+            return db.execute(text,args).fetchall()
+
+    def state(self, parity=True):
+        result=[]
+        for dbpath,root in zip(self.dbs,self.roots):
+            with sqlite3.connect(dbpath) as db:
+                require(db.execute('PRAGMA integrity_check').fetchall()==[('ok',)],'SQLite integrity')
+                require(not db.execute('PRAGMA foreign_key_check').fetchall(),'foreign-key integrity')
+                rows={t:sorted(db.execute('SELECT * FROM '+t).fetchall(),key=repr) for t in TABLES}
+            media={str(p.relative_to(root)):(p.stat().st_size,digest(p.read_bytes())) for p in root.rglob('*') if p.is_file()}
+            result.append((rows,media))
+        if parity: require(result[0]==result[1],'all-five-table and exact-file parity')
+        return result
+
+    def exact(self,ident,data):
+        code,_,body=self.req('GET',f'/items/{ident}/content')
+        require(code==200 and body==data,'complete HTTP content exact')
+        for root in self.roots:
+            path=root/ident[:2]/(ident+'.jpg')
+            require(path.is_file() and path.read_bytes()==data,'acknowledged stored bytes exact')
+
+    def cli(self,path):
+        return subprocess.run([STORE,'--config',str(self.cfg),'--jobs','1','--verbose'],input=(str(path)+'\n').encode(),capture_output=True,timeout=20)
+
+def faults():
+    for mode in ('enospc','close'):
+        for scope in ('target','spool'):
+            for size in (None,9*1024*1024):
+                c=Case(f'fault-{mode}-{scope}-{size}')
+                event=c.directory/'event'; arm=c.directory/'arm'
+                selected=c.roots[1] if scope=='target' else c.spool
+                c.start({'LD_PRELOAD':FAULT,'PHTO_FAULT_PREFIX':str(selected),'PHTO_FAULT_MODE':mode,
+                         'PHTO_FAULT_AFTER':'2048','PHTO_FAULT_ARM':str(arm),'PHTO_FAULT_EVENT':str(event)})
+                baseline=variant('existing-'+c.directory.name)
+                c.upload(baseline); before=c.state()
+                arm.touch()
+                data=variant('late-failure-'+c.directory.name,size)
+                code,_,body=c.req('PUT','/items',data,'fault.jpg')
+                require(event.exists() and ('ENOSPC' if mode=='enospc' else 'close EIO') in event.read_text(),'intended syscall failure reached')
+                require(code==500 and json.loads(body)['error']['code']=='Internal','late storage failure cannot acknowledge item')
+                arm.unlink()
+                require(c.state()==before,'late failure cleans every target including failed partial file')
+                require(not list(c.spool.iterdir()),'failed finalization removes request spool')
+                c.exact(digest(baseline),baseline)
+                c.upload(data); c.exact(digest(data),data); c.state(); c.stop()
+    print('DATA-01/02: injected errors supplement the separate real-capacity/inode suite',flush=True)
+
+def mutable_source():
+    for action in ('replace','truncate','unlink'):
+        c=Case('mutable-'+action)
+        source=c.directory/'source.jpg'; original=variant('mutable-original',9*1024*1024)
+        source.write_bytes(original)
+        event=c.directory/'hashed'; release=c.directory/'release'
+        child=subprocess.Popen([MUTABLE,str(c.cfg),str(source),str(event),str(release)],stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+        try:
+            wait_for(event.exists,'public after-hash/precopy callback')
+            if action=='replace':
+                replacement=c.directory/'replacement.jpg'; replacement.write_bytes(variant('mutable-changed',len(original))); replacement.replace(source)
+            elif action=='truncate': source.write_bytes(variant('mutable-smaller'))
+            else: source.unlink()
+            release.touch()
+            stdout,stderr=child.communicate(timeout=15)
+            require(child.returncode==1,'changed streamed source must fail, not acknowledge stale content identity: '+stdout.decode())
+            state=c.state()
+            require(not state[0][0]['file'] and not state[0][1],'mutable-source failure leaves no item/partial file')
+        finally:
+            if child.poll() is None: child.kill(); child.wait(timeout=5)
+        c.start()
+        data=variant('stable-after-'+action)
+        c.upload(data); c.exact(digest(data),data); c.stop()
+
+def duplicate_alias():
+    c=Case('duplicate-alias')
+    a=c.directory/'camera-a'; b=c.directory/'camera-b'; a.mkdir(); b.mkdir()
+    data=variant('alias-parent'); first=a/'first.jpg'; second=b/'second.jpg'
+    first.write_bytes(data); second.write_bytes(data)
+    require(c.cli(first).returncode==0 and c.cli(second).returncode==0,'duplicate paths import successfully')
+    aae=b/'second.aae'; aae.write_bytes(b'<?xml version="1.0"?><plist version="1.0"><dict><key>adjustmentData</key><data>QUJD</data></dict></plist>')
+    require(c.cli(aae).returncode==0,'sidecar for duplicate alias imports')
+    rows=c.sql(0,'SELECT parent_id FROM file_companion')
+    print(f'CHARACTERIZATION DATA-04: duplicate-name parent binding={rows}; alias original-name rows='+repr(c.sql(0,'SELECT source_dir,base_name FROM original_name WHERE file_id=?',(digest(data),))),flush=True)
+    c.state(); c.start(); c.exact(digest(data),data)
+    code,_,body=c.req('GET',f'/items/{digest(aae.read_bytes())}/content')
+    require(code==200 and body==aae.read_bytes(),'alias-sidecar own content preserved')
+    c.stop()
+
+def commit_crash():
+    c=Case('commit-crash'); c.start()
+    old=variant('before-crash'); c.upload(old); before=c.state()
+    data=variant('partial-commit'); ident=digest(data)
+    lock=sqlite3.connect(c.dbs[1]); lock.execute('BEGIN IMMEDIATE')
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        future=pool.submit(c.req,'PUT','/items',data,'crash.jpg')
+        try:
+            wait_for(lambda: bool(c.sql(0,'SELECT id FROM file WHERE id=?',(ident,))), 'first target committed while second is locked',timeout=4)
+            require(not lock.execute('SELECT id FROM file WHERE id=?',(ident,)).fetchall(),'second replica not committed at kill barrier')
+            c.stop(kill=True)
+        finally:
+            lock.rollback(); lock.close()
+        try: future.result(timeout=5)
+        except (OSError,http.client.HTTPException): pass
+        else: raise AssertionError('interrupted request unexpectedly acknowledged before second replica commit')
+    c.start()
+    require(c.req('GET',f'/items/{digest(old)}/content')[2]==old,'committed unrelated content survives partial commit crash')
+    observed=c.state(parity=False)
+    counts=[sum(row[0]==ident for row in state[0]['file']) for state in observed]
+    print(f'CHARACTERIZATION DATA-08: killed between committed replicas, failed-item rows={counts}',flush=True)
+    c.stop()
+    # Documented stopped-writer restore from the replica containing only acknowledged data.
+    for suffix in ('','-wal','-shm'):
+        (Path(str(c.dbs[0])+suffix)).unlink(missing_ok=True)
+    with sqlite3.connect(c.dbs[1]) as good, sqlite3.connect(c.dbs[0]) as restored: good.backup(restored)
+    for root in c.roots:
+        (root/ident[:2]/(ident+'.jpg')).unlink(missing_ok=True)
+    require(c.state()==before,'operator restoration returns exact acknowledged baseline')
+    c.start(); c.upload(data); c.exact(ident,data); c.stop()
+
+def damaged_copy():
+    c=Case('damaged-copy'); c.start()
+    data=variant('damage'); ident=digest(data); c.upload(data)
+    path=c.roots[0]/ident[:2]/(ident+'.jpg')
+    for kind in ('unreadable','truncate','bitflip'):
+        path.write_bytes(data); path.chmod(0o600)
+        if kind=='unreadable':
+            if os.geteuid()==0:
+                print('PARAMETER SKIP DATA-09 unreadable: root bypasses permission checks',flush=True)
+                continue
+            path.chmod(0)
+        elif kind=='truncate': path.write_bytes(data[:len(data)//2])
+        else:
+            changed=bytearray(data); changed[len(data)//2]^=1; path.write_bytes(changed)
+        try:
+            status,_,body=c.req('GET',f'/items/{ident}/content')
+            rstatus,_,rbody=c.req('GET',f'/items/{ident}/content',extra_headers={'Range':'bytes=0-99'})
+            cached,_,cached_body=c.req('GET',f'/items/{ident}/content',extra_headers={'If-None-Match':'"'+ident+'"'})
+            estatus,_,ebody=c.req('GET',f'/items/{ident}')
+            print(f'CHARACTERIZATION DATA-09 {kind}: full={status}, returned_hash_matches={digest(body)==ident if status==200 else None}, range={rstatus}/{len(rbody)}bytes, conditional={cached}/{len(cached_body)}bytes, metadata={estatus}',flush=True)
+            require((c.roots[1]/ident[:2]/(ident+'.jpg')).read_bytes()==data,'healthy replica never damaged by reads')
+        finally: path.chmod(0o600); path.write_bytes(data)
+    c.exact(ident,data); c.state(); c.stop()
+
+def live_backup_and_read_error():
+    c=Case('live-backup'); c.start(); payloads={}
+    for n in range(3):
+        data=variant('backup-seed-'+str(n)); payloads[digest(data)]=data; c.upload(data)
+    ready=threading.Event()
+    def writer():
+        for n in range(20):
+            data=variant('backup-concurrent-'+str(n)); c.upload(data); payloads[digest(data)]=data
+            if n==0: ready.set()
+    backup=c.directory/'online.db'
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        future=pool.submit(writer); require(ready.wait(5),'backup writer committed first operation')
+        with sqlite3.connect(c.dbs[0]) as source,sqlite3.connect(backup) as dest: source.backup(dest,pages=1)
+        future.result(timeout=15)
+    with sqlite3.connect(backup) as db:
+        require(db.execute('PRAGMA integrity_check').fetchall()==[('ok',)],'online backup internally consistent')
+        require(not db.execute('PRAGMA foreign_key_check').fetchall(),'online backup foreign keys')
+        rows=db.execute('SELECT id FROM file').fetchall()
+        require(3<=len(rows)<=23 and {row[0] for row in rows}<=payloads.keys(),'backup contains legal acknowledged upload cutoff')
+        for (ident,) in rows: require((c.roots[1]/ident[:2]/(ident+'.jpg')).read_bytes()==payloads[ident],'backup-owned immutable content available')
+    before=c.state()
+    # Reversible schema fault gives real SQLite read failures without corrupting host files.
+    c.sql(0,'ALTER TABLE file RENAME TO unavailable_file')
+    try:
+        for route in ('/items','/stats','/tags'):
+            code,_,body=c.req('GET',route)
+            if route in ('/items','/stats'):
+                require(code==500 and json.loads(body)['error']['code']=='Internal','checked read route reports generic failure '+route)
+            else:
+                require(code==200,'independent tag table remains readable')
+        code,_,body=c.req('GET','/items/'+next(iter(payloads)))
+        print(f'CHARACTERIZATION DATA-10: metadata route on unavailable file table status={code}',flush=True)
+    finally: c.sql(0,'ALTER TABLE unavailable_file RENAME TO file')
+    require(c.state()==before,'read failure restoration preserves logical state')
+    c.stop()
+    cutoff=c.directory/'quiescent.db'
+    with sqlite3.connect(c.dbs[0]) as source,sqlite3.connect(cutoff) as destination: source.backup(destination)
+    for dbpath in c.dbs:
+        for suffix in ('','-wal','-shm'): Path(str(dbpath)+suffix).unlink(missing_ok=True)
+        with sqlite3.connect(cutoff) as source,sqlite3.connect(dbpath) as destination: source.backup(destination)
+    require(c.state()==before,'quiescent backup restores exact complete metadata cutoff')
+    c.start()
+    for ident,data in payloads.items(): c.exact(ident,data)
+    c.stop()
+
+try:
+    for label,fn in [('DATA-01/02 injected late-write/finalization faults',faults),('DATA-03 deterministic mutable streamed input',mutable_source),('DATA-04 duplicate source-name aliases',duplicate_alias),('DATA-08 deterministic per-replica commit crash',commit_crash),('DATA-09 unreadable/corrupted primary copies',damaged_copy),('DATA-10 live backup and database read errors',live_backup_and_read_error)]:
+        try:
+            fn(); print('PASS:',label,flush=True)
+        except BaseException:
+            failures+=1; print('FAIL:',label,flush=True); traceback.print_exc()
+        finally:
+            for c in cases:
+                if c.process and c.process.poll() is None:
+                    c.process.kill(); c.process.wait(timeout=5)
+                    if c.log: c.log.close()
+    print(f'Results: {checks} assertions, {failures} failed scenarios',flush=True)
+finally:
+    for c in cases:
+        if c.process and c.process.poll() is None: c.process.kill(); c.process.wait(timeout=5)
+    if failures:
+        print('Data-recovery diagnostics retained at '+str(BASE),flush=True)
+    else: shutil.rmtree(BASE)
+sys.exit(1 if failures else 0)
+PY

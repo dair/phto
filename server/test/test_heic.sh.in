@@ -26,7 +26,7 @@ check() {
 for tool in curl python3 sha256sum; do
   if ! command -v "$tool" >/dev/null 2>&1; then
     echo "SKIP: $tool not found — server_heic_test skipped"
-    exit 0
+    exit 77
   fi
 done
 if [ ! -f "$HEIC_FIXTURE" ]; then echo "FATAL: fixture $HEIC_FIXTURE missing"; exit 1; fi

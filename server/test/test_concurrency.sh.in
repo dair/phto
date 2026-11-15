@@ -1,0 +1,321 @@
+#!/usr/bin/env bash
+# CON-01..05, AUTH-08, AAE-06. Ports 19800–19819, 8 daemon workers.
+# Standalone stdlib driver: each worker owns its socket; barriers release clients together.
+set -euo pipefail
+command -v python3 >/dev/null || { echo 'SKIP: python3 unavailable'; exit 77; }
+exec python3 -I - '@IMAGERD_BIN@' '@IMAGERADMIN_BIN@' '@JPEG_FIXTURE@' '@AAE_FIXTURE@' <<'PY'
+import concurrent.futures as futures
+import hashlib
+import http.client
+import json
+import pathlib
+import shutil
+import signal
+import socket
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import traceback
+
+DAEMON, ADMIN, JPEG, AAE = sys.argv[1:]
+for path in (DAEMON, ADMIN, JPEG, AAE):
+    if not pathlib.Path(path).is_file():
+        raise SystemExit('FAIL: required input missing: ' + path)
+work = pathlib.Path(tempfile.mkdtemp(prefix='phto-concurrency-'))
+process = None
+log = None
+expected = {}
+checks = failures = 0
+token = None
+
+def require(condition, message):
+    global checks
+    checks += 1
+    if not condition:
+        raise AssertionError(message)
+
+def request(method, path, body=None, auth=None):
+    conn = http.client.HTTPConnection('127.0.0.1', port, timeout=30)
+    headers = {}
+    if auth is not None:
+        headers['Authorization'] = 'Bearer ' + auth
+    if isinstance(body, dict):
+        body = json.dumps(body).encode()
+        headers['Content-Type'] = 'application/json'
+    try:
+        conn.request(method, path, body=body, headers=headers)
+        r = conn.getresponse()
+        return r.status, dict(r.getheaders()), r.read()
+    finally:
+        conn.close()
+
+def api(method, path, body=None, auth=None):
+    status, _, data = request(method, path, body, token if auth is None else auth)
+    return status, json.loads(data) if data else None
+
+def upload(payload, name):
+    conn = http.client.HTTPConnection('127.0.0.1', port, timeout=30)
+    try:
+        conn.request('PUT', '/items', payload, {'Authorization': 'Bearer ' + token, 'X-Filename': name})
+        r = conn.getresponse()
+        return r.status, json.loads(r.read())
+    finally:
+        conn.close()
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+def jpeg_variant(label):
+    comment = label.encode()
+    segment = b'\xff\xfe' + (len(comment) + 2).to_bytes(2, 'big') + comment
+    original = pathlib.Path(JPEG).read_bytes()
+    return original[:2] + segment + original[2:]
+
+def aae_variant(label):
+    return pathlib.Path(AAE).read_bytes().replace(b'</dict>', ('<key>testCase</key><string>' + label + '</string></dict>').encode())
+
+def parallel(jobs):
+    barrier = threading.Barrier(len(jobs))
+    def execute(fn):
+        barrier.wait(timeout=15)
+        return fn()
+    with futures.ThreadPoolExecutor(max_workers=len(jobs)) as pool:
+        return list(pool.map(execute, jobs))
+
+def remember(payload):
+    ident = sha(payload)
+    expected[ident] = payload
+    return ident
+
+def oracle():
+    snapshots = []
+    for index in (1, 2):
+        with sqlite3.connect(work / ('media%d.db' % index)) as db:
+            require(db.execute('PRAGMA integrity_check').fetchall() == [('ok',)], 'SQLite integrity target %d' % index)
+            require(not db.execute('PRAGMA foreign_key_check').fetchall(), 'foreign keys target %d' % index)
+            tables = {}
+            for table in ('file', 'tag', 'file_tag', 'original_name', 'file_companion'):
+                tables[table] = sorted(db.execute('SELECT * FROM ' + table).fetchall(), key=repr)
+            snapshots.append(tables)
+            rows = db.execute('SELECT id,ext FROM file').fetchall()
+            require({ident for ident, _ in rows} == set(expected), 'unexpected item IDs target %d' % index)
+            companions = dict(db.execute('SELECT file_id,storage_id FROM file_companion'))
+            paths = set()
+            for ident, ext in rows:
+                storage_id = companions.get(ident, ident)
+                path = work / ('root%d' % index) / storage_id[:2] / (storage_id + ext)
+                require(path.is_file(), 'missing stored file for ' + ident)
+                require(path.read_bytes() == expected[ident], 'stored bytes differ for ' + ident)
+                paths.add(path.relative_to(work / ('root%d' % index)))
+            actual = {p.relative_to(work / ('root%d' % index)) for p in (work / ('root%d' % index)).rglob('*') if p.is_file()}
+            require(actual == paths, 'stray media files target %d' % index)
+    require(snapshots[0] == snapshots[1], 'five-table replica mismatch')
+    for ident, payload in expected.items():
+        status, _, body = request('GET', '/items/' + ident + '/content', auth=token)
+        require(status == 200 and body == payload, 'HTTP stored bytes mismatch ' + ident)
+
+def duplicate_bursts():
+    for count in (2, 8, 32):
+        data = jpeg_variant('CON-01-%d' % count)
+        ident = remember(data)
+        replies = parallel([lambda: upload(data, 'same.jpg')] * count)
+        statuses = [s for s, _ in replies]
+        require(statuses.count(201) == 1 and statuses.count(200) == count - 1, 'dedup burst statuses ' + repr(statuses))
+        require(all(b['id'] == ident and b['duplicate'] == (s == 200) for s, b in replies), 'dedup response identity')
+        oracle()
+
+def distinct_workload():
+    payloads = [jpeg_variant('CON-02-%d' % i) for i in range(16)]
+    jobs = [lambda d=d, i=i: upload(d, 'distinct%d.jpg' % i) for i, d in enumerate(payloads)]
+    jobs += [lambda: api('GET', '/items'), lambda: api('GET', '/stats')]
+    replies = parallel(jobs)
+    for data, (status, body) in zip(payloads, replies):
+        require(status == 201 and body['id'] == sha(data), 'distinct concurrent ingest')
+        remember(data)
+    require(all(s == 200 for s, _ in replies[16:]), 'parallel read/stats')
+    oracle()
+
+def replace_tags():
+    ident = next(iter(expected))
+    choices = (['left-a', 'left-b'], ['right-a', 'right-b'])
+    replies = parallel([lambda tags=tags: api('PUT', '/items/' + ident + '/tags', {'tags': tags}) for tags in choices] * 8)
+    require(all(s == 200 for s, _ in replies), 'concurrent replacement statuses')
+    status, body = api('GET', '/items/' + ident + '/tags')
+    require(status == 200 and sorted(body['tags']) in [sorted(c) for c in choices], 'partial or merged tag replacement')
+    oracle()
+
+def delete_races():
+    data = jpeg_variant('CON-04-delete')
+    ident = remember(data)
+    require(upload(data, 'delete.jpg')[0] == 201, 'seed duplicate deletion')
+    replies = parallel([lambda: api('DELETE', '/items/' + ident)] * 8)
+    statuses = [s for s, _ in replies]
+    require(statuses.count(204) == 1 and statuses.count(404) == 7, 'concurrent deletion outcomes ' + repr(statuses))
+    del expected[ident]
+    # Repeat independent schedules so the open-vs-unlink window is exercised
+    # repeatedly; the full-body check never accepts an advertised partial200.
+    for iteration in range(32):
+        data = jpeg_variant('CON-04-read-delete-%d' % iteration)
+        ident = remember(data)
+        require(upload(data, 'read-delete.jpg')[0] == 201, 'seed read/delete')
+        def racing_reader():
+            try:
+                return request('GET', '/items/' + ident + '/content', auth=token)
+            except http.client.IncompleteRead as error:
+                return 'incomplete', {}, error.partial
+        replies = parallel([racing_reader, lambda: request('DELETE', '/items/' + ident, auth=token)])
+        del expected[ident]
+        require(replies[1][0] == 204, 'racing deletion failed')
+        status, _, body = replies[0]
+        require((status == 200 and body == data) or status == 404, 'invalid download/delete outcome iteration %d: %s' % (iteration, status))
+    # In a re-upload/delete race, a duplicate reply precedes deletion; a fresh
+    # created reply follows deletion. Assert the final state for each ordering.
+    for index in range(4):
+        data = jpeg_variant('CON-04-reupload-%d' % index)
+        ident = sha(data)
+        require(upload(data, 'reupload.jpg')[0] == 201, 'seed reupload/delete race')
+        replies = parallel([lambda: upload(data, 'reupload.jpg'), lambda: api('DELETE', '/items/' + ident)])
+        require(replies[1][0] == 204, 'reupload race deletion')
+        require(replies[0][0] in (200, 201) and replies[0][1]['id'] == ident, 'reupload race status/ID')
+        if replies[0][0] == 201:
+            remember(data)
+        status, _, received = request('GET', '/items/' + ident + '/content', auth=token)
+        require((replies[0][0] == 200 and status == 404) or (replies[0][0] == 201 and status == 200 and received == data), 'reupload/delete final state contradicts response ordering')
+    oracle()
+
+def mixed_streams():
+    def large(label):
+        original = jpeg_variant(label)
+        remain = 9*1024*1024 - len(original)
+        segments = []
+        while remain:
+            length = min(remain, 65537)
+            if 0 < remain - length < 4:
+                length -= 4 - (remain - length)
+            segments.append(b'\xff\xfe' + (length-2).to_bytes(2, 'big') + bytes(length-4))
+            remain -= length
+        return original[:2] + b''.join(segments) + original[2:]
+    payloads = [jpeg_variant('mixed-small-%d' % i) for i in range(4)]
+    payloads += [large('mixed-large-%d' % i) for i in range(2)]
+    replies = parallel([lambda data=data: upload(data, 'mixed.jpg') for data in payloads])
+    for data, (status, body) in zip(payloads, replies):
+        require(status == 201 and body['id'] == sha(data), 'mixed streamed/small concurrent import')
+        remember(data)
+    oracle()
+
+def sidecar_races():
+    parent = jpeg_variant('AAE-06-parent-first')
+    parent_id = remember(parent)
+    require(upload(parent, 'paired.jpg')[0] == 201, 'seed AAE parent')
+    data = aae_variant('same-content')
+    ident = remember(data)
+    replies = parallel([lambda: upload(data, 'paired.aae')] * 16)
+    statuses = [s for s, _ in replies]
+    require(statuses.count(201) == 1 and statuses.count(200) == 15, 'concurrent duplicate AAE statuses ' + repr(statuses))
+    require(all(b['id'] == ident for _, b in replies), 'concurrent AAE duplicate IDs')
+    # Independent different AAEs for one parent must all survive, including the previous winner.
+    sidecars = [aae_variant('distinct-%d' % i) for i in range(8)]
+    replies = parallel([lambda d=d: upload(d, 'paired.aae') for d in sidecars])
+    require(all(s == 201 for s, _ in replies), 'distinct sidecar statuses')
+    for data in sidecars:
+        remember(data)
+    oracle()
+    # Parent and orphans race in the same basename namespace.
+    parent = jpeg_variant('CON-05-parent-arrival')
+    parent_id = remember(parent)
+    children = [aae_variant('arrival-%d' % i) for i in range(6)]
+    jobs = [lambda: upload(parent, 'arrival.jpg')] + [lambda d=d: upload(d, 'arrival.aae') for d in children]
+    require(all(s == 201 for s, _ in parallel(jobs)), 'parent/AAE arrival status')
+    for data in children:
+        remember(data)
+    oracle()
+    with sqlite3.connect(work / 'media1.db') as db:
+        for data in children:
+            row = db.execute('SELECT parent_id, storage_id FROM file_companion WHERE file_id=?', (sha(data),)).fetchone()
+            require(row == (parent_id, parent_id + '_' + sha(data)), 'racing sidecar not correctly paired')
+
+def admins_race():
+    global token
+    sessions = []
+    for login in ('alpha', 'beta'):
+        require(api('POST', '/users', {'login': login, 'fullName': login, 'password': 'adminpass123', 'isAdmin': True})[0] == 201, 'seed admin ' + login)
+        status, body = api('POST', '/auth/login', {'login': login, 'password': 'adminpass123'})
+        require(status == 200, 'login admin ' + login)
+        sessions.append(body['token'])
+    require(api('PATCH', '/users/root', {'isAdmin': False})[0] == 204, 'remove spare admin before race')
+    replies = parallel([lambda: api('PATCH', '/users/beta', {'isAdmin': False}, sessions[0]), lambda: api('PATCH', '/users/alpha', {'isAdmin': False}, sessions[1])])
+    require(all(s in (204, 403, 409) for s, _ in replies), 'unexpected admin-race status')
+    active = []
+    for auth in sessions:
+        status, body = api('GET', '/auth/me', auth=auth)
+        if status == 200 and body['isAdmin']:
+            active.append(auth)
+    require(bool(active), 'race lost all enabled admins')
+    token = active[0]
+    require(api('PATCH', '/users/root', {'isAdmin': True})[0] == 204, 'restore root admin')
+    oracle()
+
+def interrupted(signum, frame):
+    raise SystemExit(128 + signum)
+
+signal.signal(signal.SIGTERM, interrupted)
+signal.signal(signal.SIGINT, interrupted)
+try:
+    for port in range(19800, 19820):
+        with socket.socket() as probe:
+            try:
+                probe.bind(('127.0.0.1', port))
+                break
+            except OSError:
+                continue
+    else:
+        raise RuntimeError('no free concurrency port in reserved block')
+    cfg = work / 'test.toml'
+    for i in (1, 2):
+        (work / ('root%d' % i)).mkdir()
+    cfg.write_text(''.join('[[targets]]\nroot="%s/root%d"\ndatabase="%s/media%d.db"\n' % (work, i, work, i) for i in (1, 2)) + '\n[server]\nbind="127.0.0.1"\nport=%d\nthreads=8\nmax_upload_mb=16\n[auth]\ndatabase="%s/auth.db"\njwt_secret="concurrency-test-secret-at-least-32-bytes"\nissuer="e2e"\ntoken_ttl_seconds=3600\n' % (port, work))
+    subprocess.run([ADMIN, str(cfg), 'user', 'add', 'root', 'Root', '--admin', '--password-stdin'], input=b'rootpass123', stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True, timeout=20)
+    log = open(work / 'daemon.log', 'wb')
+    process = subprocess.Popen([DAEMON, str(cfg)], stdout=log, stderr=log)
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            raise RuntimeError('daemon exited during startup')
+        try:
+            if request('GET', '/health')[0] == 200:
+                break
+        except OSError:
+            time.sleep(.05)
+    else:
+        raise RuntimeError('daemon readiness deadline')
+    status, body = api('POST', '/auth/login', {'login': 'root', 'password': 'rootpass123'})
+    require(status == 200, 'bootstrap login')
+    token = body['token']
+    for name, fn in [('CON-01 identical bursts 2/8/32', duplicate_bursts), ('CON-02 concurrent reads/distinct writes', distinct_workload), ('CON-03 whole tag replacements', replace_tags), ('CON-04 delete/read races', delete_races), ('CON-05 mixed small/streamed uploads', mixed_streams), ('AAE-06 / CON-05 sidecar races', sidecar_races), ('AUTH-08 last-admin race', admins_race)]:
+        try:
+            fn()
+            print('PASS:', name, flush=True)
+        except Exception:
+            failures += 1
+            print('FAIL:', name, flush=True)
+            traceback.print_exc()
+    process.terminate()
+    require(process.wait(timeout=15) == 0, 'clean shutdown')
+except Exception:
+    failures += 1
+    traceback.print_exc()
+finally:
+    if process is not None and process.poll() is None:
+        process.kill()
+        process.wait(timeout=5)
+    if log:
+        log.close()
+    if failures and (work / 'daemon.log').exists():
+        print((work / 'daemon.log').read_text(errors='replace')[-12000:])
+    shutil.rmtree(work)
+print('Results: %d assertions, %d failed scenarios; threads=8' % (checks, failures))
+sys.exit(1 if failures else 0)
+PY

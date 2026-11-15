@@ -1,0 +1,257 @@
+#!/usr/bin/env bash
+# AUTH-06/07, FLT-05, LIFE-06: token lifecycle, spool failure and interrupted receive.
+# Ports 19840–19859. Self-contained process/HTTP test; no application imports.
+set -euo pipefail
+command -v python3 >/dev/null || { echo 'SKIP: python3 missing'; exit 77; }
+exec python3 -I - '@IMAGERD_BIN@' '@IMAGERADMIN_BIN@' '@JPEG_FIXTURE@' <<'PY'
+import base64
+import hashlib
+import hmac
+import http.client
+import json
+import os
+from pathlib import Path
+import shutil
+import socket
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+
+daemon, admin, fixture = sys.argv[1:]
+for path in (daemon, admin, fixture):
+    assert Path(path).is_file(), f'missing required input: {path}'
+work = Path(tempfile.mkdtemp(prefix='phto-lifecycle-'))
+process = None
+log = None
+port = 19840
+secret = 'lifecycle-secret-with-at-least-32-bytes'
+password = 'LifecyclePass123'
+token = None
+checks = 0
+
+def check(ok, name):
+    global checks
+    assert ok, name
+    checks += 1
+    print('PASS:', name, flush=True)
+
+def config(ttl=3600, key=secret, issuer='lifecycle'):
+    text = ''
+    for i in range(2):
+        (work / f'root{i}').mkdir(exist_ok=True)
+        text += f'[[targets]]\nroot = "{work}/root{i}"\ndatabase = "{work}/db{i}"\n'
+    text += f'''[server]
+bind = "127.0.0.1"
+port = {port}
+threads = 4
+max_upload_mb = 16
+drain_timeout_s = 2
+access_log_format = "json"
+[auth]
+database = "{work}/auth.db"
+jwt_secret = "{key}"
+issuer = "{issuer}"
+token_ttl_seconds = {ttl}
+pbkdf2_iterations = 1000
+max_login_failures = 2
+max_ip_failures = 100
+lockout_seconds = 1
+'''
+    (work / 'config.toml').write_text(text)
+
+def request(method, path, body=None, tok=None, headers=None):
+    connection = http.client.HTTPConnection('127.0.0.1', port, timeout=5)
+    hdr = dict(headers or {})
+    if tok:
+        hdr['Authorization'] = 'Bearer ' + tok
+    if isinstance(body, dict):
+        body = json.dumps(body).encode()
+        hdr['Content-Type'] = 'application/json'
+    try:
+        connection.request(method, path, body, hdr)
+        response = connection.getresponse()
+        return response.status, dict(response.getheaders()), response.read()
+    finally:
+        connection.close()
+
+def login(pw=password):
+    status, headers, body = request('POST', '/auth/login', {'login':'root', 'password':pw})
+    return status, headers, json.loads(body)
+
+def start():
+    global process, log
+    log = open(work / 'daemon.log', 'ab')
+    process = subprocess.Popen([daemon, str(work/'config.toml')], stdout=log, stderr=log,
+                               env={**os.environ, 'TMPDIR':str(work/'spool')})
+    deadline = time.monotonic() + 8
+    while time.monotonic() < deadline:
+        assert process.poll() is None, 'daemon exited during startup'
+        try:
+            if request('GET', '/health')[0] == 200:
+                return
+        except OSError:
+            pass
+        time.sleep(.04)
+    raise AssertionError('daemon readiness timeout')
+
+def stop(kill=False):
+    global process, log
+    if process and process.poll() is None:
+        process.kill() if kill else process.terminate()
+        code = process.wait(timeout=6)
+        check(code == (-9 if kill else 0), 'owned daemon exits with expected status')
+    if log:
+        log.close()
+    process = None
+
+def snapshot():
+    states = []
+    for i in range(2):
+        with sqlite3.connect(work/f'db{i}') as db:
+            check(db.execute('PRAGMA integrity_check').fetchall() == [('ok',)], 'SQLite integrity')
+            check(not db.execute('PRAGMA foreign_key_check').fetchall(), 'foreign-key integrity')
+            states.append({t:sorted(db.execute(f'SELECT * FROM {t}').fetchall(), key=repr)
+                           for t in ('file','tag','file_tag','original_name','file_companion')})
+    check(states[0] == states[1], 'all five logical tables match independently')
+    media = [{p.relative_to(work/f'root{i}').as_posix():hashlib.sha256(p.read_bytes()).hexdigest()
+              for p in (work/f'root{i}').rglob('*') if p.is_file()} for i in range(2)]
+    check(media[0] == media[1], 'all stored media bytes match')
+    return states[0], media[0]
+
+try:
+    (work/'spool').mkdir()
+    config()
+    result = subprocess.run([admin, str(work/'config.toml'), 'user','add','root','Root',
+                             '--admin','--password-stdin'], input=password.encode(), capture_output=True, timeout=10)
+    check(result.returncode == 0, 'bootstrap succeeds')
+    start()
+    status, _, body = login()
+    check(status == 200, 'login succeeds')
+    token = body['token']
+    check(request('GET','/auth/me',tok=token)[0] == 200, 'token initially valid')
+    # Token construction is an independent negative-input generator, not app internals.
+    header, payload, signature = token.split('.')
+    check(request('GET','/auth/me',tok=header+'.'+payload+'.invalid')[0] == 401, 'tampered signature rejected')
+    claims = json.loads(base64.urlsafe_b64decode(payload + '=' * (-len(payload) % 4)))
+    claims['iss'] = 'wrong-issuer'
+    b64 = lambda b: base64.urlsafe_b64encode(b).rstrip(b'=').decode()
+    unsigned = header + '.' + b64(json.dumps(claims).encode())
+    forged = unsigned+'.'+b64(hmac.new(secret.encode(), unsigned.encode(), hashlib.sha256).digest())
+    check(request('GET','/auth/me',tok=forged)[0] == 401, 'correctly signed wrong issuer rejected')
+    data = Path(fixture).read_bytes()
+    ident = hashlib.sha256(data).hexdigest()
+    check(request('PUT','/items',data,token,{'X-Filename':'kept.jpg'})[0] == 201, 'acknowledged fixture committed')
+    before = snapshot()
+    # Hold only an incomplete receiving request; spool existence is the phase barrier.
+    partial = socket.create_connection(('127.0.0.1',port), timeout=5)
+    partial.sendall((f'PUT /items HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n'
+                     'X-Filename: interrupted.jpg\r\nContent-Length: 1000000\r\n\r\n').encode()+data[:128])
+    deadline = time.monotonic()+5
+    while not list((work/'spool').glob('phto-upload-*')) and time.monotonic()<deadline:
+        time.sleep(.02)
+    check(bool(list((work/'spool').glob('phto-upload-*'))), 'receive phase observed before SIGKILL')
+    stop(kill=True)
+    partial.close()
+    start()
+    check(snapshot() == before, 'LIFE-06: crash during receive preserves committed state')
+    check(request('GET',f'/items/{ident}/content',tok=token)[2] == data, 'committed content survives crash')
+    leftovers = list((work/'spool').glob('phto-upload-*'))
+    # SIGKILL cannot execute destructors; leftovers are evidence, not a fake clean pass.
+    print(f'CHARACTERIZATION LIFE-06: {len(leftovers)} receive spool file(s) remain after SIGKILL', flush=True)
+    for path in leftovers:
+        path.unlink()
+    stop()
+    start()
+    check(request('GET','/auth/me',tok=token)[0] == 200, 'same-secret restart preserves unexpired token')
+    # No reload: changing disk config alone cannot rotate live keys.
+    config(key='rotated-secret-with-at-least-32-bytes')
+    check(request('GET','/auth/me',tok=token)[0] == 200, 'secret change waits for restart')
+    stop()
+    start()
+    check(request('GET','/auth/me',tok=token)[0] == 401, 'rotated secret rejects existing token')
+    status, _, body = login()
+    check(status == 200, 'login works after rotation')
+    token = body['token']
+    stop()
+    config(ttl=2)
+    start()
+    status, _, body = login()
+    token = body['token']
+    check(status == 200 and request('GET','/auth/me',tok=token)[0] == 200, 'short TTL valid before expiry')
+    deadline = time.monotonic()+7
+    while time.monotonic()<deadline and request('GET','/auth/me',tok=token)[0] == 200:
+        time.sleep(.08)
+    status, hdr, _ = request('GET','/auth/me',tok=token)
+    check(status == 401 and hdr.get('WWW-Authenticate') == 'Bearer', 'expired token gets Bearer 401 within deadline')
+    check(login('wrong-password')[0] == 401, 'wrong password counted')
+    check(login('wrong-password')[0] == 401, 'second failed login reaches threshold')
+    check(login()[0] == 429, 'correct password remains locked out')
+    stop()
+    start()
+    status, _, body = login()
+    check(status == 200, 'restart resets in-memory lockout')
+    token = body['token']
+    # Cause temp_directory_path/mkstemp to fail without root-dependent permissions.
+    (work/'spool').rmdir()
+    (work/'spool').write_text('obstruction')
+    status, _, body = request('PUT','/items',data,token,{'X-Filename':'failure.jpg'})
+    check(status == 500 and json.loads(body)['error']['code'] == 'Internal', 'FLT-05 spool creation failure is generic 500')
+    (work/'spool').unlink()
+    (work/'spool').mkdir()
+    check(snapshot() == before, 'spool failure cannot mutate logical media state')
+    status, _, body = request('PUT','/items',data,token,{'X-Filename':'retry.jpg'})
+    check(status == 200 and json.loads(body)['id'] == ident, 'upload recovers after removing spool obstruction')
+    # FLT-07: deliberately fail BOTH the operation and its compensation. This
+    # characterizes the documented best-effort limit, not a crash-atomicity gate.
+    # Refresh token so expiry is independent of the injected DB-fault duration.
+    token = login()[2]['token']
+    marker = b'double-fault'
+    new_data = data[:2]+b'\xff\xfe'+(len(marker)+2).to_bytes(2,'big')+marker+data[2:]
+    new_id = hashlib.sha256(new_data).hexdigest()
+    for index, sql in ((0, f"CREATE TRIGGER rollback_fault BEFORE DELETE ON file WHEN OLD.id='{new_id}' BEGIN SELECT RAISE(ABORT,'rollback fault'); END"),
+                       (1, f"CREATE TRIGGER insert_fault BEFORE INSERT ON file WHEN NEW.id='{new_id}' BEGIN SELECT RAISE(ABORT,'insert fault'); END")):
+        with sqlite3.connect(work/f'db{index}') as db:
+            db.execute(sql)
+    status, _, body = request('PUT','/items',new_data,token,{'X-Filename':'double.jpg'})
+    check(status == 500 and json.loads(body)['error']['code'] == 'Internal', 'double fault never reports successful import')
+    counts = []
+    for i in range(2):
+        with sqlite3.connect(work/f'db{i}') as db:
+            counts.append(db.execute('SELECT count(*) FROM file WHERE id=?',(new_id,)).fetchone()[0])
+            check(db.execute('PRAGMA integrity_check').fetchall() == [('ok',)], 'double-fault SQLite integrity preserved')
+    print(f'CHARACTERIZATION FLT-07: residual failed-item row counts by target = {counts}; compensation is best effort',flush=True)
+    check(request('GET',f'/items/{ident}/content',tok=token)[2] == data, 'double fault preserves unrelated committed media')
+    # Test-only restoration removes injected triggers and any unacknowledged row.
+    for i in range(2):
+        with sqlite3.connect(work/f'db{i}') as db:
+            db.execute('PRAGMA foreign_keys=ON')
+            db.execute('DROP TRIGGER IF EXISTS rollback_fault')
+            db.execute('DROP TRIGGER IF EXISTS insert_fault')
+            db.execute('DELETE FROM file WHERE id=?',(new_id,))
+    check(snapshot() == before, 'manual restoration after double fault returns exact baseline')
+    stop()
+    print(f'Results: {checks} assertions passed; receive-crash characterization recorded')
+except BaseException:
+    if process and process.poll() is None:
+        process.kill()
+        process.wait(timeout=5)
+    if log and not log.closed:
+        log.close()
+    # Never dump request bodies/tokens or inline configuration secrets.
+    print('FAIL: lifecycle test; daemon diagnostics:', flush=True)
+    text = (work/'daemon.log').read_text(errors='replace') if (work/'daemon.log').exists() else ''
+    for sensitive in (password, secret, token):
+        if sensitive:
+            text = text.replace(sensitive, '<redacted>')
+    print(text[-12000:])
+    raise
+finally:
+    if process and process.poll() is None:
+        process.kill()
+        process.wait(timeout=5)
+    if log and not log.closed:
+        log.close()
+    shutil.rmtree(work)
+PY

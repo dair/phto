@@ -50,3 +50,7 @@ resume.sh
 # that resolves .claude from here to the single workspace store; ignore it (and
 # any stray .claude/) so it can never be committed.
 /.claude
+
+# Sanitized failure diagnostics from standalone E2E scripts.
+/e2e-artifacts/
+/e2e-ci-artifacts/

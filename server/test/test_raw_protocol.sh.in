@@ -1,0 +1,221 @@
+#!/usr/bin/env bash
+# Plan0025 NET-04/05: hostile framing, connection isolation, HEAD/OPTIONS and Range/delete.
+# Reserved port block19980–19999; no proxy/browser or alternate HTTP parser package.
+set -euo pipefail
+command -v python3 >/dev/null || { echo 'SKIP: python3 missing'; exit 77; }
+exec python3 -I - '@IMAGERD_BIN@' '@IMAGERADMIN_BIN@' '@JPEG_FIXTURE@' <<'PY'
+import concurrent.futures
+import hashlib
+import http.client
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import socket
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+daemon,admin,fixture=sys.argv[1:]
+for path in (daemon,admin,fixture):assert Path(path).is_file(),'missing required input: '+path
+work=Path(tempfile.mkdtemp(prefix='phto-raw-protocol-'))
+process=log=None
+port=19980
+secret='raw-protocol-secret-with-at-least-32-bytes'
+password='RawProtocolPass123'
+token=None
+checks=0
+expected={}
+
+def check(condition,label):
+    global checks
+    checks+=1
+    assert condition,label
+
+def req(method,path,body=None,headers=None):
+    c=http.client.HTTPConnection('127.0.0.1',port,timeout=8)
+    h=dict(headers or {})
+    if token:h['Authorization']='Bearer '+token
+    if isinstance(body,dict):body=json.dumps(body).encode();h['Content-Type']='application/json'
+    try:
+        c.request(method,path,body,h);r=c.getresponse();return r.status,dict(r.getheaders()),r.read()
+    finally:c.close()
+
+def parse(raw):
+    stream=io.BytesIO(raw);replies=[]
+    while True:
+        line=stream.readline()
+        if not line:break
+        check(line.startswith(b'HTTP/1.'),'unexpected response framing: '+repr(line[:80]))
+        code=int(line.split()[1]);headers={}
+        while True:
+            line=stream.readline()
+            check(bool(line),'truncated response header')
+            if line==b'\r\n':break
+            key,value=line.decode('latin1').split(':',1);headers[key.lower()]=value.strip()
+        length=int(headers.get('content-length','0'))
+        body=stream.read(length)
+        check(len(body)==length,'truncated parser-rejection response')
+        replies.append((code,headers,body))
+    return replies
+
+def raw(data,half_close=False):
+    with socket.create_connection(('127.0.0.1',port),timeout=5) as s:
+        s.settimeout(2)
+        try:s.sendall(data)
+        except (BrokenPipeError,ConnectionResetError):pass
+        if half_close:
+            try:s.shutdown(socket.SHUT_WR)
+            except OSError:pass
+        received=b''
+        while len(received)<262144:
+            try:block=s.recv(65536)
+            except (TimeoutError,ConnectionResetError):break
+            if not block:break
+            received+=block
+        check(len(received)<262144,'bounded rejection response')
+        return parse(received) if received else []
+
+def oracle():
+    states=[]
+    for i in range(2):
+        with sqlite3.connect(work/f'db{i}') as db:
+            check(db.execute('PRAGMA integrity_check').fetchall()==[('ok',)],'SQLite integrity')
+            check(not db.execute('PRAGMA foreign_key_check').fetchall(),'FK integrity')
+            states.append({t:sorted(db.execute('SELECT * FROM '+t).fetchall(),key=repr)
+                           for t in ('file','tag','file_tag','original_name','file_companion')})
+            check({row[0] for row in states[-1]['file']}==set(expected),'only expected items exist')
+            check(not states[-1]['tag'],'framing cannot mutate a hidden tag')
+        paths=set()
+        for ident,data in expected.items():
+            p=work/f'root{i}'/ident[:2]/(ident+'.jpg');paths.add(p)
+            check(p.is_file() and p.read_bytes()==data,'stored exact bytes after protocol error')
+        check({p for p in (work/f'root{i}').rglob('*') if p.is_file()}==paths,'no partial protocol uploads')
+    check(states[0]==states[1],'all five target tables match')
+    deadline=time.monotonic()+5
+    while list((work/'spool').iterdir()) and time.monotonic()<deadline:time.sleep(.02)
+    check(not list((work/'spool').iterdir()),'parser-error upload spools removed')
+
+def put_header(extra):
+    return (f'PUT /items HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nX-Filename: protocol.jpg\r\n'+extra+'\r\n').encode()
+
+def invalid_framing():
+    image=Path(fixture).read_bytes()
+    suffix_body=b'{"name":"must-not-be-smuggled"}'
+    suffix=(f'POST /tags HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {len(suffix_body)}\r\nConnection: close\r\n\r\n').encode()+suffix_body
+    cases=[('conflicting repeated length',put_header(f'Content-Length: 1\r\nContent-Length: {len(image)}\r\n')+image+suffix),
+           ('CL plus TE',put_header(f'Content-Length: {len(image)}\r\nTransfer-Encoding: chunked\r\n')+f'{len(image):x}\r\n'.encode()+image+b'\r\n0\r\n\r\n'+suffix),
+           ('invalid chunk size',put_header('Transfer-Encoding: chunked\r\n')+b'ZXY\r\ninvalid\r\n0\r\n\r\n'),
+           ('bad chunk terminator',put_header('Transfer-Encoding: chunked\r\n')+b'3\r\nabcXX0\r\n\r\n'),
+           ('negative length',put_header('Content-Length: -1\r\n')+suffix),
+           ('overflow length',put_header('Content-Length: 184467440737095516160\r\n')+suffix)]
+    for label,data in cases:
+        responses=raw(data,True)
+        check(not responses or all(400<=status<500 for status,_,_ in responses),'ambiguous/framing input must reject or close: '+label)
+        oracle()
+        check(req('GET','/health')[0]==200,'fresh connection recovers after '+label)
+    # A length-delimited request cut short cannot reach PUT handler.
+    responses=raw(put_header(f'Content-Length: {len(image)}\r\n')+image[:100],True)
+    check(not responses or all(400<=status<500 for status,_,_ in responses),'short body never acknowledged')
+    oracle()
+    # Identical duplicate CL behavior is parser-specific, but acceptance must be exact.
+    responses=raw(put_header(f'Content-Length: {len(image)}\r\nContent-Length: {len(image)}\r\nConnection: close\r\n')+image,True)
+    print('CHARACTERIZATION NET-04 identical duplicate Content-Length statuses: '+repr([r[0] for r in responses]),flush=True)
+    if responses and responses[0][0] in (200,201):
+        data=json.loads(responses[0][2]);check(data['id']==hashlib.sha256(image).hexdigest(),'equal-CL accepted exact payload')
+        expected[data['id']]=image
+    else:check(not responses or all(400<=r[0]<500 for r in responses),'equal-CL safe rejection')
+    oracle()
+    # Deliberately bogus surplus bytes may produce400/close after a valid first reply.
+    ident=hashlib.sha256(image).hexdigest()
+    responses=raw(put_header(f'Content-Length: {len(image)}\r\n')+image+b'NOT-AN-HTTP-REQUEST\r\n\r\n',True)
+    if responses and responses[0][0] in (200,201):
+        check(json.loads(responses[0][2])['id']==ident,'surplus bytes do not change first body identity');expected[ident]=image
+    check(all(r[0] in (200,201,400) for r in responses),'surplus data does not fabricate another response')
+    oracle()
+    # Unsupported Expect is characterization; do not deadlock by withholding a body forever.
+    responses=raw(put_header(f'Content-Length: {len(image)}\r\nExpect: unsupported-value\r\nConnection: close\r\n')+image,True)
+    print('CHARACTERIZATION NET-04 unsupported Expect statuses: '+repr([r[0] for r in responses]),flush=True)
+    if responses and responses[-1][0] in (200,201):
+        check(json.loads(responses[-1][2])['id']==ident,'unsupported Expect cannot corrupt body');expected[ident]=image
+    else:check(not responses or all(400<=r[0]<500 for r in responses),'unsupported Expect safe rejection')
+    oracle()
+    print('PASS: NET-04 malformed framing rejects/closes, no partial media, fresh connection recovery',flush=True)
+
+def methods_and_ranges():
+    image=Path(fixture).read_bytes();ident=hashlib.sha256(image).hexdigest()
+    s,_,body=req('PUT','/items',image,{'X-Filename':'protocol.jpg'})
+    check(s==(200 if ident in expected else 201),'seed method/Range target');expected[ident]=image
+    for method in ('HEAD','OPTIONS'):
+        s,h,b=req(method,f'/items/{ident}/content')
+        print(f'CHARACTERIZATION NET-05 {method} content: status={s}, body_bytes={len(b)}',flush=True)
+        check(s in (200,204,405),'supported/routing method outcome')
+        if method=='HEAD':check(not b,'HEAD has no body bytes')
+    for n in range(16):
+        marker=str(n).encode();payload=image[:2]+b'\xff\xfe'+(len(marker)+2).to_bytes(2,'big')+marker+image[2:]
+        digest=hashlib.sha256(payload).hexdigest()
+        check(req('PUT','/items',payload,{'X-Filename':'range-race.jpg'})[0]==201,'seed Range race')
+        barrier=threading.Barrier(2)
+        def read():
+            barrier.wait(timeout=5);return req('GET',f'/items/{digest}/content',headers={'Range':'bytes=0-199'})
+        def delete():
+            barrier.wait(timeout=5);return req('DELETE',f'/items/{digest}')
+        with concurrent.futures.ThreadPoolExecutor(2) as pool:
+            r=pool.submit(read);d=pool.submit(delete);read_result=r.result();delete_result=d.result()
+        check(delete_result[0]==204,'racing delete succeeds')
+        if read_result[0]==206:check(read_result[2]==payload[:200],'successful racing206 exact slice')
+        elif read_result[0]==500:
+            check(json.loads(read_result[2])['error']=={'code':'Internal','message':'internal error'},'racing read failure is generic')
+            print('CHARACTERIZATION NET-05 Range/delete returned generic500 after file resolution',flush=True)
+        else:check(read_result[0]==404,'Range/delete only clean absence or specified read failure')
+    oracle()
+    print('PASS: NET-05 HEAD/OPTIONS characterization and16 exact Range/delete schedules',flush=True)
+
+def interrupted(signum,frame):raise SystemExit(128+signum)
+signal.signal(signal.SIGTERM,interrupted);signal.signal(signal.SIGINT,interrupted)
+try:
+    for i in range(2):(work/f'root{i}').mkdir()
+    (work/'spool').mkdir()
+    (work/'config.toml').write_text(''.join(f'[[targets]]\nroot="{work}/root{i}"\ndatabase="{work}/db{i}"\n' for i in range(2))+f'''[server]
+bind="127.0.0.1"
+port={port}
+threads=8
+max_upload_mb=16
+access_log=false
+[auth]
+database="{work}/auth.db"
+jwt_secret="{secret}"
+pbkdf2_iterations=1000
+''')
+    result=subprocess.run([admin,str(work/'config.toml'),'user','add','root','Root','--admin','--password-stdin'],input=password.encode(),capture_output=True,timeout=10)
+    check(result.returncode==0,'bootstrap')
+    log=open(work/'daemon.log','wb');process=subprocess.Popen([daemon,str(work/'config.toml')],stdout=log,stderr=log,env={**os.environ,'TMPDIR':str(work/'spool')})
+    deadline=time.monotonic()+8
+    while True:
+        check(process.poll() is None,'daemon startup alive')
+        try:
+            if req('GET','/health')[0]==200:break
+        except OSError:pass
+        check(time.monotonic()<deadline,'readiness deadline');time.sleep(.03)
+    s,_,body=req('POST','/auth/login',{'login':'root','password':password})
+    check(s==200,'login');token=json.loads(body)['token']
+    invalid_framing();methods_and_ranges()
+    process.terminate();check(process.wait(timeout=8)==0,'clean protocol-test shutdown')
+    print(f'Results: {checks} raw-protocol assertions passed',flush=True)
+except BaseException:
+    if process and process.poll() is None:process.kill();process.wait(timeout=5)
+    if log:log.flush()
+    text=(work/'daemon.log').read_text(errors='replace') if (work/'daemon.log').exists() else ''
+    for value in (secret,password,token):
+        if value:text=text.replace(value,'<redacted>')
+    print(text[-8000:],file=sys.stderr);raise
+finally:
+    if process and process.poll() is None:process.kill();process.wait(timeout=5)
+    if log:log.close()
+    shutil.rmtree(work)
+PY

@@ -33,7 +33,7 @@ check() {   # check <name> <expected> <actual>
 
 if ! command -v curl >/dev/null 2>&1; then
   echo "SKIP: curl not found — server_users_test skipped"
-  exit 0
+  exit 77
 fi
 
 PORT=19550

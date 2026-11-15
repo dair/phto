@@ -227,11 +227,28 @@ void MultiDatabase::setTagsForFile(const std::string& fileId, const std::vector<
   // Capture prior tag set from the primary DB for rollback compensation.
   const std::vector<std::string> priorTags = m_dbs[0]->getTagsForFile(fileId);
 
+  // setTagsForFile also creates missing global tags. Restoring only bindings
+  // leaves those tags on successful replicas after another target fails.
+  // Remember ownership per target so compensation preserves pre-existing tags.
+  std::vector<std::vector<std::string>> createdTags(m_dbs.size());
+  for (size_t i = 0; i < m_dbs.size(); ++i) {
+    for (const auto& tag : tags) {
+      if (!m_dbs[i]->tagExists(tag)) {
+        createdTags[i].push_back(tag);
+      }
+    }
+  }
+
   parallelWriteAll(
     [&](db::Database& db) { db.setTagsForFile(fileId, tags); },
-    [&](db::Database& db, size_t) {
+    [&](db::Database& db, size_t index) {
       try {
         db.setTagsForFile(fileId, priorTags);
+        for (const auto& tag : createdTags[index]) {
+          // A concurrent caller may have adopted a newly-created tag; never
+          // cascade-delete another item's binding during compensation.
+          db.deleteTagIfUnbound(tag);
+        }
       } catch (...) {}
     }
   );

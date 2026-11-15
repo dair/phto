@@ -225,5 +225,10 @@ mov_detail::ValidationResult mov_detail::validateMov(const void* data, size_t da
     }
   }
 
+  // Short H.264/HEVC clips may keep every frame in the reorder buffer until
+  // end-of-stream. Trial decode must drain that buffer before rejecting them.
+  if (!gotFrame && packetsRead > 0 && avcodec_send_packet(st.codecCtx, nullptr) >= 0) {
+    gotFrame = avcodec_receive_frame(st.codecCtx, st.frame) == 0;
+  }
   return gotFrame ? VALID : INVALID;
 }

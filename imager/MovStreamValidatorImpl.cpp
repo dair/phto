@@ -188,6 +188,10 @@ public:
       av_packet_unref(ff.pkt);
     }
 
+    // Match the Blob validator: delayed frames in short clips need draining.
+    if (!decoded && attempts > 0 && avcodec_send_packet(ff.codecCtx, nullptr) >= 0) {
+      decoded = avcodec_receive_frame(ff.codecCtx, ff.frame) == 0;
+    }
     if (!decoded) {
       return {false, "MOV/MP4: could not decode any video frame"};
     }

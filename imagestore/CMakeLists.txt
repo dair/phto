@@ -159,3 +159,8 @@ add_test(
 )
 
 set_tests_properties(imagestore_heic_rss_test PROPERTIES TIMEOUT 120)
+
+# Plan 0024: CLI journeys participate in selectable E2E regression runs.
+set_tests_properties(imagestore_cli_tests imagestore_dryrun_streaming_tests
+                     imagestore_heic_rss_test PROPERTIES
+    SKIP_RETURN_CODE 77 LABELS "e2e;regression")

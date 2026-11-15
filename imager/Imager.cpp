@@ -612,7 +612,8 @@ AddResult Imager::addImage(const Blob& blob, const std::string& filename) {
 // ---------------------------------------------------------------------------
 
 AddResult Imager::addFile(const std::filesystem::path& path, const std::string& filename, StageCallback onStage) {
-  std::string displayName = filename.empty() ? path.filename().string() : filename;
+  // Preserve the source directory for sidecar pairing when callers omit a display filename.
+  std::string displayName = filename.empty() ? path.string() : filename;
 
   // Determine file size and extension before reading.
   std::error_code ec;
@@ -1445,9 +1446,12 @@ DeleteResult Imager::deleteFile(const std::filesystem::path& path, StageCallback
 
 // ---------------------------------------------------------------------------
 // Tag operations
+// Serialize the full multi-target operation and compensation with file mutations.
+// Otherwise deletion can invalidate the state compensation needs to restore.
 // ---------------------------------------------------------------------------
 
 ErrorCode Imager::tagImage(const std::string& id, const std::string& tag) {
+  std::lock_guard<std::mutex> lock(m_impl->writeMutex);
   try {
     m_impl->dbs.bindTag(id, tag);
     return ErrorCode::Ok;
@@ -1460,6 +1464,7 @@ ErrorCode Imager::tagImage(const std::string& id, const std::string& tag) {
 }
 
 ErrorCode Imager::untagImage(const std::string& id, const std::string& tag) {
+  std::lock_guard<std::mutex> lock(m_impl->writeMutex);
   try {
     m_impl->dbs.unbindTag(id, tag);
     return ErrorCode::Ok;
@@ -1472,6 +1477,7 @@ ErrorCode Imager::untagImage(const std::string& id, const std::string& tag) {
 }
 
 ErrorCode Imager::setImageTags(const std::string& id, const std::vector<std::string>& tags) {
+  std::lock_guard<std::mutex> lock(m_impl->writeMutex);
   if (!m_impl->dbs.fileExists(id)) {
     return ErrorCode::FileNotFound;
   }
@@ -1555,6 +1561,7 @@ std::optional<std::filesystem::path> Imager::getImagePath(const std::string& id)
 // ---------------------------------------------------------------------------
 
 ErrorCode Imager::createTag(const std::string& name) {
+  std::lock_guard<std::mutex> lock(m_impl->writeMutex);
   try {
     m_impl->dbs.addTag(name);
     return ErrorCode::Ok;
@@ -1564,6 +1571,7 @@ ErrorCode Imager::createTag(const std::string& name) {
 }
 
 ErrorCode Imager::deleteTag(const std::string& name) {
+  std::lock_guard<std::mutex> lock(m_impl->writeMutex);
   try {
     m_impl->dbs.deleteTag(name);
     return ErrorCode::Ok;

@@ -122,6 +122,11 @@ crow::response listItems(imager::Imager& imager, const crow::request& req) {
 }
 
 crow::response storeUpload(imager::Imager& imager, const crow::request& req, Spool* spool) {
+  // Crow exposes decoded query values as C strings; reject encoded NUL before
+  // reading filename so a suffix cannot be silently truncated at the boundary.
+  if (const auto q = req.raw_url.find('?'); q != std::string::npos && req.raw_url.find("%00", q) != std::string::npos) {
+    return badRequest("query must not contain NUL bytes");
+  }
   std::string filename = req.get_header_value("X-Filename");
   if (filename.empty()) {
     if (const char* q = req.url_params.get("filename")) {
@@ -334,6 +339,7 @@ crow::response getContent(imager::Imager& imager, const crow::request& req, cons
   crow::response res;
   if (rk == RangeKind::Unsatisfiable) {
     res.code = 416;
+    res.set_header("Content-Length", "0");
     res.set_header("Content-Range", "bytes */" + std::to_string(size));
     res.set_header("Accept-Ranges", "bytes");
     return res;
