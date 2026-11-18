@@ -88,7 +88,12 @@ coro::Task<void> FileStorage::writeToRoot(std::filesystem::path root, std::strin
 // writeFileAsync — parallel write to all roots, with rollback on failure
 // ---------------------------------------------------------------------------
 
-coro::Task<void> FileStorage::writeFileAsync(const std::string& id, const std::string& ext, Blob blob) {
+coro::Task<void> FileStorage::writeFileAsync(
+  const std::string& id, const std::string& ext, Blob blob, std::filesystem::path sourcePath
+) {
+  if (!sourcePath.empty()) {
+    checkSourceIsNotDestination(id, ext, sourcePath);
+  }
   std::vector<coro::Task<void>> tasks;
   tasks.reserve(m_roots.size());
   for (const auto& root : m_roots) {
@@ -250,9 +255,24 @@ coro::Task<void> FileStorage::writeToRootFromDisk(
 // writeFileFromDiskAsync — parallel stream-copy to all roots, with rollback
 // ---------------------------------------------------------------------------
 
+void FileStorage::checkSourceIsNotDestination(
+  const std::string& id, const std::string& ext, const std::filesystem::path& sourcePath
+) const {
+  // Preflight every target before any write starts: truncating a destination
+  // that aliases the source would destroy caller-owned input, then cleanup
+  // could remove it. Checking only within parallel copies is too late.
+  for (const auto& root : m_roots) {
+    std::error_code ec;
+    if (std::filesystem::equivalent(sourcePath, filePath(root, id, ext), ec) && !ec) {
+      throw std::runtime_error("Source aliases storage destination: " + sourcePath.string());
+    }
+  }
+}
+
 coro::Task<void> FileStorage::writeFileFromDiskAsync(
   const std::string& id, const std::string& ext, const std::filesystem::path& sourcePath
 ) {
+  checkSourceIsNotDestination(id, ext, sourcePath);
   std::vector<coro::Task<void>> tasks;
   tasks.reserve(m_roots.size());
   for (const auto& root : m_roots) {

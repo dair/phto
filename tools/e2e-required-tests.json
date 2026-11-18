@@ -13,10 +13,14 @@
     "server_access_log_json_test",
     "server_api_test",
     "server_auth_admission_test",
+    "server_auth_lifecycle_gaps_test",
     "server_auth_test",
     "server_authz_test",
+    "server_backup_read_gaps_test",
     "server_concurrency_test",
     "server_content_test",
+    "server_crash_windows_test",
+    "server_crow_patch_delivery_test",
     "server_data_recovery_test",
     "server_drain_test",
     "server_e2e_runner_test",
@@ -39,6 +43,7 @@
     "server_raw_protocol_test",
     "server_resource_soak_test",
     "server_sidecar_faults_test",
+    "server_source_gaps_test",
     "server_storage_faults_test",
     "server_streaming_mem_test",
     "server_tags_test",
@@ -47,17 +52,26 @@
     "server_users_test"
   ],
   "extended": [
+    "server_concurrent_model_test",
+    "server_decoder_gaps_test",
     "server_fixture_manifest_test",
     "server_media_corpus_test",
     "server_model_journey_test",
     "server_resource_extended_test",
+    "server_saturation_gaps_test",
+    "server_scale_model_test",
     "server_transfer_extended_test"
   ],
   "fault": [
+    "server_auth_lifecycle_gaps_test",
+    "server_backup_read_gaps_test",
     "server_capacity_faults_test",
+    "server_crash_windows_test",
     "server_data_recovery_test",
     "server_fixture_manifest_test",
+    "server_saturation_gaps_test",
     "server_sidecar_faults_test",
+    "server_source_gaps_test",
     "server_storage_faults_test"
   ],
   "large": [
@@ -65,11 +79,13 @@
     "server_large_files_test"
   ],
   "media": [
+    "server_decoder_gaps_test",
     "server_fixture_manifest_test",
     "server_media_corpus_test"
   ],
   "proxy": [
     "server_fixture_manifest_test",
+    "server_proxy_inflight_test",
     "server_proxy_journey_test"
   ],
   "all": [
@@ -80,12 +96,18 @@
     "server_access_log_json_test",
     "server_api_test",
     "server_auth_admission_test",
+    "server_auth_lifecycle_gaps_test",
     "server_auth_test",
     "server_authz_test",
+    "server_backup_read_gaps_test",
     "server_capacity_faults_test",
     "server_concurrency_test",
+    "server_concurrent_model_test",
     "server_content_test",
+    "server_crash_windows_test",
+    "server_crow_patch_delivery_test",
     "server_data_recovery_test",
+    "server_decoder_gaps_test",
     "server_drain_test",
     "server_e2e_runner_test",
     "server_fixture_manifest_test",
@@ -107,11 +129,15 @@
     "server_model_journey_test",
     "server_pairing_matrix_test",
     "server_persistence_test",
+    "server_proxy_inflight_test",
     "server_proxy_journey_test",
     "server_raw_protocol_test",
     "server_resource_extended_test",
     "server_resource_soak_test",
+    "server_saturation_gaps_test",
+    "server_scale_model_test",
     "server_sidecar_faults_test",
+    "server_source_gaps_test",
     "server_storage_faults_test",
     "server_streaming_mem_test",
     "server_tags_test",
@@ -119,5 +145,9 @@
     "server_transfer_extended_test",
     "server_transfer_failures_test",
     "server_users_test"
+  ],
+  "soak": [
+    "server_fixture_manifest_test",
+    "server_model_soak_test"
   ]
 }

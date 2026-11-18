@@ -1,0 +1,507 @@
+#!/usr/bin/env bash
+# Plan0026 GAP-23/24. Model20300–20319; scale20320–20339; optional hour soak20400–20419.
+# No SQL-seeded catalog: every initial item goes through the real HTTP ingest path.
+set -euo pipefail
+command -v python3 >/dev/null || { echo 'SKIP: python3 missing'; exit 77; }
+exec python3 -I - '@IMAGERD_BIN@' '@IMAGERADMIN_BIN@' '@JPEG_FIXTURE@' '@CMAKE_BINARY_DIR@' "${1:-model}" <<'PY'
+import concurrent.futures
+import hashlib
+import http.client
+import itertools
+import json
+import os
+from pathlib import Path
+import random
+import shutil
+import signal
+import socket
+import sqlite3
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import traceback
+
+DAEMON, ADMIN, JPEG, BUILD, MODE = sys.argv[1:]
+assert MODE in ('model', 'scale', 'soak'), 'unknown concurrent-model selection'
+for filename in (DAEMON, ADMIN, JPEG):
+    assert Path(filename).is_file(), 'required input missing: '+filename
+BUILD = Path(BUILD)
+assert BUILD.is_dir(), 'configured build directory missing'
+PORT = {'model': 20300, 'scale': 20320, 'soak': 20400}[MODE]
+COUNT = {'model': 48, 'scale': 100000, 'soak': 10000}[MODE]
+SOAK_SECONDS = int(os.environ.get('PHTO_MODEL_SOAK_SECONDS', '3600')) if MODE == 'soak' else 0
+assert MODE != 'soak' or 3600 <= SOAK_SECONDS <= 86400, 'optional soak requires at least3600 actual workload seconds'
+SEED = 260023
+ROUNDS = 36
+PASSWORD = 'ConcurrentModelPass123'
+SECRET = 'concurrent-model-secret-with-at-least-32-bytes'
+TABLES = ('file', 'tag', 'file_tag', 'original_name', 'file_companion')
+if MODE in ('scale', 'soak') and shutil.disk_usage(BUILD).free < 3*1024**3:
+    print('SKIP: scale/soak catalog and detailed histories require3GiB free build workspace')
+    sys.exit(77)
+WORK = Path(tempfile.mkdtemp(prefix='phto-concurrent-model-', dir=BUILD if MODE in ('scale', 'soak') else None))
+binary_digest = None
+if MODE == 'soak':
+    # Pin the validated build's executables for every restart across the hour;
+    # parallel helper rebuilds must not replace an executable between restarts.
+    for original, name in ((DAEMON, 'imagerd'), (ADMIN, 'imageradmin')):
+        shutil.copy2(original, WORK/name)
+    DAEMON, ADMIN = str(WORK/'imagerd'), str(WORK/'imageradmin')
+    with open(DAEMON, 'rb') as executable: binary_digest = hashlib.file_digest(executable, 'sha256').hexdigest()
+REPORT = BUILD/'Testing'/('concurrent-model-'+MODE+'.json')
+HISTORY_FILE = BUILD/'Testing'/'concurrent-model-soak-history.jsonl'
+REPORT.parent.mkdir(exist_ok=True)
+roots = [WORK/f'root{i}' for i in range(2)]
+spool = WORK/'spool'
+cfg = WORK/'config.toml'
+process = log = token = None
+checks = 0
+history = []
+unknowns = []
+measurements = []
+records = {}
+# Immutable records keep the oracle independent and avoid copies of100k payloads.
+files = {} # id -> (name, size, sorted bound tags)
+global_tags = set()
+next_number = COUNT
+jpeg = Path(JPEG).read_bytes()
+rng = random.Random(SEED)
+success = False
+started = time.monotonic()
+campaign_started = campaign_ended = None
+completed_wave_count = 0
+history_stream = None
+last_sample = last_restart = last_full_oracle = started
+
+def check(condition, message):
+    global checks
+    checks += 1
+    assert condition, message
+
+def wait_for(predicate, label, timeout=10):
+    deadline = time.monotonic()+timeout
+    while time.monotonic() < deadline:
+        if predicate(): return
+        time.sleep(.01)
+    raise AssertionError('deadline: '+label)
+
+def variant(number):
+    value = f'plan0026-concurrent-{number:09d}'.encode()
+    return jpeg[:2]+b'\xff\xfe'+(len(value)+2).to_bytes(2,'big')+value+jpeg[2:]
+
+def register(number):
+    data = variant(number)
+    ident = hashlib.sha256(data).hexdigest()
+    records[ident] = (number, f'model{number}.jpg', len(data))
+    return ident
+
+def payload(ident): return variant(records[ident][0])
+
+def new_id():
+    global next_number
+    ident = register(next_number)
+    next_number += 1
+    return ident
+
+def request(method, path, body=None, headers=None, auth=True):
+    c = http.client.HTTPConnection('127.0.0.1', PORT, timeout=20)
+    h = dict(headers or {})
+    if token and auth: h['Authorization'] = 'Bearer '+token
+    if isinstance(body, dict):
+        body = json.dumps(body).encode()
+        h['Content-Type'] = 'application/json'
+    try:
+        c.request(method, path, body, h)
+        response = c.getresponse()
+        raw = response.read()
+        return response.status, dict(response.getheaders()), raw
+    finally: c.close()
+
+def start():
+    global process, log, token
+    log = open(WORK/'daemon.log', 'ab')
+    process = subprocess.Popen([DAEMON, str(cfg)], stdout=log, stderr=log,
+                               env={**os.environ, 'TMPDIR': str(spool)})
+    def ready():
+        check(process.poll() is None, 'daemon alive during restart/readiness')
+        try: return request('GET', '/health', auth=False)[0] == 200
+        except OSError: return False
+    wait_for(ready, 'daemon ready')
+    code, _, body = request('POST', '/auth/login', {'login': 'root', 'password': PASSWORD}, auth=False)
+    check(code == 200, 'login after start/restart')
+    token = json.loads(body)['token']
+
+def stop():
+    global process, log
+    process.terminate()
+    check(process.wait(timeout=10) == 0, 'clean drain establishes completed admitted requests')
+    process = None
+    log.close()
+    log = None
+
+def resources():
+    result = {'elapsed_seconds': time.monotonic()-started, 'server_pid': process.pid,
+              'completed_model_waves': completed_wave_count}
+    status = Path(f'/proc/{process.pid}/status')
+    if status.exists():
+        for line in status.read_text().splitlines():
+            if line.startswith(('VmRSS:', 'VmHWM:', 'Threads:')):
+                parts = line.split()
+                result[parts[0].rstrip(':')] = int(parts[1])
+        result['fds'] = len(list(Path(f'/proc/{process.pid}/fd').iterdir()))
+    return result
+
+def upload(ident):
+    code, _, raw = request('PUT', '/items', payload(ident), {'X-Filename': records[ident][1]})
+    check(code == 201 and json.loads(raw) == {'id': ident, 'duplicate': False}, 'fresh real HTTP ingest exact identity')
+    return ident
+
+def table_state(index):
+    with sqlite3.connect(WORK/f'db{index}') as db:
+        check(db.execute('PRAGMA integrity_check').fetchall() == [('ok',)], 'SQLite integrity')
+        check(not db.execute('PRAGMA foreign_key_check').fetchall(), 'SQLite foreign keys')
+        return {table: sorted(db.execute('SELECT * FROM '+table).fetchall(), key=repr) for table in TABLES}
+
+def full_oracle():
+    expected_files = {(ident, name, size, '.jpg') for ident, (name, size, tags) in files.items()}
+    expected_names = {('', Path(name).stem, ident) for ident, (name, size, tags) in files.items()}
+    expected_bindings = {(ident, tag) for ident, (name, size, tags) in files.items() for tag in tags}
+    for index, root in enumerate(roots):
+        state = table_state(index)
+        check(set(state['file']) == expected_files, 'all file columns match independent model')
+        check(set(state['original_name']) == expected_names, 'all original-name rows match independent model')
+        check(not state['file_companion'], 'non-sidecar model has no companion rows')
+        check({row[0] for row in state['tag']} == global_tags, 'exact modeled global tag set')
+        check(set(state['file_tag']) == expected_bindings, 'exact modeled item tag bindings')
+        found = set()
+        for path in root.rglob('*'):
+            if not path.is_file(): continue
+            ident = path.stem
+            check(ident in files and path.relative_to(root).as_posix() == ident[:2]+'/'+ident+'.jpg', 'no unexpected stored path/partial file')
+            raw = path.read_bytes()
+            check(len(raw) == files[ident][1] and hashlib.sha256(raw).hexdigest() == ident, 'every stored size/hash independently verified')
+            check(raw == payload(ident), 'every replica retains original expected bytes')
+            found.add(ident)
+        check(found == set(files), 'every expected replica file present')
+    check(not list(spool.iterdir()), 'all completed requests release spools')
+
+def projection(affected, index=0):
+    marks = ','.join('?' for _ in affected)
+    with sqlite3.connect(WORK/f'db{index}') as db:
+        rows = db.execute(f'SELECT id,name,size,ext FROM file WHERE id IN ({marks})', tuple(affected)).fetchall()
+        bindings = db.execute(f'SELECT file_id,tag_name FROM file_tag WHERE file_id IN ({marks})', tuple(affected)).fetchall()
+        tags = {row[0] for row in db.execute('SELECT name FROM tag')}
+        names = set(db.execute(f'SELECT source_dir,base_name,file_id FROM original_name WHERE file_id IN ({marks})', tuple(affected)))
+        companions = db.execute(f'SELECT * FROM file_companion WHERE file_id IN ({marks})', tuple(affected)).fetchall()
+    local = {ident: (name, size, tuple(sorted(tag for owner, tag in bindings if owner == ident))) for ident, name, size, ext in rows}
+    check(all(ext == '.jpg' for ident, name, size, ext in rows), 'local file extensions exact')
+    check(names == {('', Path(name).stem, ident) for ident, (name, size, bound) in local.items()}, 'local original names complete')
+    check(not companions, 'local no unexpected companions')
+    for ident in affected:
+        path = roots[index]/ident[:2]/(ident+'.jpg')
+        check(path.exists() == (ident in local), 'local bytes/metadata ownership agree')
+        if ident in local: check(path.read_bytes() == payload(ident), 'local accepted bytes exact')
+    return local, tags
+
+def perform(spec, barrier):
+    barrier.wait(timeout=8)
+    result = dict(spec)
+    if 'id' in spec:
+        result['fixture_index'], result['filename'], _ = records[spec['id']]
+    result['invoke_ns'] = time.monotonic_ns()
+    kind = spec['kind']
+    ident = spec.get('id')
+    if kind == 'upload':
+        code, headers, raw = request('PUT', '/items', payload(ident), {'X-Filename': records[ident][1]})
+    elif kind == 'delete': code, headers, raw = request('DELETE', '/items/'+ident)
+    elif kind == 'replace': code, headers, raw = request('PUT', '/items/'+ident+'/tags', {'tags': spec['tags']})
+    elif kind == 'delete_tag': code, headers, raw = request('DELETE', '/tags/'+spec['tag'])
+    elif kind == 'read': code, headers, raw = request('GET', '/items/'+ident+'/content')
+    else: raise AssertionError('unknown operation kind')
+    result['complete_ns'] = time.monotonic_ns()
+    result['status'] = code
+    if kind == 'read' and code == 200:
+        check(raw == payload(ident), 'successful concurrent content read exact')
+        check(headers.get('Content-Length') == str(len(raw)) and headers.get('ETag') == '"'+ident+'"', 'concurrent read complete framing/identity')
+        result['body_sha256'] = hashlib.sha256(raw).hexdigest()
+        result['body_bytes'] = len(raw)
+    elif kind == 'read':
+        # Crow may emit its own plain404 if unlink wins before static-file open.
+        result['body'] = raw.decode(errors='replace')
+    else:
+        result['body'] = json.loads(raw) if raw else None
+    return result
+
+def advance(local, tags, op):
+    # Validate acknowledged mutation statuses and final state. A tag response's
+    # follow-up read can observe a concurrent item deletion; it is not presented
+    # as an atomic write-plus-read API guarantee.
+    kind, ident, code = op['kind'], op.get('id'), op['status']
+    exists = ident in local
+    wanted = None
+    if kind == 'upload':
+        wanted = 200 if exists else 201
+        if code != wanted or op['body'] != {'id': ident, 'duplicate': exists}: return False
+        if not exists:
+            number, name, size = records[ident]
+            local[ident] = (name, size, ())
+    elif kind == 'delete':
+        wanted = 204 if exists else 404
+        if code != wanted: return False
+        if exists: del local[ident]
+    elif kind == 'replace':
+        wanted = 200 if exists else 404
+        if code != wanted: return False
+        if exists:
+            if not isinstance(op['body'], dict) or not isinstance(op['body'].get('tags'), list): return False
+            name, size, old = local[ident]
+            bound = tuple(sorted(set(op['tags'])))
+            local[ident] = (name, size, bound)
+            tags.update(bound)
+    elif kind == 'delete_tag':
+        wanted = 204 if op['tag'] in tags else 404
+        if code != wanted: return False
+        if op['tag'] in tags:
+            tags.remove(op['tag'])
+            for key, (name, size, bound) in list(local.items()): local[key] = (name, size, tuple(t for t in bound if t != op['tag']))
+    elif kind == 'read':
+        wanted = 200 if exists else 404
+        if code != wanted: return False
+    return True
+
+def run_wave(specs, number):
+    global completed_wave_count, last_sample
+    affected = {op['id'] for op in specs if 'id' in op}
+    # A global-tag delete can touch every binding, so include all currently bound
+    # IDs, while unrelated untagged scale-catalog records need no per-wave copy.
+    if any(op['kind'] == 'delete_tag' for op in specs):
+        deleting_tags = {op['tag'] for op in specs if op['kind'] == 'delete_tag'}
+        affected = {ident for ident, record in files.items() if deleting_tags.intersection(record[2])} | {op['id'] for op in specs if 'id' in op}
+    initial = {ident: files[ident] for ident in affected if ident in files}
+    barrier = threading.Barrier(len(specs))
+    entry = {'wave': number, 'specifications': specs, 'operations': [], 'completed': False}
+    history.append(entry)
+    with concurrent.futures.ThreadPoolExecutor(len(specs)) as pool:
+        futures = [pool.submit(perform, spec, barrier) for spec in specs]
+        for index, future in enumerate(futures):
+            try: entry['operations'].append(future.result())
+            except Exception as error:
+                entry['failed_operation'] = {'index': index, 'error': repr(error)}
+                raise
+    completed = entry['operations']
+    entry['completed'] = True
+    entry['overlapping_pairs'] = sum(a['invoke_ns'] < b['complete_ns'] and b['invoke_ns'] < a['complete_ns']
+                                     for i, a in enumerate(completed) for b in completed[i+1:])
+    check(entry['overlapping_pairs'] > 0, 'phase evidence: client operation intervals actually overlap')
+    actual, actual_tags = projection(affected)
+    possibilities = []
+    for order in itertools.permutations(range(len(completed))):
+        positions = {value: pos for pos, value in enumerate(order)}
+        if any(a['complete_ns'] < b['invoke_ns'] and positions[i] > positions[j]
+               for i, a in enumerate(completed) for j, b in enumerate(completed)): continue
+        local, tags = dict(initial), set(global_tags)
+        if all(advance(local, tags, completed[i]) for i in order) and local == actual and tags == actual_tags:
+            possibilities.append(order)
+    check(bool(possibilities), f'wave{number}: acknowledgements, real-time ordering and final state admit a legal serial mutation history')
+    entry['legal_orders'] = [list(order) for order in possibilities]
+    second, second_tags = projection(affected, 1)
+    check((actual, actual_tags) == (second, second_tags), 'each target independently matches selected legal state')
+    for ident in affected: files.pop(ident, None)
+    files.update(actual)
+    global_tags.clear()
+    global_tags.update(actual_tags)
+    check(not list(spool.iterdir()), 'concurrent wave leaves no request spool')
+    completed_wave_count += 1
+    if MODE != 'soak' or time.monotonic()-last_sample >= 2:
+        measurements.append(resources())
+        last_sample = time.monotonic()
+    if MODE == 'soak':
+        # Retain every history on disk, and only a bounded tail in parent memory.
+        entry.pop('specifications', None)
+        entry['legal_order_count'] = len(entry['legal_orders'])
+        entry['legal_orders'] = entry['legal_orders'][:1]
+        history_stream.write(json.dumps(entry, separators=(',', ':'))+'\n')
+        if completed_wave_count % 100 == 0: history_stream.flush()
+        del history[:-64]
+        for ident in affected:
+            if ident not in files: records.pop(ident, None)
+
+def unknown_restart(number, complete):
+    ident = new_id()
+    raw = payload(ident)
+    s = socket.create_connection(('127.0.0.1', PORT), timeout=8)
+    s.sendall((f'PUT /items HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n'
+               f'X-Filename: {records[ident][1]}\r\nContent-Length: {len(raw)}\r\n\r\n').encode()+raw[:1])
+    wait_for(lambda: bool(list(spool.iterdir())), 'spool establishes admitted interrupted transfer')
+    committed_before_close = complete and (MODE == 'soak' or number == ROUNDS-1)
+    if complete:
+        s.sendall(raw[1:])
+        if committed_before_close:
+            def committed():
+                for index in range(2):
+                    with sqlite3.connect(WORK/f'db{index}') as db:
+                        if not db.execute('SELECT id FROM file WHERE id=?', (ident,)).fetchall(): return False
+                return True
+            wait_for(committed, 'both DB commits externally observed before deliberately losing acknowledgement')
+    # Intentionally lose the response, including a complete-body case whose
+    # server-side commit outcome cannot be inferred from the client's socket.
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0))
+    s.close()
+    stop()
+    start()
+    actual, tags = projection({ident})
+    check(tags == global_tags, 'interrupted upload never changes global tags')
+    check(set(actual) <= {ident}, 'unknown outcome limited to the submitted content ID')
+    if not complete: check(not actual, 'incomplete declared body never commits a partial item')
+    if committed_before_close: check(ident in actual, 'observed committed operation survives deliberately lost acknowledgement and restart')
+    if actual:
+        _, name, size = records[ident]
+        check(actual[ident] == (name, size, ()), 'unacknowledged committed upload has exact complete metadata')
+        files[ident] = actual[ident]
+    second, second_tags = projection({ident}, 1)
+    check((second, second_tags) == (actual, tags), 'unknown transfer reconciles every replica after restart')
+    unknowns.append({'wave': number, 'id': ident, 'sent_complete_body': complete,
+                    'commit_observed_before_disconnect': committed_before_close,
+                    'client_outcome': 'unknown; response deliberately lost', 'committed_after_restart': bool(actual)})
+    if MODE == 'model': full_oracle()
+    if MODE == 'soak' and ident not in files: records.pop(ident, None)
+
+def partial_cancel(number):
+    ident = new_id()
+    raw = payload(ident)
+    s = socket.create_connection(('127.0.0.1', PORT), timeout=8)
+    try:
+        s.sendall((f'PUT /items HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n'
+                   f'X-Filename: {records[ident][1]}\r\nContent-Length: {len(raw)}\r\n\r\n').encode()+raw[:1])
+        wait_for(lambda: bool(list(spool.iterdir())), 'soak partial upload admitted before cancel')
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0))
+    finally: s.close()
+    wait_for(lambda: not list(spool.iterdir()), 'soak canceled upload spool released')
+    for index in range(2):
+        local, tags = projection({ident}, index)
+        check(not local and tags == global_tags, 'soak incomplete upload cannot mutate any replica')
+    unknowns.append({'wave': number, 'id': ident, 'sent_complete_body': False,
+                    'client_outcome': 'incomplete body canceled', 'committed_after_restart': False})
+    records.pop(ident, None)
+
+def persist_report():
+    result = {'scenario_ids': ['GAP-23']+(['GAP-24'] if MODE in ('scale', 'soak') else []), 'mode': MODE, 'seed': SEED,
+              'initial_http_ingests': COUNT, 'completed_waves': completed_wave_count, 'operation_histories': history,
+              'interrupted_transfers': unknowns, 'resource_samples': measurements,
+              'final_expected_items': len(files), 'assertions': checks, 'success': success,
+              'duration_seconds': time.monotonic()-started,
+              'campaign_seconds': (campaign_ended or time.monotonic())-campaign_started if campaign_started is not None else None,
+              'requested_soak_seconds': SOAK_SECONDS,
+              'pinned_daemon_sha256': binary_digest,
+              'complete_history_file': str(HISTORY_FILE) if MODE == 'soak' else None,
+              'oracle_scope': 'real-time-constrained serial mutation statuses and final metadata/bytes; tag write follow-up read is separate',
+              'limits': ('Actual hour-scale mixed model workload recorded; no power loss, arbitrary-history linearizability or sidecar model is claimed.'
+                         if MODE == 'soak' else 'No hour-scale duration, power loss, arbitrary-history linearizability or sidecar model is claimed.')}
+    REPORT.write_text(json.dumps(result, indent=2, sort_keys=True)+'\n')
+
+def interrupted(signum, frame): raise SystemExit(128+signum)
+signal.signal(signal.SIGTERM, interrupted)
+signal.signal(signal.SIGINT, interrupted)
+try:
+    for root in roots: root.mkdir()
+    spool.mkdir()
+    cfg.write_text(''.join(f'[[targets]]\nroot="{root}"\ndatabase="{WORK}/db{i}"\n' for i, root in enumerate(roots))+f'''[server]
+bind="127.0.0.1"
+port={PORT}
+threads=8
+max_upload_mb=16
+access_log=false
+drain_timeout_s=5
+[auth]
+database="{WORK}/auth.db"
+jwt_secret="{SECRET}"
+pbkdf2_iterations=1000
+token_ttl_seconds=3600
+max_login_failures=1000
+max_ip_failures=100000
+''')
+    result = subprocess.run([ADMIN, str(cfg), 'user', 'add', 'root', 'Root', '--admin', '--password-stdin'],
+                            input=PASSWORD.encode(), capture_output=True, timeout=10)
+    check(result.returncode == 0, 'bootstrap model administrator')
+    start()
+    identifiers = [register(n) for n in range(COUNT)]
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+        # Bound outstanding futures for the100k catalog on supported Python versions.
+        for base in range(0, COUNT, 512):
+            for n, ident in enumerate(pool.map(upload, identifiers[base:base+512]), base+1):
+                _, name, size = records[ident]
+                files[ident] = (name, size, ())
+                if n % 10000 == 0: print(f'MEASURE GAP-24 real_HTTP_ingests={n} elapsed={time.monotonic()-started:.3f}s', flush=True)
+    full_oracle()
+    anchor = identifiers[0]
+    if MODE == 'soak': history_stream = HISTORY_FILE.open('w')
+    campaign_started = last_sample = last_restart = last_full_oracle = time.monotonic()
+    number = 0
+    while (time.monotonic()-campaign_started < SOAK_SECONDS) if MODE == 'soak' else number < ROUNDS:
+        target = rng.choice(sorted(set(files)-{anchor}))
+        fresh = new_id()
+        kind = number % 4
+        if kind == 0:
+            specs = [{'kind': 'upload', 'id': fresh}, {'kind': 'upload', 'id': fresh},
+                     {'kind': 'delete', 'id': target}, {'kind': 'read', 'id': anchor}]
+        elif kind == 1:
+            tag = f'model-tag-{rng.randrange(64 if MODE == "soak" else 8)}'
+            specs = [{'kind': 'replace', 'id': target, 'tags': [tag, 'shared']},
+                     {'kind': 'replace', 'id': target, 'tags': ['other', tag]},
+                     {'kind': 'delete_tag', 'tag': tag},
+                     {'kind': 'read', 'id': anchor} if MODE == 'soak' and len(files) >= COUNT else {'kind': 'upload', 'id': fresh}]
+        elif kind == 2:
+            specs = [{'kind': 'delete', 'id': target}, {'kind': 'upload', 'id': target},
+                     {'kind': 'upload', 'id': target}, {'kind': 'read', 'id': target}]
+        else:
+            specs = [{'kind': 'replace', 'id': target, 'tags': [f'round-{number % 128 if MODE == "soak" else number}', 'shared']},
+                     {'kind': 'delete', 'id': target}, {'kind': 'upload', 'id': fresh}, {'kind': 'read', 'id': anchor}]
+        run_wave(specs, number)
+        if MODE == 'soak':
+            if fresh not in files: records.pop(fresh, None)
+            if (number+1) % 100 == 0: partial_cancel(number)
+            if time.monotonic()-last_restart >= 300:
+                unknown_restart(number, complete=(len(unknowns) % 2 == 0))
+                last_restart = time.monotonic()
+            if time.monotonic()-last_full_oracle >= 300:
+                full_oracle()
+                last_full_oracle = time.monotonic()
+                persist_report()
+                print(f'MEASURE GAP-24 soak_seconds={time.monotonic()-campaign_started:.3f} waves={completed_wave_count} items={len(files)} resources='+json.dumps(resources()), flush=True)
+        elif (number+1) % 9 == 0: unknown_restart(number, complete=(number % 2 == 1))
+        if MODE == 'model' and (number+1) % 6 == 0: full_oracle()
+        number += 1
+    campaign_ended = time.monotonic()
+    if MODE == 'soak': check(campaign_ended-campaign_started >= 3600, 'actual mixed-work campaign ran for at least one hour')
+    full_oracle()
+    measurements.append(resources())
+    stop()
+    success = True
+    persist_report()
+    print(f'PASS GAP-23 seed={SEED}: {completed_wave_count} overlapping four-operation waves, interrupted transfers/restarts, all-table/byte model reconciliation', flush=True)
+    if MODE == 'scale': print('PASS GAP-24 partial: actual100000 HTTP-ingested catalog plus modeled overlap/restarts; hour-scale soak remains unexecuted.', flush=True)
+    if MODE == 'soak': print(f'PASS GAP-24 hour soak: {campaign_ended-campaign_started:.3f} actual workload seconds; {completed_wave_count*4} modeled operations; {len(unknowns)} canceled/lost-response transfers.', flush=True)
+    print(f'Results: {checks} assertions passed; detailed histories: {REPORT}', flush=True)
+except BaseException:
+    traceback.print_exc()
+    persist_report()
+    print('Failure artifacts retained: '+str(WORK), file=sys.stderr)
+    print('Operation histories: '+str(REPORT), file=sys.stderr)
+    if log: log.flush()
+    logfile = WORK/'daemon.log'
+    if logfile.exists():
+        text = logfile.read_text(errors='replace')[-8000:]
+        for value in (PASSWORD, SECRET, token or '<no-token>'): text = text.replace(value, '<redacted>')
+        print(text, file=sys.stderr)
+    raise
+finally:
+    if history_stream: history_stream.close()
+    if process and process.poll() is None:
+        process.kill()
+        process.wait(timeout=5)
+    if log: log.close()
+    if success: shutil.rmtree(WORK)
+PY

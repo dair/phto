@@ -11,6 +11,7 @@
 #include <imager/ValidationResult.h>
 #include <metrics/Gauge.h>
 #include <metrics/Metrics.h>
+#include <sys/stat.h>
 
 #include <algorithm>
 #include <cctype>
@@ -47,6 +48,44 @@ static constexpr uint64_t STREAMING_THRESHOLD = 8ULL * 1024ULL * 1024ULL; // 8 M
 // ---------------------------------------------------------------------------
 
 namespace {
+
+// Hashing, validation and copying may open the source independently. Reject a
+// normal concurrent change instead of validating one version and storing another.
+// This detects filesystem-visible changes; it is not a snapshot against an
+// adversarial writer that can restore all metadata while an open read proceeds.
+struct SourceVersion {
+  struct stat value{};
+
+  static std::optional<SourceVersion> read(const std::filesystem::path& path) {
+    SourceVersion version;
+    if (::stat(path.c_str(), &version.value) != 0) {
+      return std::nullopt;
+    }
+    return version;
+  }
+
+  bool matches(const std::filesystem::path& path) const {
+    auto other = read(path);
+    if (!other) {
+      return false;
+    }
+    const auto& rhs = other->value;
+#if defined(__APPLE__)
+    const auto modified = value.st_mtimespec;
+    const auto changed = value.st_ctimespec;
+    const auto rhsModified = rhs.st_mtimespec;
+    const auto rhsChanged = rhs.st_ctimespec;
+#else
+    const auto modified = value.st_mtim;
+    const auto changed = value.st_ctim;
+    const auto rhsModified = rhs.st_mtim;
+    const auto rhsChanged = rhs.st_ctim;
+#endif
+    return value.st_dev == rhs.st_dev && value.st_ino == rhs.st_ino && value.st_size == rhs.st_size &&
+           modified.tv_sec == rhsModified.tv_sec && modified.tv_nsec == rhsModified.tv_nsec &&
+           changed.tv_sec == rhsChanged.tv_sec && changed.tv_nsec == rhsChanged.tv_nsec;
+  }
+};
 
 size_t defaultPoolSize(size_t numTargets) {
   size_t hw = std::thread::hardware_concurrency();
@@ -221,7 +260,9 @@ struct Imager::Impl {
   }
 
   /// Core image-add pipeline, optionally reporting stage transitions via callback.
-  AddResult addImageImpl(const Blob& blob, const std::string& filename, StageCallback onStage);
+  AddResult addImageImpl(
+    const Blob& blob, const std::string& filename, StageCallback onStage, const std::filesystem::path& sourcePath = {}
+  );
 
   /// Fetch tags for a batch of files in parallel and assemble ImageInfo list.
   coro::Task<std::vector<ImageInfo>> enrichWithTags(std::vector<db::File> files);
@@ -271,7 +312,9 @@ Imager::~Imager() = default;
 // Impl::addImageImpl
 // ---------------------------------------------------------------------------
 
-AddResult Imager::Impl::addImageImpl(const Blob& blob, const std::string& filename, StageCallback onStage) {
+AddResult Imager::Impl::addImageImpl(
+  const Blob& blob, const std::string& filename, StageCallback onStage, const std::filesystem::path& sourcePath
+) {
   metrics::Timer total(metrics.addimage_total);
 
   // 1. Split filename into (sourceDir, bareName) and extract extension
@@ -453,7 +496,7 @@ AddResult Imager::Impl::addImageImpl(const Blob& blob, const std::string& filena
     try {
       metrics::SizedGaugeGuard sg(metrics.inflight_writing_storage, metrics.inflight_writing_storage_bytes, blobSize);
       metrics::Timer t(metrics.storage_write);
-      coro::blockOn(pool, storage.writeFileAsync(storageId, ext, blob));
+      coro::blockOn(pool, storage.writeFileAsync(storageId, ext, blob, sourcePath));
     } catch (const std::exception& e) {
       metrics.images_failed.add(1);
       return {ErrorCode::StorageError, "", std::string("Storage write failed: ") + e.what()};
@@ -530,7 +573,7 @@ AddResult Imager::Impl::addImageImpl(const Blob& blob, const std::string& filena
   try {
     metrics::SizedGaugeGuard sg(metrics.inflight_writing_storage, metrics.inflight_writing_storage_bytes, blobSize);
     metrics::Timer t(metrics.storage_write);
-    coro::blockOn(pool, storage.writeFileAsync(id, ext, blob));
+    coro::blockOn(pool, storage.writeFileAsync(id, ext, blob, sourcePath));
   } catch (const std::exception& e) {
     metrics.images_failed.add(1);
     return {ErrorCode::StorageError, "", std::string("Storage write failed: ") + e.what()};
@@ -622,6 +665,11 @@ AddResult Imager::addFile(const std::filesystem::path& path, const std::string& 
     m_impl->metrics.images_failed.add(1);
     return {ErrorCode::FileNotFound, "", "Cannot stat: " + path.string() + ": " + ec.message()};
   }
+  const auto sourceVersion = SourceVersion::read(path);
+  if (!sourceVersion || static_cast<uint64_t>(sourceVersion->value.st_size) != fileSize) {
+    m_impl->metrics.images_failed.add(1);
+    return {ErrorCode::StorageError, "", "Source changed before reading: " + path.string()};
+  }
 
   // Extension from display name (which may differ from path for renamed files).
   std::string ext = Impl::lowercaseExt(displayName);
@@ -683,12 +731,19 @@ AddResult Imager::addFile(const std::filesystem::path& path, const std::string& 
     }
     if (fileSize > 0) {
       in.read(reinterpret_cast<char*>(blob.writableData()), static_cast<std::streamsize>(fileSize));
-      if (in.fail() && !in.eof()) {
+      if (in.gcount() != static_cast<std::streamsize>(fileSize) || in.bad() ||
+          in.peek() != std::char_traits<char>::eof()) {
         m_impl->metrics.inflight_reading.decrement();
         m_impl->metrics.inflight_reading_bytes.add(-blobSz);
         m_impl->metrics.images_failed.add(1);
         return {ErrorCode::StorageError, "", "Read error: " + path.string()};
       }
+    }
+    if (!sourceVersion->matches(path)) {
+      m_impl->metrics.inflight_reading.decrement();
+      m_impl->metrics.inflight_reading_bytes.add(-blobSz);
+      m_impl->metrics.images_failed.add(1);
+      return {ErrorCode::StorageError, "", "Source changed while reading: " + path.string()};
     }
     blob.freeze();
     m_impl->metrics.inflight_reading.decrement();
@@ -697,7 +752,7 @@ AddResult Imager::addFile(const std::filesystem::path& path, const std::string& 
   m_impl->metrics.stage_read.add(1);
   m_impl->metrics.stage_read_bytes.add(blob.size());
 
-  AddResult result = m_impl->addImageImpl(blob, displayName, std::move(onStage));
+  AddResult result = m_impl->addImageImpl(blob, displayName, std::move(onStage), path);
 
   // Preserve original file timestamps on the stored copy.
   // Use the pre-read timestamps captured before file open (which would have updated atime).
@@ -721,6 +776,11 @@ AddResult Imager::Impl::addFileLarge(
   if (ext.empty()) {
     metrics.images_failed.add(1);
     return {ErrorCode::UnsupportedFormat, "", "Filename has no extension"};
+  }
+  const auto sourceVersion = SourceVersion::read(path);
+  if (!sourceVersion || static_cast<uint64_t>(sourceVersion->value.st_size) != fileSize) {
+    metrics.images_failed.add(1);
+    return {ErrorCode::StorageError, "", "Source changed before streaming: " + path.string()};
   }
 
   // Read source timestamps BEFORE opening the file (open updates atime).
@@ -753,7 +813,10 @@ AddResult Imager::Impl::addFileLarge(
     auto [hash, vr] = coro::blockOn(
       pool,
       [](
-        coro::ThreadPool& p, const validation::IStreamValidator* sv, std::filesystem::path filePath_
+        coro::ThreadPool& p,
+        const validation::IStreamValidator* sv,
+        std::filesystem::path filePath_,
+        uint64_t expectedSize
       ) -> coro::Task<std::pair<std::string, validation::ValidationResult>> {
         std::string hashId;
         validation::ValidationResult vRes;
@@ -761,27 +824,33 @@ AddResult Imager::Impl::addFileLarge(
         std::vector<coro::Task<void>> tasks;
 
         // Hash coroutine: stream 4 MB chunks through StreamHasher.
-        tasks.push_back([](coro::ThreadPool& p2, std::filesystem::path fp, std::string& out) -> coro::Task<void> {
-          co_await p2.schedule();
-          static constexpr size_t CHUNK = 4ULL * 1024ULL * 1024ULL;
-          std::ifstream in(fp, std::ios::binary);
-          if (!in) {
-            throw std::runtime_error("Cannot open for hashing: " + fp.string());
-          }
-          StreamHasher hasher;
-          std::vector<uint8_t> buf(CHUNK);
-          while (in) {
-            in.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
-            auto n = static_cast<size_t>(in.gcount());
-            if (n > 0) {
-              hasher.update(buf.data(), n);
+        tasks.push_back(
+          [](
+            coro::ThreadPool& p2, std::filesystem::path fp, std::string& out, uint64_t expectedBytes
+          ) -> coro::Task<void> {
+            co_await p2.schedule();
+            static constexpr size_t CHUNK = 4ULL * 1024ULL * 1024ULL;
+            std::ifstream in(fp, std::ios::binary);
+            if (!in) {
+              throw std::runtime_error("Cannot open for hashing: " + fp.string());
             }
-          }
-          if (in.bad()) {
-            throw std::runtime_error("Read error while hashing: " + fp.string());
-          }
-          out = hasher.finalize();
-        }(p, filePath_, hashId));
+            StreamHasher hasher;
+            uint64_t readBytes = 0;
+            std::vector<uint8_t> buf(CHUNK);
+            while (in) {
+              in.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+              auto n = static_cast<size_t>(in.gcount());
+              if (n > 0) {
+                readBytes += n;
+                hasher.update(buf.data(), n);
+              }
+            }
+            if (in.bad() || readBytes != expectedBytes) {
+              throw std::runtime_error("Read error while hashing: " + fp.string());
+            }
+            out = hasher.finalize();
+          }(p, filePath_, hashId, expectedSize)
+        );
 
         // Validate coroutine: stream via library file API.
         tasks.push_back(
@@ -798,7 +867,7 @@ AddResult Imager::Impl::addFileLarge(
 
         co_await coro::whenAll(std::move(tasks));
         co_return std::make_pair(std::move(hashId), vRes);
-      }(pool, streamValidator, path)
+      }(pool, streamValidator, path, fileSize)
     );
 
     id = std::move(hash);
@@ -806,6 +875,11 @@ AddResult Imager::Impl::addFileLarge(
   } catch (const std::exception& e) {
     metrics.images_failed.add(1);
     return {ErrorCode::StorageError, "", std::string("Streaming hash/validate failed: ") + e.what()};
+  }
+
+  if (!sourceVersion->matches(path)) {
+    metrics.images_failed.add(1);
+    return {ErrorCode::StorageError, "", "Source changed during hash/validation: " + path.string()};
   }
 
   if (!valResult.valid) {
@@ -936,6 +1010,10 @@ AddResult Imager::validateOnlyFile(
   if (ec) {
     return {ErrorCode::FileNotFound, "", "Cannot stat: " + path.string() + ": " + ec.message()};
   }
+  const auto sourceVersion = SourceVersion::read(path);
+  if (!sourceVersion || static_cast<uint64_t>(sourceVersion->value.st_size) != fileSize) {
+    return {ErrorCode::StorageError, "", "Source changed before reading: " + path.string()};
+  }
 
   std::string ext = Impl::lowercaseExt(displayName);
 
@@ -967,9 +1045,13 @@ AddResult Imager::validateOnlyFile(
         return {ErrorCode::FileNotFound, "", "Cannot open: " + path.string()};
       }
       in.read(reinterpret_cast<char*>(blob.writableData()), static_cast<std::streamsize>(fileSize));
-      if (in.fail() && !in.eof()) {
+      if (in.gcount() != static_cast<std::streamsize>(fileSize) || in.bad() ||
+          in.peek() != std::char_traits<char>::eof()) {
         return {ErrorCode::StorageError, "", "Read error: " + path.string()};
       }
+    }
+    if (!sourceVersion->matches(path)) {
+      return {ErrorCode::StorageError, "", "Source changed while reading: " + path.string()};
     }
     blob.freeze();
     if (onStage) {
@@ -1000,34 +1082,43 @@ AddResult Imager::validateOnlyFile(
     auto [hash, vr] = coro::blockOn(
       m_impl->pool,
       [](
-        coro::ThreadPool& p, const validation::IStreamValidator* sv, std::filesystem::path filePath_
+        coro::ThreadPool& p,
+        const validation::IStreamValidator* sv,
+        std::filesystem::path filePath_,
+        uint64_t expectedSize
       ) -> coro::Task<std::pair<std::string, validation::ValidationResult>> {
         std::string hashId;
         validation::ValidationResult vRes;
 
         std::vector<coro::Task<void>> tasks;
 
-        tasks.push_back([](coro::ThreadPool& p2, std::filesystem::path fp, std::string& out) -> coro::Task<void> {
-          co_await p2.schedule();
-          static constexpr size_t CHUNK = 4ULL * 1024ULL * 1024ULL;
-          std::ifstream in(fp, std::ios::binary);
-          if (!in) {
-            throw std::runtime_error("Cannot open for hashing: " + fp.string());
-          }
-          StreamHasher hasher;
-          std::vector<uint8_t> buf(CHUNK);
-          while (in) {
-            in.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
-            auto n = static_cast<size_t>(in.gcount());
-            if (n > 0) {
-              hasher.update(buf.data(), n);
+        tasks.push_back(
+          [](
+            coro::ThreadPool& p2, std::filesystem::path fp, std::string& out, uint64_t expectedBytes
+          ) -> coro::Task<void> {
+            co_await p2.schedule();
+            static constexpr size_t CHUNK = 4ULL * 1024ULL * 1024ULL;
+            std::ifstream in(fp, std::ios::binary);
+            if (!in) {
+              throw std::runtime_error("Cannot open for hashing: " + fp.string());
             }
-          }
-          if (in.bad()) {
-            throw std::runtime_error("Read error while hashing: " + fp.string());
-          }
-          out = hasher.finalize();
-        }(p, filePath_, hashId));
+            StreamHasher hasher;
+            uint64_t readBytes = 0;
+            std::vector<uint8_t> buf(CHUNK);
+            while (in) {
+              in.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+              auto n = static_cast<size_t>(in.gcount());
+              if (n > 0) {
+                readBytes += n;
+                hasher.update(buf.data(), n);
+              }
+            }
+            if (in.bad() || readBytes != expectedBytes) {
+              throw std::runtime_error("Read error while hashing: " + fp.string());
+            }
+            out = hasher.finalize();
+          }(p, filePath_, hashId, expectedSize)
+        );
 
         tasks.push_back(
           [](
@@ -1043,13 +1134,17 @@ AddResult Imager::validateOnlyFile(
 
         co_await coro::whenAll(std::move(tasks));
         co_return std::make_pair(std::move(hashId), vRes);
-      }(m_impl->pool, streamValidator, path)
+      }(m_impl->pool, streamValidator, path, fileSize)
     );
 
     id = std::move(hash);
     valResult = vr;
   } catch (const std::exception& e) {
     return {ErrorCode::StorageError, "", std::string("Streaming validation failed: ") + e.what()};
+  }
+
+  if (!sourceVersion->matches(path)) {
+    return {ErrorCode::StorageError, "", "Source changed during hash/validation: " + path.string()};
   }
 
   if (!valResult.valid) {
@@ -1245,7 +1340,7 @@ ErrorCode Imager::Impl::deleteByIdLocked(const std::string& id) {
   try {
     companions = dbs.getCompanionsForParent(id);
   } catch (const db::DatabaseException&) {
-    // Best-effort; proceed with deletion
+    return ErrorCode::DatabaseError;
   }
 
   // Delete each sidecar's DB record (cascades file_companion, original_name)
@@ -1256,7 +1351,9 @@ ErrorCode Imager::Impl::deleteByIdLocked(const std::string& id) {
       try {
         dbs.deleteFile(comp.fileId);
       } catch (const db::DatabaseException&) {
-        // Best-effort
+        // The failed/compensated row still owns its stored bytes. Removing
+        // them here turns a metadata error into loss of acknowledged content.
+        return ErrorCode::DatabaseError;
       }
       deleteSidecarFileIfUnshared(comp.fileId, comp.storageId, sidecarFile->ext);
     }
@@ -1327,7 +1424,8 @@ Imager::Impl::ReadHashResult Imager::Impl::readAndHash(const std::filesystem::pa
         return {"", 0, "Cannot open: " + path.string(), ErrorCode::FileNotFound};
       }
       in.read(reinterpret_cast<char*>(blob.writableData()), static_cast<std::streamsize>(fileSize));
-      if (in.fail() && !in.eof()) {
+      if (in.gcount() != static_cast<std::streamsize>(fileSize) || in.bad() ||
+          in.peek() != std::char_traits<char>::eof()) {
         return {"", 0, "Read error: " + path.string(), ErrorCode::StorageError};
       }
     }

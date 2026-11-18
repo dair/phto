@@ -124,18 +124,27 @@ AppConfig loadConfig(const std::filesystem::path& configPath) {
     cfg.targets.push_back({*root, *database});
   }
 
-  // Semantic validation: duplicate root or database paths are rejected.
+  // Reject aliases of one physical target as well as repeated spellings. Opening
+  // the same SQLite file twice (including hard links) is not redundant storage.
   {
     std::unordered_set<std::string> roots, databases;
+    std::vector<std::filesystem::path> databasePaths;
     for (const auto& target : cfg.targets) {
-      auto rootStr = target.root.string();
+      auto rootStr = std::filesystem::weakly_canonical(std::filesystem::absolute(target.root)).string();
       if (!roots.insert(rootStr).second) {
         throw std::runtime_error("Config: duplicate root path: " + rootStr);
       }
-      auto dbStr = target.database.string();
+      auto dbStr = std::filesystem::weakly_canonical(std::filesystem::absolute(target.database)).string();
       if (!databases.insert(dbStr).second) {
         throw std::runtime_error("Config: duplicate database path: " + dbStr);
       }
+      for (const auto& previous : databasePaths) {
+        std::error_code ec;
+        if (std::filesystem::equivalent(previous, target.database, ec) && !ec) {
+          throw std::runtime_error("Config: duplicate database file: " + target.database.string());
+        }
+      }
+      databasePaths.push_back(target.database);
     }
   }
 

@@ -1,0 +1,273 @@
+#!/usr/bin/env bash
+# Plan0026 GAP-11/12/13/14. Reserved ports20220–20239 (library/CLI cases use no listener).
+set -euo pipefail
+command -v python3 >/dev/null || { echo 'SKIP: python3 missing'; exit 77; }
+exec python3 -I - '@IMAGERD_BIN@' '@IMAGERADMIN_BIN@' '@IMAGESTORE_BIN@' '@JPEG_FIXTURE@' '@SOURCE_PHASE_DRIVER@' '@SOURCE_FAULT_LIB@' <<'PY'
+import hashlib
+import os
+from pathlib import Path
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import traceback
+
+DAEMON, ADMIN, STORE, JPEG, DRIVER, FAULT = sys.argv[1:]
+for path in (DAEMON, ADMIN, STORE, JPEG, DRIVER, FAULT):
+    assert Path(path).is_file(), 'missing configured test input: '+path
+if not Path('/proc/self/fd').is_dir():
+    print('SKIP: Linux exact-path source fault helper requires /proc')
+    sys.exit(77)
+BASE=Path(tempfile.mkdtemp(prefix='phto-source-gaps-'))
+TABLES=('file','tag','file_tag','original_name','file_companion')
+checks=failures=0
+
+def require(ok, message):
+    global checks
+    checks+=1
+    assert ok, message
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+def jpeg(label,size=None):
+    raw=Path(JPEG).read_bytes()
+    tag=label.encode()
+    raw=raw[:2]+b'\xff\xfe'+(len(tag)+2).to_bytes(2,'big')+tag+raw[2:]
+    if size:
+        remain=size-len(raw)
+        pads=bytearray()
+        while remain:
+            n=min(65537,remain)
+            if remain-n in (1,2,3): n-=4
+            assert n>=4
+            pads+=b'\xff\xfe'+(n-2).to_bytes(2,'big')+b'x'*(n-4)
+            remain-=n
+        raw=raw[:2]+pads+raw[2:]
+    return raw
+
+def wait_for(predicate, child, label):
+    deadline=time.monotonic()+12
+    while time.monotonic()<deadline:
+        if predicate(): return
+        if child.poll() is not None:
+            out,err=child.communicate()
+            raise AssertionError(label+': child exited '+repr((child.returncode,out,err)))
+        time.sleep(.005)
+    raise AssertionError('deadline: '+label)
+
+class Case:
+    def __init__(self,name,cap=None):
+        self.path=BASE/name; self.path.mkdir()
+        self.roots=[self.path/'root0',self.path/'root1']
+        self.dbs=[self.path/'db0',self.path/'db1']
+        for root in self.roots:root.mkdir()
+        self.cfg=self.path/'config.toml'
+        self.write_config(cap=cap)
+        self.expected={}
+        anchor=self.path/'anchor.jpg'; anchor.write_bytes(jpeg('anchor-'+name))
+        result=self.run(anchor)
+        require(result.returncode==0,'anchor imported: '+result.stderr.decode())
+        self.expected[digest(anchor.read_bytes())]=anchor.read_bytes()
+        self.oracle()
+
+    def write_config(self,roots=None,dbs=None,cap=None):
+        self.cfg.write_text(''.join(f'[[targets]]\nroot="{root}"\ndatabase="{db}"\n' for root,db in zip(roots or self.roots,dbs or self.dbs))+
+                            (f'[file_size_limits]\njpg="{cap}B"\n' if cap else ''))
+
+    def run(self,source,operation='add',stage='none',event='-',release='-',env=None):
+        return subprocess.run([DRIVER,str(self.cfg),str(source),operation,stage,str(event),str(release)],
+                              env={**os.environ,**(env or {})},capture_output=True,timeout=25)
+
+    def snapshot(self):
+        result=[]
+        for root,db in zip(self.roots,self.dbs):
+            with sqlite3.connect(db) as connection:
+                rows={table:sorted(connection.execute('SELECT * FROM '+table).fetchall()) for table in TABLES}
+            files={str(path.relative_to(root)):digest(path.read_bytes()) for path in root.rglob('*') if path.is_file()}
+            result.append((rows,files))
+        return result
+
+    def oracle(self,extras=None):
+        for index,(root,db) in enumerate(zip(self.roots,self.dbs)):
+            with sqlite3.connect(db) as connection:
+                require(connection.execute('PRAGMA integrity_check').fetchall()==[('ok',)],'DB integrity')
+                require(not connection.execute('PRAGMA foreign_key_check').fetchall(),'DB foreign keys')
+                rows=connection.execute('SELECT id,size FROM file').fetchall()
+                require(dict(rows)=={key:len(value) for key,value in self.expected.items()},'independent expected IDs/sizes')
+                for table in ('tag','file_tag','file_companion'):
+                    require(not connection.execute('SELECT * FROM '+table).fetchall(),'no unexpected '+table)
+                require({row[0] for row in connection.execute('SELECT file_id FROM original_name')}==set(self.expected),'original-name owners exact')
+            wanted={str(Path(key[:2])/(key+'.jpg')):digest(value) for key,value in self.expected.items()}
+            wanted.update((extras or {}).get(index,{}))
+            actual={str(path.relative_to(root)):digest(path.read_bytes()) for path in root.rglob('*') if path.is_file()}
+            require(actual==wanted,'all stored and extra file bytes exact on root '+str(index))
+        require(self.snapshot()[0][0]==self.snapshot()[1][0],'all five tables agree')
+
+    def recovery(self):
+        source=self.path/'retry.jpg'; data=jpeg('retry-'+self.path.name); source.write_bytes(data)
+        result=self.run(source)
+        require(result.returncode==0,'healthy operation after failure: '+result.stderr.decode())
+        self.expected[digest(data)]=data
+        self.oracle()
+
+def stat_read_races():
+    # Every action is performed after the public Reading stage proves initial stat completed.
+    for operation in ('add','dry'):
+        for action in ('shrink','grow-cap','cross-threshold','replace-same-size'):
+            original_size=8192 if action!='cross-threshold' else 8*1024*1024
+            c=Case('stat-'+operation+'-'+action,original_size if action=='grow-cap' else None)
+            source=c.path/'mutable.jpg'; original=jpeg('source-A',original_size); source.write_bytes(original)
+            event=c.path/'stage'; release=c.path/'release'; before=c.snapshot()
+            child=subprocess.Popen([DRIVER,str(c.cfg),str(source),operation,'reading',str(event),str(release)],stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+            try:
+                wait_for(event.exists,child,'initial-stat Reading barrier')
+                require(event.read_text().strip()=='reading','Reading barrier evidenced')
+                if action=='shrink': changed=jpeg('source-shorter')
+                elif action=='grow-cap':changed=jpeg('source-bigger',16384)
+                elif action=='cross-threshold':changed=jpeg('source-streamed',8*1024*1024+1)
+                else:changed=jpeg('source-B',original_size)
+                if action=='replace-same-size':
+                    replacement=c.path/'replacement.jpg';replacement.write_bytes(changed);replacement.replace(source)
+                else:source.write_bytes(changed)
+                release.touch()
+                out,err=child.communicate(timeout=20)
+                require(child.returncode==1 and out.split()[0]==b'5','changed source rejected with StorageError: '+repr((out,err)))
+                require(source.read_bytes()==changed,'changed caller-owned source preserved')
+                require(c.snapshot()==before,'stat/read failure leaves exact baseline')
+                c.oracle(); c.recovery()
+            finally:
+                if child.poll() is None:child.kill();child.wait()
+    print('PASS GAP-12: add/dry-run shrink, cap growth, 8MiB crossing and same-size replacement after initial stat',flush=True)
+
+def independent_stream_reads():
+    for operation in ('add','dry'):
+        c=Case('split-'+operation)
+        source=c.path/'mutable.jpg'; original=jpeg('validated-version-A',9*1024*1024);source.write_bytes(original)
+        event=c.path/'events';release=c.path/'release';before=c.snapshot()
+        env={**os.environ,'LD_PRELOAD':FAULT,'PHTO_SOURCE_PATH':str(source),'PHTO_SOURCE_MODE':'split-read',
+             'PHTO_SOURCE_EVENT':str(event),'PHTO_SOURCE_RELEASE':str(release)}
+        child=subprocess.Popen([DRIVER,str(c.cfg),str(source),operation,'none','-','-'],env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+        try:
+            wait_for(lambda:event.exists() and 'hasher before read' in event.read_text() and 'validator source closed' in event.read_text(),child,'validator completed old version and hasher not read bytes')
+            changed=b'INVALID!'+original[8:]
+            source.write_bytes(changed);release.touch()
+            out,err=child.communicate(timeout=20)
+            require('barrier timeout' not in event.read_text(),'split-read barrier released')
+            require(child.returncode==1 and out.split()[0]==b'5','independent validation/hash versions rejected: '+repr((out,err)))
+            require(c.snapshot()==before,'invalid changed stream never committed')
+            # A separate validator invocation proves the final bytes actually are malformed.
+            validation=c.run(source,'dry')
+            require(validation.returncode==1 and validation.stdout.split()[0]==b'1','independent final source validation fails')
+            c.oracle();c.recovery()
+        finally:
+            if child.poll() is None:child.kill();child.wait()
+    print('PASS GAP-11: deterministic valid validator version followed by malformed hash/copy version, import and dry-run',flush=True)
+
+    c=Case('split-target-copies');source=c.path/'mutable.jpg';original=jpeg('target-copy-A',9*1024*1024);source.write_bytes(original)
+    identity=digest(original);stage=c.path/'storage-stage';admit=c.path/'storage-admit'
+    event=c.path/'events';release=c.path/'copy-release';arm=c.path/'arm';before=c.snapshot()
+    env={**os.environ,'LD_PRELOAD':FAULT,'PHTO_SOURCE_PATH':str(source),'PHTO_SOURCE_MODE':'copy-split',
+         'PHTO_SOURCE_EVENT':str(event),'PHTO_SOURCE_RELEASE':str(release),'PHTO_SOURCE_ARM':str(arm)}
+    child=subprocess.Popen([DRIVER,str(c.cfg),str(source),'add','storage',str(stage),str(admit)],env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+    try:
+        wait_for(stage.exists,child,'hash/validation complete before copies')
+        arm.touch();admit.touch()
+        wait_for(lambda:event.exists() and 'copy before read' in event.read_text(),child,'one target copy paused before source read')
+        destinations=[root/identity[:2]/(identity+'.jpg') for root in c.roots]
+        wait_for(lambda:any(path.exists() and path.stat().st_size==len(original) and digest(path.read_bytes())==identity for path in destinations),child,'other target copied original bytes')
+        changed=jpeg('target-copy-B',len(original));source.write_bytes(changed);release.touch()
+        out,err=child.communicate(timeout=20)
+        require(child.returncode==1 and out.split()[0]==b'5','different target copy version rejected: '+repr((out,err)))
+        require(source.read_bytes()==changed,'changed source survives target-copy rejection')
+        require(c.snapshot()==before,'failed and successful target copies both removed after mismatch')
+        require(c.run(source,'dry').returncode==0,'independent final source validation succeeds for changed valid version')
+        c.oracle();c.recovery()
+    finally:
+        if child.poll() is None:child.kill();child.wait()
+    print('PASS GAP-11: in-place mutation after one target completed and while its peer was paused before read',flush=True)
+
+def read_failures():
+    for operation in ('add','dry'):
+        for size in (65536,9*1024*1024):
+            for mode in ('read-eio','read-short','read-eintr'):
+                c=Case(f'{operation}-{size}-{mode}')
+                data=jpeg('read-failure',size);source=c.path/'source.jpg';source.write_bytes(data)
+                event=c.path/'fault';before=c.snapshot()
+                result=c.run(source,operation,env={'LD_PRELOAD':FAULT,'PHTO_SOURCE_PATH':str(source),'PHTO_SOURCE_MODE':mode,'PHTO_SOURCE_EVENT':str(event)})
+                require(event.exists() and event.read_text(),'read fault proved fired: '+mode)
+                if result.returncode==0:
+                    require(mode=='read-eintr','read failure must not acknowledge a partial source')
+                    require(result.stdout.split()[1].decode()==digest(data),'retried EINTR exact hash')
+                    if operation=='add':c.expected[digest(data)]=data
+                else:
+                    require(result.returncode==1,'normal handled read-error result: '+result.stderr.decode())
+                    require(c.snapshot()==before,'read failure leaves baseline')
+                c.oracle();c.recovery()
+    print('PASS GAP-14: exact-path source EIO, early EOF and EINTR, small/streamed import and dry-run; no mount-transition claim',flush=True)
+
+def path_aliases_and_ownership():
+    for action in ('lexical-root','symlink-root','lexical-db','symlink-db','hardlink-db'):
+        c=Case('alias-'+action);before=c.snapshot()
+        roots=list(c.roots);dbs=list(c.dbs)
+        if action=='lexical-root':roots[1]=str(c.roots[0])+'/../root0'
+        elif action=='symlink-root':
+            link=c.path/'root-alias';link.symlink_to(c.roots[0],target_is_directory=True);roots[1]=link
+        elif action=='lexical-db':dbs[1]=str(c.roots[0])+'/../db0'
+        elif action=='symlink-db':
+            link=c.path/'db-alias';link.symlink_to(c.dbs[0]);dbs[1]=link
+        else:
+            link=c.path/'db-alias';os.link(c.dbs[0],link);dbs[1]=link
+        c.write_config(roots,dbs)
+        result=c.run(c.path/'unused','config')
+        require(result.returncode==2 and b'duplicate' in result.stderr,'aliased target paths rejected before constructing Imager: '+action)
+        require(c.snapshot()==before,'alias rejection changes no DB/files')
+        c.write_config();c.oracle();c.recovery()
+    # A nested root is supported as a distinct path; characterize it without implying independent devices.
+    c=Case('nested-roots');nested=c.roots[0]/'nested';nested.mkdir();c.write_config(roots=[c.roots[0],nested])
+    result=c.run(c.path/'unused','config');require(result.returncode==0,'nested distinct roots accepted')
+    c.write_config();c.oracle()
+    c=Case('input-in-root');source=c.roots[0]/'incoming.jpg';data=jpeg('owned-source-in-root');source.write_bytes(data)
+    result=c.run(source);require(result.returncode==0,'ordinary source inside root imported')
+    c.expected[digest(data)]=data;c.oracle({0:{'incoming.jpg':digest(data)}})
+    delete=subprocess.run([STORE,'--config',str(c.cfg),'--delete'],input=(str(source)+'\n').encode(),capture_output=True,timeout=20)
+    require(delete.returncode==0,'CLI delete by in-root input succeeds')
+    del c.expected[digest(data)];require(source.read_bytes()==data,'CLI deletion preserves caller input')
+    c.oracle({0:{'incoming.jpg':digest(data)}})
+    source.unlink();c.recovery()
+    # No DB row exists, but bytes at the eventual destination are caller-owned input.
+    for size in (65536,9*1024*1024):
+        c=Case('source-is-destination-'+str(size));data=jpeg('existing-source-in-dest',size);identity=digest(data)
+        source=c.roots[0]/identity[:2]/(identity+'.jpg');source.parent.mkdir(exist_ok=True);source.write_bytes(data)
+        extras={0:{str(source.relative_to(c.roots[0])):identity}}
+        blocker=None
+        if size==65536:
+            # Force a peer failure after the successful root would otherwise overwrite its source.
+            blocker=c.roots[1]/identity[:2];require(not blocker.exists(),'disjoint obstruction shard')
+            blocker.write_bytes(b'owned shard obstruction');extras[1]={identity[:2]:digest(blocker.read_bytes())}
+        before=c.snapshot();result=c.run(source)
+        require(result.returncode==1 and result.stdout.split()[0]==b'5','source aliasing destination rejected')
+        require(source.exists() and source.read_bytes()==data,'destination alias must not truncate/remove caller source')
+        require(c.snapshot()==before,'destination alias rejects before any peer writes')
+        c.oracle(extras)
+        source.unlink()
+        if blocker:blocker.unlink()
+        c.recovery()
+    print('PASS GAP-13: lexical/symlink/hardlink aliases, nested-root policy, input-inside-root CLI deletion and streamed self-copy protection',flush=True)
+
+try:
+    for label,fn in [('GAP-12 stat/read races',stat_read_races),('GAP-11 independent source reads',independent_stream_reads),
+                     ('GAP-14 source read failures',read_failures),('GAP-13 aliases/source ownership',path_aliases_and_ownership)]:
+        try:fn()
+        except Exception:
+            failures+=1;print('FAIL '+label,flush=True);traceback.print_exc()
+    print(f'{checks} assertions; {failures} failed source-gap families',flush=True)
+    if failures:print('Artifacts retained: '+str(BASE),flush=True)
+    else:shutil.rmtree(BASE)
+    sys.exit(1 if failures else 0)
+except BaseException:
+    print('Artifacts retained: '+str(BASE),flush=True)
+    raise
+PY

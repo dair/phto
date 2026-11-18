@@ -554,6 +554,21 @@ void Database::addOriginalName(const std::string& sourceDir, const std::string& 
   m_impl->mustDone(stmt.get(), DatabaseErrorCode::QueryFailed, "addOriginalName failed");
 }
 
+std::vector<std::pair<std::string, std::string>> Database::getOriginalNamesForFile(const std::string& fileId) {
+  auto t = m_impl->readTimer();
+  std::shared_lock lock(m_impl->mutex);
+  auto stmt = m_impl->prepare("SELECT source_dir, base_name FROM original_name WHERE file_id = ?");
+  sqlite3_bind_text(stmt.get(), 1, fileId.c_str(), -1, SQLITE_STATIC);
+  std::vector<std::pair<std::string, std::string>> result;
+  while (m_impl->stepRow(stmt.get())) {
+    result.emplace_back(
+      reinterpret_cast<const char*>(sqlite3_column_text(stmt.get(), 0)),
+      reinterpret_cast<const char*>(sqlite3_column_text(stmt.get(), 1))
+    );
+  }
+  return result;
+}
+
 std::vector<File> Database::getFilesBySourceAndBaseName(const std::string& sourceDir, const std::string& baseName) {
   auto t = m_impl->readTimer();
   std::shared_lock lock(m_impl->mutex);

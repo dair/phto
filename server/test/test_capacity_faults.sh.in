@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# DATA-01: real isolated byte/inode ENOSPC (not syscall injection).
+# DATA-01 + GAP-14: real isolated ENOSPC/EROFS and labeled injected stored-read faults.
 # Only private user/mount namespaces and tiny test-owned tmpfs mounts are used.
 # Ports 20120–20139. No host filesystem is filled or remounted.
 set -euo pipefail
@@ -10,7 +10,7 @@ if ! unshare --user --map-root-user --mount --propagation private true; then
   echo 'SKIP: private user/mount namespaces unavailable; actual ENOSPC not tested'
   exit 77
 fi
-exec unshare --user --map-root-user --mount --propagation private python3 -I - '@IMAGERD_BIN@' '@IMAGERADMIN_BIN@' '@JPEG_FIXTURE@' <<'PY'
+exec unshare --user --map-root-user --mount --propagation private python3 -I - '@IMAGERD_BIN@' '@IMAGERADMIN_BIN@' '@JPEG_FIXTURE@' '@CMAKE_CURRENT_BINARY_DIR@/libe2e_source_fault_io.so' '@CMAKE_BINARY_DIR@/Testing/capacity-gaps.json' <<'PY'
 import errno
 import hashlib
 import http.client
@@ -18,14 +18,16 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
+import socket
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
 
-DAEMON, ADMIN, JPEG = sys.argv[1:]
-for path in (DAEMON, ADMIN, JPEG):
+DAEMON, ADMIN, JPEG, READ_FAULT, REPORT = sys.argv[1:]
+for path in (DAEMON, ADMIN, JPEG, READ_FAULT):
     assert Path(path).is_file(), 'required input missing: '+path
 base=Path(tempfile.mkdtemp(prefix='phto-capacity-'))
 secret='real-capacity-test-secret-at-least-32-bytes'
@@ -33,18 +35,20 @@ password='RealCapacityPass123'
 process=log=None
 mounts=[]
 checks=0
+observations=[]
+passed=False
 
 def check(ok,label):
     global checks
     checks+=1
     assert ok,label
 
-def jpeg(label,large=False):
+def jpeg(label,large=False,size=None):
     original=Path(JPEG).read_bytes()
     marker=label.encode()
     data=original[:2]+b'\xff\xfe'+(len(marker)+2).to_bytes(2,'big')+marker+original[2:]
-    if large:
-        remaining=9*1024*1024-len(data); segments=bytearray()
+    if large or size:
+        remaining=(size or 9*1024*1024)-len(data); segments=bytearray()
         while remaining:
             size=min(65537,remaining)
             if remaining-size in (1,2,3): size-=4
@@ -54,11 +58,12 @@ def jpeg(label,large=False):
         data=data[:2]+segments+data[2:]
     return bytes(data)
 
-def request(method,path,body=None,name=None):
+def request(method,path,body=None,name=None,headers=None):
     connection=http.client.HTTPConnection('127.0.0.1',20120,timeout=10)
-    headers={'Authorization':'Bearer '+token} if token else {}
-    if name: headers['X-Filename']=name
-    if isinstance(body,dict): headers['Content-Type']='application/json';body=json.dumps(body).encode()
+    headers=dict(headers or {})
+    if token:headers['Authorization']='Bearer '+token
+    if name:headers['X-Filename']=name
+    if isinstance(body,dict):headers['Content-Type']='application/json';body=json.dumps(body).encode()
     try:
         try: connection.request(method,path,body,headers)
         except (BrokenPipeError,ConnectionResetError):
@@ -84,19 +89,138 @@ def state():
 def stop():
     global process
     if process and process.poll() is None:
-        process.terminate();check(process.wait(timeout=8)==0,'clean shutdown after ENOSPC')
+        process.terminate();check(process.wait(timeout=8)==0,'clean shutdown after owned filesystem/read fault')
     if log and not log.closed:log.close()
     process=None
 
+def wait_for(predicate,label,timeout=8):
+    deadline=time.monotonic()+timeout
+    while time.monotonic()<deadline:
+        if predicate():return
+        time.sleep(.01)
+    raise AssertionError('deadline: '+label)
+
+def start(config,extra_env=None):
+    global process,log,token
+    token=None
+    log=open(work/'daemon.log','ab')
+    process=subprocess.Popen([DAEMON,str(config)],stdout=log,stderr=log,
+                             env={**os.environ,'TMPDIR':str(work/'spool'),**(extra_env or {})})
+    def ready():
+        check(process.poll() is None,'capacity daemon alive')
+        try:return request('GET','/health')[0]==200
+        except OSError:return False
+    wait_for(ready,'capacity daemon readiness')
+    code,body=request('POST','/auth/login',{'login':'root','password':password})
+    check(code==200,'capacity login');token=json.loads(body)['token']
+
+def remount(path,mode):
+    # All paths in mounts were created here inside this private mount namespace.
+    check(path in mounts,'remount restricted to owned private tmpfs')
+    # libmount otherwise replays the host-visible uid/gid from mountinfo, which
+    # are not mapped inside this single-user namespace. Name namespace uid0.
+    result=subprocess.run(['mount','--options-mode','replace','-t','tmpfs','-o',
+                           'remount,'+mode+',uid=0,gid=0','phto-e2e-capacity',str(path)],capture_output=True,text=True)
+    check(result.returncode==0,'private tmpfs remount '+mode+': '+result.stderr.strip())
+    check(bool(os.statvfs(path).f_flag & os.ST_RDONLY)==(mode=='ro'),'kernel mount read-only flag matches requested transition')
+
+def real_erofs(path):
+    try:
+        with (path/'erofs-probe').open('wb',buffering=0) as probe:probe.write(b'x')
+    except OSError as error:check(error.errno==errno.EROFS,'independent kernel write probe proves EROFS, not ENOSPC')
+    else:raise AssertionError('read-only mount accepted a write probe')
+
+def readonly_case(kind,limited,baseline,old,oldid):
+    data=jpeg(kind+'-retry',large=kind.endswith('stream'),size=None if kind.endswith('stream') else 128*1024)
+    identity=hashlib.sha256(data).hexdigest()
+    connection=None
+    try:
+        if kind.startswith('target-'):
+            connection=socket.create_connection(('127.0.0.1',20120),timeout=10)
+            prefix=min(131072,len(data)-1)
+            connection.sendall((f'PUT /items HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nX-Filename: read-only.jpg\r\nContent-Length: {len(data)}\r\nConnection: close\r\n\r\n').encode()+data[:prefix])
+            wait_for(lambda:any(p.is_file() and p.stat().st_size>0 for p in (work/'spool').iterdir()),'receiving spool before target remount')
+            paths=[]
+            for descriptor in Path(f'/proc/{process.pid}/fd').iterdir():
+                try:paths.append(os.readlink(descriptor))
+                except FileNotFoundError:pass
+            check(not any(p.startswith(str(limited)+'/') for p in paths),'no destination descriptor exists before owned target remount')
+            for i in range(2):
+                with sqlite3.connect(work/f'db{i}') as db:
+                    check(not db.execute('SELECT 1 FROM file WHERE id=?',(identity,)).fetchone(),'receiving request has no committed target metadata')
+        # For spool cases remount before request; no active writer is remounted.
+        remount(limited,'ro');real_erofs(limited)
+        if connection:
+            connection.sendall(data[prefix:]);response=http.client.HTTPResponse(connection);response.begin()
+            code,body=response.status,response.read()
+        else:code,body=request('PUT','/items',data,'read-only-spool.jpg')
+        check(code==500 and json.loads(body)['error']['code']=='Internal','real EROFS upload failure cannot acknowledge media')
+        wait_for(lambda:not list((work/'spool').iterdir()),'EROFS request spool cleanup')
+        check(state()==baseline,'real EROFS preserves exact baseline and cleans successful peers')
+        check(request('GET',f'/items/{oldid}/content')==(200,old),'read-only transition preserves acknowledged readable anchor')
+        observations.append({'case':kind,'kernel_error':'EROFS','phase':'receiving-before-target-open' if kind.startswith('target-') else 'spool-readonly-before-request','bytes':len(data),'status':code})
+    finally:
+        if connection:connection.close()
+        if os.statvfs(limited).f_flag & os.ST_RDONLY:remount(limited,'rw')
+    code,body=request('PUT','/items',data,'read-only-retry.jpg')
+    check(code==201 and json.loads(body)['id']==identity,'same-content retry succeeds after private tmpfs remounted writable')
+    check(request('GET',f'/items/{identity}/content')==(200,data),'EROFS retry exact content bytes')
+    state()
+
+def stored_read_case(kind,config,baseline):
+    data=jpeg(kind+'-stored',large=kind.endswith('stream'));identity=hashlib.sha256(data).hexdigest()
+    check(request('PUT','/items',data,'stored-read.jpg')[0]==201,'stored-read fault fixture acknowledged before injection')
+    baseline=state();stop()
+    primary=work/'root0'/identity[:2]/(identity+'.jpg')
+    for mode in ('read-eio','read-short','read-eintr'):
+        for ranged in (False,True):
+            event=work/(mode+('-range' if ranged else '-full')+'.event')
+            start(config,{'LD_PRELOAD':READ_FAULT,'PHTO_SOURCE_PATH':str(primary),'PHTO_SOURCE_MODE':mode,'PHTO_SOURCE_EVENT':str(event)})
+            connection=http.client.HTTPConnection('127.0.0.1',20120,timeout=.7)
+            body=b'';outcome='complete';status=None
+            try:
+                headers={'Authorization':'Bearer '+token,'Connection':'close'}
+                if ranged:headers['Range']='bytes=0-4095'
+                connection.request('GET',f'/items/{identity}/content',headers=headers)
+                response=connection.getresponse();status=response.status
+                try:
+                    while response.length is None or response.length>0:
+                        block=response.read1(16384)
+                        if not block:break
+                        body+=block
+                    if response.length:outcome='truncated'
+                except (OSError,http.client.IncompleteRead) as error:outcome=type(error).__name__
+                if status in (200,206):
+                    wanted=data[:4096] if ranged else data
+                    check(wanted.startswith(body),'injected stored-read response never invents or corrupts returned bytes')
+                    if outcome=='complete':check(body==wanted,'every completed successful stored-read response is exact')
+                else:check(status==500,'stored-read failure uses generic backend error rather than false successful content')
+            finally:connection.close()
+            check(event.exists() and event.read_text(),'stored-primary read fault evidenced for '+mode)
+            if ranged and mode in ('read-eio','read-short'):check(status==500,'checked Range reports injected stored-read failure before success')
+            check(state()==baseline,'injected stored-read failure leaves both healthy on-disk replicas/metadata unchanged')
+            observations.append({'case':kind,'fault':'syscall-injected '+mode,'range':ranged,'status':status,'client_outcome':outcome,'received_bytes':len(body),'events':event.read_text().splitlines()})
+            stop()
+    start(config)
+    check(request('GET',f'/items/{identity}/content')==(200,data),'healthy full read exact after removing injected storage fault')
+    check(request('GET',f'/items/{identity}/content',headers={'Range':'bytes=0-4095'})==(206,data[:4096]),'healthy Range exact after removing injected storage fault')
+    check(state()==baseline,'storage-read experiments leave exact baseline after healthy restart')
+
+def interrupted(signum,frame):raise SystemExit(128+signum)
+signal.signal(signal.SIGTERM,interrupted);signal.signal(signal.SIGINT,interrupted)
+
 try:
-    for kind in ('target-bytes','target-inodes','spool-bytes'):
+    for kind in ('target-bytes','target-inodes','spool-bytes','target-ro-small','target-ro-stream','spool-ro-small','spool-ro-stream','storage-read-small','storage-read-stream'):
         work=base/kind;work.mkdir()
         for name in ('root0','root1','spool'):(work/name).mkdir()
-        limited=work/('spool' if kind=='spool-bytes' else 'root1')
-        subprocess.run(['mount','-t','tmpfs','-o','size=2m,nr_inodes=64','phto-e2e-capacity',str(limited)],check=True,capture_output=True)
+        limited=work/('spool' if kind.startswith('spool-') else 'root1')
+        capacity_only=kind in ('target-bytes','target-inodes','spool-bytes')
+        mount_options='size=2m,nr_inodes=64' if capacity_only else 'size=32m,nr_inodes=256'
+        subprocess.run(['mount','-t','tmpfs','-o',mount_options,'phto-e2e-capacity',str(limited)],check=True,capture_output=True)
         mounts.append(limited)
         fs=os.statvfs(limited)
-        check(fs.f_blocks*fs.f_frsize<=2*1024*1024,'private filesystem is capped at 2MiB')
+        check(fs.f_blocks*fs.f_frsize<=(2 if capacity_only else 32)*1024*1024,'owned filesystem capacity is explicitly bounded')
+        check(limited.stat().st_dev!=(work/'root0').stat().st_dev,'owned tmpfs is a distinct filesystem, not a distinct-device durability claim')
         config=work/'test.toml'
         config.write_text(''.join(f'[[targets]]\nroot="{work}/root{i}"\ndatabase="{work}/db{i}"\n' for i in range(2))+f'''[server]
 bind="127.0.0.1"
@@ -112,22 +236,17 @@ pbkdf2_iterations=1000
 ''')
         bootstrap=subprocess.run([ADMIN,str(config),'user','add','root','Root','--admin','--password-stdin'],input=password.encode(),capture_output=True,timeout=10)
         check(bootstrap.returncode==0,'capacity bootstrap')
-        log=open(work/'daemon.log','wb')
-        process=subprocess.Popen([DAEMON,str(config)],stdout=log,stderr=log,env={**os.environ,'TMPDIR':str(work/'spool')})
-        token=None
-        deadline=time.monotonic()+8
-        while time.monotonic()<deadline:
-            check(process.poll() is None,'capacity daemon alive')
-            try:
-                if request('GET','/health')[0]==200:break
-            except OSError:pass
-            time.sleep(.03)
-        else:raise AssertionError('capacity daemon readiness deadline')
-        code,body=request('POST','/auth/login',{'login':'root','password':password})
-        check(code==200,'capacity login');token=json.loads(body)['token']
+        start(config)
         old=jpeg(kind+'-existing');oldid=hashlib.sha256(old).hexdigest()
         check(request('PUT','/items',old,'existing.jpg')[0]==201,'seed acknowledged content')
         baseline=state()
+        if '-ro-' in kind or kind.startswith('storage-read'):
+            if '-ro-' in kind:readonly_case(kind,limited,baseline,old,oldid)
+            else:stored_read_case(kind,config,baseline)
+            stop()
+            subprocess.run(['umount',str(limited)],check=True,capture_output=True);mounts.remove(limited)
+            print('PASS: GAP-14 '+kind,flush=True)
+            continue
         reservations=[]
         if kind=='target-inodes':
             # Consume only the tiny mount's inode quota; directories aren't media.
@@ -160,7 +279,8 @@ pbkdf2_iterations=1000
         state();stop()
         subprocess.run(['umount',str(limited)],check=True,capture_output=True);mounts.remove(limited)
         print('PASS: DATA-01 real '+kind+' ENOSPC in private 2MiB tmpfs',flush=True)
-    print(f'Results: {checks} assertions; real capacity and inode faults verified',flush=True)
+    passed=True
+    print(f'Results: {checks} assertions; real capacity/inode/EROFS and labeled injected stored-read faults verified',flush=True)
 except BaseException:
     if process and process.poll() is None:process.kill();process.wait(timeout=5)
     if log and not log.closed:log.close()
@@ -169,7 +289,12 @@ except BaseException:
         print(text[-6000:])
     raise
 finally:
+    report=Path(REPORT);report.parent.mkdir(parents=True,exist_ok=True)
+    report.write_text(json.dumps({'passed':passed,'checks':checks,'observations':observations},indent=2)+'\n')
     if process and process.poll() is None:process.kill();process.wait(timeout=5)
-    for path in reversed(mounts):subprocess.run(['umount',str(path)],capture_output=True)
+    for path in reversed(mounts):
+        subprocess.run(['mount','--options-mode','replace','-t','tmpfs','-o',
+                        'remount,rw,uid=0,gid=0','phto-e2e-capacity',str(path)],capture_output=True)
+        subprocess.run(['umount',str(path)],capture_output=True)
     shutil.rmtree(base)
 PY

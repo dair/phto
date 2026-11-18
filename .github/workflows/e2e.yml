@@ -47,3 +47,43 @@ jobs:
           mkdir -p e2e-ci-artifacts
           tar -czf "e2e-ci-artifacts/reports-$E2E_CXX.tar.gz" "build-ci-$E2E_CXX/Testing" || true
           echo "Reports retained on the provisioned runner under e2e-ci-artifacts/." >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload reports even on failure
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: e2e-${{ matrix.compiler }}
+          path: e2e-ci-artifacts/
+          if-no-files-found: error
+          retention-days: 14
+
+  sanitizers:
+    needs: linux
+    runs-on: [self-hosted, linux, x64, phto-e2e]
+    timeout-minutes: 30
+    env:
+      ASAN_OPTIONS: detect_leaks=0
+      UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Configure sanitizer build with provisioned Clang
+        run: |
+          cmake -S . -B build-ci-sanitizers -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_BUILD_TYPE=Debug \
+            '-DCMAKE_CXX_FLAGS=-fsanitize=address,undefined -fno-omit-frame-pointer' \
+            '-DCMAKE_C_FLAGS=-fsanitize=address,undefined -fno-omit-frame-pointer' \
+            '-DCMAKE_EXE_LINKER_FLAGS=-fsanitize=address,undefined'
+          cmake --build build-ci-sanitizers -j 4
+      - name: Library, authorization, framing and concurrency checks
+        run: >-
+          ctest --test-dir build-ci-sanitizers --no-tests=error --output-on-failure -j 4
+          -R '^(ImagerTests|DatabaseTests|mov_validator_tests|config_tests|server_auth_admission_test|server_raw_protocol_test|server_concurrency_test|server_formats_test)$'
+          --output-junit Testing/sanitizers.xml
+      - name: Upload sanitizer reports
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: e2e-sanitizers
+          path: build-ci-sanitizers/Testing/
+          if-no-files-found: error
+          retention-days: 14

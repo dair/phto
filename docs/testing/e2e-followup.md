@@ -2,6 +2,10 @@
 
 Implementation record for [plan0025](../plan/0025.E2E_REMAINING.md), building on [plan0024 coverage](e2e.md). The current build registers **69 CTest entries**, including **14 additions** in this follow-up. This document distinguishes passing contract checks, characterization findings and remaining combinations.
 
+[Plan0026](../plan/0026.E2E_RECOVERY_AND_GAPS.md) expands the next 27 scenario
+families against this baseline; its [implementation record](e2e-next.md)
+distinguishes executable additions, product fixes and remaining combinations.
+
 ## Run selections
 
 ```bash
@@ -16,7 +20,7 @@ python3 tools/run-e2e.py --lane proxy
 python3 tools/run-e2e.py --lane all
 ```
 
-`all` selects all E2E checks; a full `ctest --preset default` also runs library/unit checks. The strict runner checks the independently tracked required test names in [e2e-required-tests.json](../../tools/e2e-required-tests.json), reconciles selected versus reported cases, rejects skipped/incomplete/failed reports, deletes stale reports and terminates its owned process group on interruption.
+`all` selects ordinary E2E checks; a full `ctest --preset default` also runs library/unit checks. The optional [plan0026 hour soak](e2e-next.md) has its own explicit selection. The strict runner checks the independently tracked required test names in [e2e-required-tests.json](../../tools/e2e-required-tests.json), reconciles selected versus reported cases, rejects skipped/incomplete/failed reports, deletes stale reports and terminates its owned process group on interruption.
 
 The ordinary tests need the same existing build dependencies and tools. Corpus generation uses the installed ffmpeg plus a small generator linked to the existing JPEG/PNG/HEIF libraries. The real-proxy selection uses nginx installed separately by the user. Neither the runner nor the CI workflow installs packages or changes system services.
 

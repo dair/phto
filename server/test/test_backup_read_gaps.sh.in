@@ -1,0 +1,207 @@
+#!/usr/bin/env bash
+# Plan0026 GAP-19: deletion during a metadata/files backup and exact quiescent restore.
+# Ports20280-20299. A naive live copy is an explicit limitation, never a valid restore.
+set -euo pipefail
+exec python3 -I - '@IMAGERD_BIN@' '@IMAGERADMIN_BIN@' '@JPEG_FIXTURE@' '@AAE_FIXTURE@' <<'PY'
+import hashlib
+import http.client
+import json
+import os
+from pathlib import Path
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import traceback
+
+DAEMON, ADMIN, JPEG, AAE = map(Path, sys.argv[1:])
+work = Path(tempfile.mkdtemp(prefix='phto-backup-gaps-'))
+password = 'BackupGapPass123'
+secret = 'backup-gap-secret-with-at-least-32-bytes'
+tables = ('file', 'tag', 'file_tag', 'original_name', 'file_companion')
+roots = [work/f'root{i}' for i in range(2)]
+dbs = [work/f'db{i}' for i in range(2)]
+for root in roots: root.mkdir()
+config = work/'config.toml'
+process = log = token = None
+expected = {}
+expected_tags = {}
+global_tags = set()
+checks = 0
+success = False
+
+def check(value, label):
+    global checks
+    assert value, label
+    checks += 1
+
+def digest(data): return hashlib.sha256(data).hexdigest()
+
+def request(method, path, body=None, name=None, headers=None):
+    conn = http.client.HTTPConnection('127.0.0.1',20280,timeout=10)
+    outgoing = dict(headers or {})
+    if token: outgoing['Authorization'] = 'Bearer '+token
+    if name: outgoing['X-Filename'] = name
+    if isinstance(body,dict):
+        body=json.dumps(body).encode(); outgoing['Content-Type']='application/json'
+    try:
+        conn.request(method,path,body,outgoing)
+        response=conn.getresponse()
+        return response.status,dict(response.getheaders()),response.read()
+    finally: conn.close()
+
+def api(method,path,body=None,name=None,status=200):
+    actual,headers,data=request(method,path,body,name)
+    check(actual==status,f'{method} {path}: {actual}, expected {status}: {data!r}')
+    return json.loads(data) if data else None
+
+def configure():
+    config.write_text(''.join(f'[[targets]]\nroot="{root}"\ndatabase="{db}"\n' for root,db in zip(roots,dbs))+f'''[server]
+bind="127.0.0.1"
+port=20280
+threads=4
+drain_timeout_s=3
+[auth]
+database="{work}/auth.db"
+jwt_secret="{secret}"
+pbkdf2_iterations=1000
+''')
+
+def start():
+    global process,log,token
+    log=open(work/'daemon.log','ab')
+    process=subprocess.Popen([str(DAEMON),str(config)],stdout=log,stderr=log)
+    deadline=time.monotonic()+10
+    while time.monotonic()<deadline:
+        check(process.poll() is None,'daemon alive during startup')
+        try:
+            if request('GET','/health')[0]==200: break
+        except OSError: pass
+        time.sleep(.02)
+    else: raise AssertionError('daemon startup timeout')
+    token=api('POST','/auth/login',{'login':'root','password':password})['token']
+
+def stop():
+    global process,log
+    if process and process.poll() is None:
+        process.terminate(); check(process.wait(timeout=8)==0,'clean shutdown')
+    process=None
+    if log: log.close(); log=None
+
+def jpeg(label):
+    raw=JPEG.read_bytes(); mark=label.encode()
+    return raw[:2]+b'\xff\xfe'+(len(mark)+2).to_bytes(2,'big')+mark+raw[2:]
+
+def upload(data,name):
+    ident=digest(data)
+    api('PUT','/items',data,name,status=201)
+    expected[ident]=data; expected_tags[ident]=set()
+    return ident
+
+def tags(ident,names):
+    api('PUT',f'/items/{ident}/tags',{'tags':names})
+    expected_tags[ident]=set(names); global_tags.update(names)
+
+def snapshot(paths):
+    result=[]
+    for path in paths:
+        with sqlite3.connect(path) as db:
+            check(db.execute('PRAGMA integrity_check').fetchall()==[('ok',)],'SQLite integrity')
+            check(not db.execute('PRAGMA foreign_key_check').fetchall(),'SQLite foreign keys')
+            result.append({table:sorted(db.execute('SELECT * FROM '+table).fetchall(),key=repr) for table in tables})
+    return result
+
+def stored(db,root,ident):
+    ext=db.execute('SELECT ext FROM file WHERE id=?',(ident,)).fetchone()[0]
+    companion=db.execute('SELECT storage_id FROM file_companion WHERE file_id=?',(ident,)).fetchone()
+    storage=companion[0] if companion else ident
+    return root/storage[:2]/(storage+ext)
+
+def oracle():
+    states=snapshot(dbs)
+    check(states[0]==states[1],'all logical tables agree')
+    for path,root in zip(dbs,roots):
+        with sqlite3.connect(path) as db:
+            check({row[0] for row in db.execute('SELECT id FROM file')}==set(expected),'independent ID model')
+            check({row[0] for row in db.execute('SELECT name FROM tag')}==global_tags,'independent global tag model')
+            paths=set()
+            for ident,data in expected.items():
+                item=stored(db,root,ident); paths.add(item)
+                check(item.read_bytes()==data,'exact owned replica bytes')
+                check(db.execute('SELECT size FROM file WHERE id=?',(ident,)).fetchone()[0]==len(data),'metadata size')
+                actual={row[0] for row in db.execute('SELECT tag_name FROM file_tag WHERE file_id=?',(ident,))}
+                check(actual==expected_tags[ident],'independent item tag model')
+            check({item for item in root.rglob('*') if item.is_file()}==paths,'no unexpected media files')
+    for ident,data in expected.items():
+        status,headers,body=request('GET',f'/items/{ident}/content')
+        check(status==200 and body==data and int(headers['Content-Length'])==len(data),'full restored HTTP bytes')
+        status,headers,body=request('GET',f'/items/{ident}/content',headers={'Range':'bytes=0-7'})
+        check(status==206 and body==data[:8],'restored Range exact')
+
+try:
+    configure()
+    bootstrap=subprocess.run([str(ADMIN),str(config),'user','add','root','Root','--admin','--password-stdin'],
+                             input=password.encode(),capture_output=True,timeout=10)
+    check(bootstrap.returncode==0,'bootstrap')
+    start()
+    anchor=upload(jpeg('backup-anchor'),'anchor.jpg'); tags(anchor,['anchor','obsolete'])
+    parent=upload(jpeg('backup-parent'),'paired.jpg'); tags(parent,['parent'])
+    children=[]
+    for index in range(2):
+        payload=AAE.read_bytes().replace(b'</dict>',f'<key>case</key><string>{index}</string></dict>'.encode())
+        child=upload(payload,'paired.aae'); tags(child,['children']); children.append(child)
+    oracle()
+
+    # Deterministic naive-copy boundary: DB snapshot contains parent/children;
+    # actual deletions happen before copying the immutable file tree.
+    naive=work/'naive.db'
+    with sqlite3.connect(dbs[0]) as source,sqlite3.connect(naive) as destination:
+        source.backup(destination)
+    with sqlite3.connect(naive) as db:
+        check({parent,*children}<={r[0] for r in db.execute('SELECT id FROM file')},'snapshot before observed delete')
+    api('DELETE','/items/'+parent,status=204)
+    for ident in [parent,*children]: expected.pop(ident); expected_tags.pop(ident)
+    tags(anchor,['anchor','changed'])
+    api('DELETE','/tags/obsolete',status=204); global_tags.remove('obsolete')
+    newest=upload(jpeg('during-backup'),'new.jpg'); tags(newest,['new'])
+    naive_root=work/'naive-root'; shutil.copytree(roots[0],naive_root)
+    with sqlite3.connect(naive) as db:
+        check(db.execute('PRAGMA integrity_check').fetchall()==[('ok',)],'live metadata backup internally valid')
+        missing={r[0] for r in db.execute('SELECT id FROM file') if not stored(db,naive_root,r[0]).is_file()}
+        check(missing=={parent,*children},'naive files-plus-metadata snapshot has exactly the deleted ownership gap')
+    print('FINDING GAP-19: naive online DB-then-files copy is not restorable across deletion; missing='+str(len(missing)),flush=True)
+    oracle()
+
+    # The supported complete backup has an explicit stopped-writer cutoff.
+    stop()
+    cutoff=snapshot(dbs)
+    backup=work/'supported-backup'; backup.mkdir()
+    for index,(path,root) in enumerate(zip(dbs,roots)):
+        with sqlite3.connect(path) as source,sqlite3.connect(backup/f'db{index}') as destination:
+            source.backup(destination)
+        shutil.copytree(root,backup/f'root{index}')
+    roots=[work/f'restored-root{i}' for i in range(2)]
+    dbs=[work/f'restored-db{i}' for i in range(2)]
+    for index,(path,root) in enumerate(zip(dbs,roots)):
+        with sqlite3.connect(backup/f'db{index}') as source,sqlite3.connect(path) as destination:
+            source.backup(destination)
+        shutil.copytree(backup/f'root{index}',root)
+    configure(); start()
+    check(snapshot(dbs)==cutoff,'fresh roots/DBs restore the exact cutoff across all five tables')
+    oracle()
+    check(request('GET','/items/'+parent)[0]==404,'deleted parent remains absent after restore')
+    for child in children: check(request('GET','/items/'+child)[0]==404,'deleted child remains absent after restore')
+    later=upload(jpeg('after-restore'),'later.jpg'); tags(later,['healthy'])
+    oracle(); stop(); start(); oracle()
+    print(f'PASS GAP-19: observed deletion boundary, explicit inconsistent-copy finding, stopped-writer restore; {checks} checks',flush=True)
+    success=True
+except BaseException:
+    traceback.print_exc()
+    print('Diagnostics retained: '+str(work),flush=True)
+    raise
+finally:
+    stop()
+    if success: shutil.rmtree(work)
+PY

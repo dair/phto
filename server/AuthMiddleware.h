@@ -2,6 +2,7 @@
 
 #include <auth/TokenService.h>
 #include <auth/UserStore.h>
+#include <auth/types/AuthError.h>
 #include <crow.h>
 
 #include <charconv>
@@ -61,13 +62,22 @@ struct AuthMiddleware {
     return claims;
   }
 
-  void before_handle(crow::request& req, crow::response& /*res*/, context& ctx) {
+  void before_handle(crow::request& req, crow::response& res, context& ctx) {
     ctx.start = std::chrono::steady_clock::now();
     ensureRequestId(req);
     if (metrics != nullptr) {
       metrics->beginRequest();
     }
-    ctx.claims = authenticate(req);
+    // Middleware runs outside Crow's route exception handler. A store failure must
+    // finish this request rather than escape and abandon the networking worker.
+    ctx.claims.reset();
+    try {
+      ctx.claims = authenticate(req);
+    } catch (const auth::AuthException&) {
+      CROW_LOG_ERROR << "authentication backend unavailable";
+      res = internalError();
+      res.end();
+    }
   }
 
   void after_handle(crow::request& req, crow::response& res, context& ctx) {

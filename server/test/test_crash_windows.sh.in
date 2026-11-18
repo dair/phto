@@ -1,0 +1,451 @@
+#!/usr/bin/env bash
+# Plan0026 GAP-05/06/20. Linux test-owned process/syscall barriers, ports20340–20359.
+set -euo pipefail
+command -v python3 >/dev/null || { echo 'SKIP: python3 missing'; exit 77; }
+exec python3 -I - '@IMAGERD_BIN@' '@IMAGERADMIN_BIN@' '@JPEG_FIXTURE@' '@AAE_FIXTURE@' '@BLOCK_WRITE_LIB@' '@CMAKE_BINARY_DIR@' <<'PY'
+import concurrent.futures
+import hashlib
+import http.client
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import traceback
+
+DAEMON, ADMIN, JPEG, AAE, BLOCK, BUILD = sys.argv[1:]
+if not Path('/proc/self/fd').exists() or not Path(BLOCK).is_file():
+    print('SKIP: Linux /proc and scoped preload barrier required'); sys.exit(77)
+for path in (DAEMON, ADMIN, JPEG, AAE):
+    assert Path(path).is_file(), 'missing required fixture '+path
+BASE = Path(tempfile.mkdtemp(prefix='phto-crash-windows-'))
+REPORT = Path(BUILD)/'Testing'/'crash-windows-observations.json'
+PASSWORD = 'CrashWindowsPass123'
+SECRET = 'crash-windows-secret-at-least-32-bytes'
+TABLES = ('file', 'tag', 'file_tag', 'original_name', 'file_companion')
+cases = []; observations = []; checks = 0; failures = 0
+
+def require(value, label):
+    global checks
+    checks += 1
+    assert value, label
+
+def digest(data): return hashlib.sha256(data).hexdigest()
+
+def jpeg(label, large=False):
+    data = Path(JPEG).read_bytes(); value = label.encode()
+    data = data[:2]+b'\xff\xfe'+(len(value)+2).to_bytes(2,'big')+value+data[2:]
+    if large:
+        # Valid COM segments exercise the >8MiB streaming path without a decoder dependency.
+        data = data[:2]+(b'\xff\xfe\xff\xff'+b'x'*65533)*145+data[2:]
+    return data
+
+def aae(label):
+    data = Path(AAE).read_bytes()
+    return data.replace(b'</dict>', ('<!--'+label+'--></dict>').encode(), 1)
+
+def wait_for(predicate, label, timeout=8):
+    deadline = time.monotonic()+timeout
+    while time.monotonic()<deadline:
+        if predicate(): return
+        time.sleep(.005)
+    raise AssertionError('phase deadline: '+label)
+
+class Case:
+    def __init__(self, name, targets=2):
+        self.name=name; self.dir=BASE/name; self.dir.mkdir()
+        self.port=20340+len(cases)%20
+        self.roots=[self.dir/f'root{i}' for i in range(targets)]
+        self.dbs=[self.dir/f'db{i}' for i in range(targets)]
+        for root in self.roots: root.mkdir()
+        self.spool=self.dir/'spool'; self.spool.mkdir()
+        self.cfg=self.dir/'config.toml'
+        self.cfg.write_text(''.join(f'[[targets]]\nroot="{root}"\ndatabase="{db}"\n' for root,db in zip(self.roots,self.dbs))+f'''[server]
+bind="127.0.0.1"
+port={self.port}
+threads=8
+max_upload_mb=32
+access_log=false
+drain_timeout_s=2
+[auth]
+database="{self.dir}/auth.db"
+jwt_secret="{SECRET}"
+pbkdf2_iterations=1000
+token_ttl_seconds=3600
+''')
+        self.proc=None; self.log=None; self.token=None; self.history=[]
+        self.arm=self.dir/'arm'; self.event=self.dir/'event'; self.release=self.dir/'release'
+        bootstrap=subprocess.run([ADMIN,str(self.cfg),'user','add','root','Root','--admin','--password-stdin'],input=PASSWORD.encode(),capture_output=True,timeout=10)
+        require(bootstrap.returncode==0,'bootstrap '+name)
+        cases.append(self)
+
+    def request(self, method, path, data=None, name=None, headers=None, connection=None):
+        connection=connection or http.client.HTTPConnection('127.0.0.1',self.port,timeout=12)
+        request_headers={'Authorization':'Bearer '+self.token} if self.token else {}
+        request_headers.update(headers or {})
+        if name: request_headers['X-Filename']=name
+        if isinstance(data,dict):
+            request_headers['Content-Type']='application/json'; data=json.dumps(data).encode()
+        entry={'method':method,'path':path,'invoke':time.monotonic()}; self.history.append(entry)
+        try:
+            connection.request(method,path,data,request_headers)
+            response=connection.getresponse(); body=response.read()
+            entry.update(status=response.status,complete=time.monotonic(),bytes=len(body))
+            return response.status, dict(response.getheaders()), body
+        except (OSError,http.client.HTTPException) as error:
+            entry.update(outcome='unknown/interrupted',error=type(error).__name__,complete=time.monotonic())
+            raise
+        finally:
+            # Reused connections are explicitly supplied by read_sequence.
+            if getattr(connection,'_crash_reused',False) is False: connection.close()
+
+    def start(self, op=None, prefix=None, after=None):
+        self.log=open(self.dir/'daemon.log','ab')
+        env={**os.environ,'TMPDIR':str(self.spool)}
+        if op:
+            env.update(LD_PRELOAD=BLOCK,PHTO_BLOCK_OP=op,PHTO_BLOCK_PREFIX=str(prefix),
+                       PHTO_BLOCK_ARM=str(self.arm),PHTO_BLOCK_EVENT=str(self.event),PHTO_BLOCK_RELEASE=str(self.release))
+            if after is not None: env['PHTO_BLOCK_AFTER']=str(after)
+        self.proc=subprocess.Popen([DAEMON,str(self.cfg)],env=env,stdout=self.log,stderr=self.log)
+        def ready():
+            require(self.proc.poll() is None,'daemon alive '+self.name)
+            try: return self.request('GET','/health')[0]==200
+            except OSError: return False
+        wait_for(ready,'daemon ready')
+        code,_,body=self.request('POST','/auth/login',{'login':'root','password':PASSWORD})
+        require(code==200,'login'); self.token=json.loads(body)['token']
+
+    def stop(self, mode='normal'):
+        if self.proc:
+            require(self.proc.poll() is None,'daemon alive immediately before '+mode+' signal')
+            self.proc.kill() if mode=='kill' else self.proc.terminate()
+            code=self.proc.wait(timeout=8)
+            require(code==(-signal.SIGKILL if mode=='kill' else 3 if mode=='forced' else 0),'expected process exit '+mode+': '+str(code))
+        if self.log: self.log.close(); self.log=None
+        self.proc=None
+
+    def sql(self,index,text,args=()):
+        with sqlite3.connect(self.dbs[index],timeout=1) as db: return db.execute(text,args).fetchall()
+
+    def lock(self,index):
+        db=sqlite3.connect(self.dbs[index],timeout=1); db.execute('BEGIN IMMEDIATE'); return db
+
+    def upload(self,data,name):
+        status,_,body=self.request('PUT','/items',data,name)
+        require(status==201,'upload '+name+': '+str(status)+' '+body.decode(errors='replace'))
+        require(json.loads(body)['id']==digest(data),'independent upload hash')
+        return digest(data)
+
+    def baseline(self):
+        data=jpeg('unrelated-'+self.name); ident=self.upload(data,'anchor.jpg')
+        self.anchor=(ident,data)
+        self.anchor_rows=[self.sql(i,'SELECT * FROM file WHERE id=?',(ident,)) for i in range(len(self.dbs))]
+
+    def anchor_ok(self):
+        ident,data=self.anchor
+        require(self.request('GET',f'/items/{ident}/content')[0::2]==(200,data),'unaffected HTTP content exact')
+        for i,root in enumerate(self.roots):
+            require((root/ident[:2]/(ident+'.jpg')).read_bytes()==data,'unaffected replica content exact')
+            require(self.sql(i,'SELECT * FROM file WHERE id=?',(ident,))==self.anchor_rows[i],'unaffected replica row exact')
+
+    def snapshot(self):
+        result=[]
+        for dbpath,root in zip(self.dbs,self.roots):
+            with sqlite3.connect(dbpath,timeout=2) as db:
+                require(db.execute('PRAGMA integrity_check').fetchall()==[('ok',)],'SQLite integrity')
+                require(not db.execute('PRAGMA foreign_key_check').fetchall(),'SQLite foreign keys')
+                rows={table:sorted(db.execute('SELECT * FROM '+table).fetchall(),key=repr) for table in TABLES}
+            files={str(p.relative_to(root)):{'size':p.stat().st_size,'sha256':digest(p.read_bytes())} for p in root.rglob('*') if p.is_file()}
+            result.append({'rows':rows,'files':files})
+        return result
+
+    def record(self,label,**extra):
+        state=self.snapshot()
+        entry={'case':self.name,'phase':label,'replicas':state,'history':list(self.history),
+               'phase_event':self.event.read_text() if self.event.exists() else None,**extra}
+        observations.append(entry)
+        print('OBSERVED '+self.name+' '+label+': '+json.dumps({**extra,'file_rows':[len(s['rows']['file']) for s in state],'stored_files':[len(s['files']) for s in state]}),flush=True)
+        REPORT.parent.mkdir(parents=True,exist_ok=True); REPORT.write_text(json.dumps(observations,indent=2)+'\n')
+        return state
+
+    def checkpoint(self):
+        self.saved_files=[{str(p.relative_to(root)):p.read_bytes() for p in root.rglob('*') if p.is_file()} for root in self.roots]
+        for i,path in enumerate(self.dbs):
+            with sqlite3.connect(path) as source,sqlite3.connect(self.dir/f'checkpoint{i}') as dest: source.backup(dest)
+
+    def restore(self):
+        self.stop()
+        for i,path in enumerate(self.dbs):
+            for suffix in ('','-wal','-shm'): Path(str(path)+suffix).unlink(missing_ok=True)
+            with sqlite3.connect(self.dir/f'checkpoint{i}') as source,sqlite3.connect(path) as dest: source.backup(dest)
+            shutil.rmtree(self.roots[i]); self.roots[i].mkdir()
+            for rel,data in self.saved_files[i].items():
+                p=self.roots[i]/rel; p.parent.mkdir(parents=True,exist_ok=True); p.write_bytes(data)
+        # Stopped-writer restore owns spool cleanup; restart itself does not promise it.
+        for path in self.spool.iterdir(): path.unlink()
+        self.start(); self.anchor_ok()
+        require(self.snapshot()==self.saved_state,'documented stopped-writer checkpoint restore exact')
+
+    def save(self):
+        self.checkpoint(); self.saved_state=self.snapshot()
+
+    def reached(self,operation,prefix):
+        wait_for(self.event.exists,'exact-path '+operation+' event')
+        event=self.event.read_text()
+        require(event.startswith(operation+' '+str(prefix)),'actual scoped syscall phase '+event)
+        require(self.proc.poll() is None,'daemon paused at observed event')
+
+def interrupted(future):
+    try: result=future.result(timeout=5)
+    except (OSError,http.client.HTTPException): return 'unknown/interrupted'
+    raise AssertionError('held mutation produced a complete response before release: '+repr(result))
+
+def restart_inventory(c,label):
+    before=c.record(label+' stopped',spool_files=sorted(p.name for p in c.spool.iterdir()))
+    c.start(); c.anchor_ok()
+    after=c.snapshot()
+    if hasattr(c,'unacknowledged'):
+        ident,data,complete=c.unacknowledged
+        for i,root in enumerate(c.roots):
+            path=root/ident[:2]/(ident+'.jpg')
+            if path.is_file():
+                stored=path.read_bytes()
+                require(stored==data if complete else stored==data[:len(stored)] and len(stored)<=len(data),
+                        'independent unknown-item bytes match the attempted source')
+            for row in c.sql(i,'SELECT id,size FROM file WHERE id=?',(ident,)):
+                require(row==(ident,len(data)),'independent unknown-item metadata matches attempted source')
+    c.record(label+' restarted',restart_inventory_changed=after!=before,spool_files=sorted(p.name for p in c.spool.iterdir()))
+
+def storage_windows():
+    for large in (False,True):
+        c=Case('storage-prefix-'+str(large),3 if large else 2)
+        c.start('write-prefix',c.roots[0],after=4096); c.baseline(); c.save()
+        data=jpeg('prefix-'+str(large),large); ident=digest(data); c.unacknowledged=(ident,data,False); c.arm.touch()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            future=pool.submit(c.request,'PUT','/items',data,'prefix.jpg')
+            c.reached('write-prefix',c.roots[0]); path=c.roots[0]/ident[:2]/(ident+'.jpg')
+            partial=path.read_bytes()
+            require(0<len(partial)<len(data) and partial==data[:len(partial)],'known exact stored prefix before SIGKILL')
+            require(all(not c.sql(i,'SELECT id FROM file WHERE id=?',(ident,)) for i in range(len(c.dbs))),'no metadata before storage completes')
+            c.stop('kill'); outcome=interrupted(future)
+        restart_inventory(c,'known prefix '+outcome)
+        c.restore(); c.stop()
+    for large in (False,True):
+        c=Case('storage-closed-'+str(large)); c.start(); c.baseline(); c.save()
+        locks=[c.lock(i) for i in range(len(c.dbs))]
+        data=jpeg('closed-'+str(large),large); ident=digest(data); c.unacknowledged=(ident,data,True)
+        def all_closed():
+            paths=[root/ident[:2]/(ident+'.jpg') for root in c.roots]
+            if not all(p.is_file() and p.read_bytes()==data for p in paths): return False
+            try:
+                opened=[os.readlink(p) for p in Path(f'/proc/{c.proc.pid}/fd').iterdir()]
+            except FileNotFoundError: return False
+            return all(str(path) not in opened for path in paths)
+        try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                future=pool.submit(c.request,'PUT','/items',data,'closed.jpg')
+                wait_for(all_closed,'all exact outputs closed while metadata writers locked')
+                require(not future.done(),'response held before metadata commit')
+                require(all(not lock.execute('SELECT id FROM file WHERE id=?',(ident,)).fetchall() for lock in locks),'every metadata replica excludes new item')
+                c.event.write_text('external barrier: all exact storage descriptors closed; all DB writers held\n')
+                c.stop('kill'); interrupted(future)
+        finally:
+            for lock in locks: lock.rollback(); lock.close()
+        restart_inventory(c,'all outputs closed before metadata'); c.restore(); c.stop()
+
+def compensation_windows():
+    # Three targets: reject each target in turn; one successful compensation is
+    # externally visible while another successful target is blocked from rollback.
+    for failed in range(3):
+        c=Case('compensation-'+str(failed),3); c.start(); c.baseline(); c.save()
+        data=jpeg('compensation-'+str(failed),large=failed==1); ident=digest(data); c.unacknowledged=(ident,data,True)
+        successful=[i for i in range(3) if i!=failed]; rolled,held=successful
+        c.sql(failed,f"CREATE TRIGGER reject_new BEFORE INSERT ON file WHEN NEW.id='{ident}' BEGIN SELECT RAISE(ABORT,'owned injected failure'); END")
+        failure_lock=c.lock(failed); compensation_lock=None
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            future=pool.submit(c.request,'PUT','/items',data,'compensate.jpg')
+            try:
+                wait_for(lambda: all(c.sql(i,'SELECT id FROM file WHERE id=?',(ident,)) for i in successful),'both successful replicas committed')
+                compensation_lock=c.lock(held)
+                failure_lock.rollback(); failure_lock.close(); failure_lock=None
+                wait_for(lambda: not c.sql(rolled,'SELECT id FROM file WHERE id=?',(ident,)),'first successful replica compensated')
+                require(compensation_lock.execute('SELECT id FROM file WHERE id=?',(ident,)).fetchall()==[(ident,)],'other replica remains committed at compensation barrier')
+                require(not future.done(),'compensation incomplete before kill')
+                c.event.write_text(json.dumps({'phase':'one replica compensated','rolled_back':rolled,'held':held,'rejected':failed})+'\n')
+                c.stop('kill'); interrupted(future)
+            finally:
+                if failure_lock: failure_lock.rollback(); failure_lock.close()
+                if compensation_lock: compensation_lock.rollback(); compensation_lock.close()
+        restart_inventory(c,'partial compensation'); c.restore(); c.stop()
+
+def finish_held(c,future,mode,expected,on_release=None):
+    if mode=='kill': c.stop('kill'); return interrupted(future)
+    require(c.proc is not None and c.proc.poll() is None,'daemon alive immediately before '+mode+' SIGTERM')
+    c.proc.terminate()
+    if mode=='forced':
+        require(c.proc.wait(timeout=6)==3,'actual held operation exceeds drain timeout and exits3')
+        c.log.close(); c.log=None; c.proc=None
+        require(not list(c.spool.iterdir()),'forced drain removes registered upload spool dependencies')
+        return interrupted(future)
+    wait_for(lambda:'draining (up to' in (c.dir/'daemon.log').read_text(),'signal watcher entered actual drain')
+    c.release.touch()
+    if on_release: on_release()
+    status,_,body=future.result(timeout=6)
+    require(status==expected,'released-before-deadline mutation completes '+str(status))
+    require(c.proc.wait(timeout=6)==0,'released-before-deadline drain exits0')
+    c.log.close(); c.log=None; c.proc=None
+    require(not list(c.spool.iterdir()),'completed graceful drain cleans request spool')
+    return {'status':status,'bytes':len(body),'outcome':'complete'}
+
+def deletion_windows():
+    for mode in ('kill','forced','release'):
+        c=Case('deletion-'+mode)
+        parent_data=jpeg('delete-parent-'+mode); parent=digest(parent_data)
+        child_data=aae('delete-child-'+mode); child=digest(child_data)
+        storage=parent+'_'+child
+        c.start('unlink',c.roots[0]/parent[:2]/(storage+'.aae'))
+        c.baseline(); c.upload(parent_data,'delete.jpg'); c.upload(child_data,'delete.aae'); c.save(); c.arm.touch()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            future=pool.submit(c.request,'DELETE','/items/'+parent)
+            c.reached('unlink',c.roots[0]/parent[:2]/(storage+'.aae'))
+            require(all(not c.sql(i,'SELECT id FROM file WHERE id=?',(child,)) for i in range(2)),'child metadata deleted on both replicas')
+            require(all(c.sql(i,'SELECT id FROM file WHERE id=?',(parent,)) for i in range(2)),'parent metadata still present between child and parent deletion')
+            outcome=finish_held(c,future,mode,204)
+        restart_inventory(c,'between child and parent deletion '+str(outcome))
+        if mode=='release':
+            require(all(not c.sql(i,'SELECT id FROM file WHERE id IN (?,?)',(parent,child)) for i in range(2)),'complete delete removes both IDs')
+        c.restore(); c.stop()
+
+def read_sequence(c,child,data,connection,observed):
+    for headers in ({},{'Range':'bytes=3-39'},{'If-None-Match':'"'+child+'"'}):
+        status,response_headers,body=c.request('GET',f'/items/{child}/content',headers=headers,connection=connection)
+        observed.append(status)
+        require(status in (200,206,304,404,500),'documented content response class '+str(status))
+        if status==200: require(body==data,'successful full content exact during relocation')
+        if status==206:
+            require(headers.get('Range')=='bytes=3-39' and body==data[3:40],'successful range content exact during relocation')
+            require(response_headers.get('Content-Range')==f'bytes 3-39/{len(data)}','range framing exact')
+        if status==304:
+            require(headers.get('If-None-Match')=='"'+child+'"','304 requires the exact matching conditional request')
+            require(not body,'conditional response empty')
+        if status in (404,500): require(json.loads(body)['error']['code'] in ('NotFound','Internal'),'transient lookup failure structured')
+        socket=connection.sock
+        require(socket is not None,'content response keeps the test connection reusable')
+        health,_,health_body=c.request('GET','/health',connection=connection)
+        require(connection.sock is socket,'media and following response use the same TCP connection')
+        require(health==200 and json.loads(health_body)['status']=='ok','next reused-connection response contains no leftover media bytes')
+
+def relocation_windows():
+    for selected in (0,1):
+        for mode in ('kill','forced','release'):
+            c=Case(f'relocation-root{selected}-'+mode)
+            child_data=aae(c.name); child=digest(child_data)
+            parent_data=jpeg('parent-'+c.name); parent=digest(parent_data)
+            old=[root/child[:2]/(child+'.aae') for root in c.roots]
+            new=[root/parent[:2]/(parent+'_'+child+'.aae') for root in c.roots]
+            c.start('rename',old[selected]); c.baseline(); c.upload(child_data,'relocate.aae'); c.save()
+            connection=http.client.HTTPConnection('127.0.0.1',c.port,timeout=8); connection._crash_reused=True
+            statuses=[]; read_sequence(c,child,child_data,connection,statuses); c.arm.touch()
+            try:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                    future=pool.submit(c.request,'PUT','/items',parent_data,'relocate.jpg')
+                    c.reached('rename',old[selected])
+                    wait_for(lambda:new[1-selected].is_file(),'other root rename completed')
+                    require(old[selected].read_bytes()==child_data and new[1-selected].read_bytes()==child_data,'exact bytes on opposite sides of root rename barrier')
+                    require(all(c.sql(i,'SELECT parent_id,storage_id FROM file_companion WHERE file_id=?',(child,))==[(None,child)] for i in range(2)),'companion update has not started')
+                    read_sequence(c,child,child_data,connection,statuses)
+                    outcome=finish_held(c,future,mode,201)
+            finally: connection.close()
+            restart_inventory(c,'between root renames '+str(outcome))
+            if mode=='release':
+                require(c.request('GET',f'/items/{child}/content')[0::2]==(200,child_data),'fully relocated acknowledged child readable')
+                for p in new: require(p.read_bytes()==child_data,'completed relocation exact on both roots')
+            c.record('content read statuses',statuses=statuses)
+            c.restore(); c.stop()
+
+def companion_update_and_failed_relocation():
+    # Hold metadata only after the parent is committed and rename is blocked,
+    # then release rename. This proves the files/companion lookup boundary.
+    for mode in ('kill','forced','release'):
+        c=Case('before-companion-update-'+mode); child_data=aae(c.name); child=digest(child_data)
+        parent_data=jpeg(c.name); parent=digest(parent_data)
+        old=c.roots[0]/child[:2]/(child+'.aae')
+        c.start('rename',old); c.baseline(); c.upload(child_data,'update.aae'); c.save(); c.arm.touch()
+        locks=[]; statuses=[]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            future=pool.submit(c.request,'PUT','/items',parent_data,'update.jpg')
+            try:
+                c.reached('rename',old); locks=[c.lock(i) for i in range(2)]; c.release.touch()
+                wait_for(lambda:all((root/parent[:2]/(parent+'_'+child+'.aae')).is_file() for root in c.roots),'both sidecar renames completed')
+                require(all(lock.execute('SELECT parent_id,storage_id FROM file_companion WHERE file_id=?',(child,)).fetchall()==[(None,child)] for lock in locks),'old companion mapping held before update')
+                # Independent SQLite readers prove the pre-update boundary;
+                # release primary so HTTP reads do not wait on its DB mutex.
+                c.event.write_text(c.event.read_text()+'external barrier: both files renamed; companion mappings held old\n')
+                if mode!='kill':
+                    locks[0].rollback(); locks[0].close(); locks[0]=None
+                    wait_for(lambda:c.sql(0,'SELECT parent_id,storage_id FROM file_companion WHERE file_id=?',(child,))==[(parent,parent+'_'+child)],'primary companion updated while secondary remains locked')
+                    require(locks[1].execute('SELECT parent_id,storage_id FROM file_companion WHERE file_id=?',(child,)).fetchall()==[(None,child)],'secondary companion still old during successful content reads')
+                    connection=http.client.HTTPConnection('127.0.0.1',c.port,timeout=8); connection._crash_reused=True
+                    try: read_sequence(c,child,child_data,connection,statuses)
+                    finally: connection.close()
+                def release_metadata():
+                    locks[1].rollback(); locks[1].close(); locks[1]=None
+                outcome=finish_held(c,future,mode,201,on_release=release_metadata)
+            finally:
+                for lock in locks:
+                    if lock: lock.rollback(); lock.close()
+        restart_inventory(c,'companion update boundary '+str(outcome)); c.record('content read statuses',statuses=statuses)
+        c.restore(); c.stop()
+    c=Case('failed-relocation-reads'); child_data=aae(c.name); child=digest(child_data)
+    parent_data=jpeg(c.name); parent=digest(parent_data)
+    c.start('rename',c.roots[0]/child[:2]/(child+'.aae')); c.baseline(); c.upload(child_data,'failed.aae'); c.save()
+    obstruction=c.roots[1]/parent[:2]/(parent+'_'+child+'.aae'); obstruction.mkdir(parents=True); (obstruction/'owned').write_text('fail rename and fallback copy')
+    statuses=[]; c.arm.touch()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        future=pool.submit(c.request,'PUT','/items',parent_data,'failed.jpg')
+        c.reached('rename',c.roots[0]/child[:2]/(child+'.aae'))
+        connection=http.client.HTTPConnection('127.0.0.1',c.port,timeout=8); connection._crash_reused=True
+        try:
+            read_sequence(c,child,child_data,connection,statuses); c.release.touch()
+            require(future.result(timeout=6)[0]==201,'best-effort relocation failure still completes parent upload')
+            read_sequence(c,child,child_data,connection,statuses)
+        finally: connection.close()
+    require((c.roots[1]/child[:2]/(child+'.aae')).read_bytes()==child_data,'failed root retains original sidecar bytes')
+    c.anchor_ok(); c.record('injected owned-directory rename/copy failure',statuses=statuses)
+    c.restore(); c.stop()
+
+def stop_signal(signum,frame):
+    raise SystemExit(128+signum)
+
+signal.signal(signal.SIGTERM,stop_signal)
+signal.signal(signal.SIGINT,stop_signal)
+
+try:
+    for label,fn in [('GAP05 storage windows',storage_windows),('GAP05 three-target compensation windows',compensation_windows),('GAP06 deletion shutdown windows',deletion_windows),('GAP06/20 root relocation shutdown and reads',relocation_windows),('GAP06/20 companion boundary and failed relocation reads',companion_update_and_failed_relocation)]:
+        try:
+            fn(); print('PASS '+label,flush=True)
+        except Exception:
+            failures+=1; print('FAIL '+label,flush=True); traceback.print_exc()
+            observations.append({'failed_scenario':label,'traceback':traceback.format_exc(),
+                                 'client_histories':{c.name:c.history for c in cases},
+                                 'phase_events':{c.name:c.event.read_text() for c in cases if c.event.exists()}})
+            REPORT.parent.mkdir(parents=True,exist_ok=True); REPORT.write_text(json.dumps(observations,indent=2)+'\n')
+        finally:
+            for c in cases:
+                if c.proc and c.proc.poll() is None:
+                    c.proc.kill(); c.proc.wait(timeout=5); c.proc=None
+                if c.log: c.log.close(); c.log=None
+    print(f'Results: {checks} assertions, {failures} failed scenarios; observations: {REPORT}',flush=True)
+finally:
+    for c in cases:
+        if c.proc and c.proc.poll() is None: c.proc.kill(); c.proc.wait(timeout=5)
+    if failures:
+        print('Failure fixtures and daemon logs retained: '+str(BASE),flush=True)
+    else: shutil.rmtree(BASE)
+sys.exit(1 if failures else 0)
+PY

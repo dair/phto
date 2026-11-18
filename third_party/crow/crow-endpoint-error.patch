@@ -1,0 +1,72 @@
+Crow v1.2.1.2: retain the accepted peer address without throwing on a reset socket.
+
+A client can reset a queued request before its worker parses the URL/headers.
+Repeated remote_endpoint() calls then throw ENOTCONN out of the connection
+handler, logged as an uncaught Worker Crash. Capture the address once at start
+using Asio's error_code overload; reject an already disconnected socket and
+reuse the actual accepted peer address for all requests on a live connection.
+No guessed or trusted fallback address is introduced. The request INFO log must
+also use the cached address rather than inspect a socket that may have reset.
+
+diff --git a/include/crow/http_connection.h b/include/crow/http_connection.h
+--- a/include/crow/http_connection.h
++++ b/include/crow/http_connection.h
+@@ -91,6 +91,14 @@
+ 
+         void start()
+         {
++            error_code peer_error;
++            const auto peer = adaptor_.raw_socket().remote_endpoint(peer_error);
++            if (peer_error)
++            {
++                adaptor_.close();
++                return;
++            }
++            remote_ip_address_ = peer.address().to_string();
+             auto self = this->shared_from_this();
+             adaptor_.start([self](const error_code& ec) {
+                 if (!ec)
+@@ -109,7 +117,7 @@
+ 
+         void handle_url()
+         {
+-            req_.remote_ip_address = adaptor_.remote_endpoint().address().to_string();
++            req_.remote_ip_address = remote_ip_address_;
+             routing_handle_result_ = handler_->handle_initial(req_, res);
+             // if no route is found for the request method, return the response without parsing or processing anything further.
+             if (!routing_handle_result_->rule_index)
+@@ -146,7 +154,7 @@
+         /// False = request rejected by the app's header filter (see App::header_filter) before its body was read.
+         bool handle_header()
+         {
+-            req_.remote_ip_address = adaptor_.remote_endpoint().address().to_string();
++            req_.remote_ip_address = remote_ip_address_;
+             if (!handler_->handle_headers(req_, res))
+             {
+                 reject_request();
+@@ -177,7 +185,7 @@
+             req_.middleware_container = static_cast<void*>(middlewares_);
+             req_.io_context = &adaptor_.get_io_context();
+ 
+-            req_.remote_ip_address = adaptor_.remote_endpoint().address().to_string();
++            req_.remote_ip_address = remote_ip_address_;
+ 
+             add_keep_alive_ = req_.keep_alive;
+             close_connection_ = req_.close_connection;
+@@ -209,7 +217,7 @@
+                 }
+             }
+ 
+-            CROW_LOG_INFO << "Request: " << utility::lexical_cast<std::string>(adaptor_.remote_endpoint()) << " " << this << " HTTP/" << (char)(req_.http_ver_major + '0') << "." << (char)(req_.http_ver_minor + '0') << ' ' << method_name(req_.method) << " " << req_.url;
++            CROW_LOG_INFO << "Request: " << remote_ip_address_ << " " << this << " HTTP/" << (char)(req_.http_ver_major + '0') << "." << (char)(req_.http_ver_minor + '0') << ' ' << method_name(req_.method) << " " << req_.url;
+ 
+ 
+             need_to_call_after_handlers_ = false;
+@@ -651,6 +659,7 @@
+ 
+     private:
+         Adaptor adaptor_;
++        std::string remote_ip_address_;
+         Handler* handler_;
+ 
+         std::array<char, 4096> buffer_;

@@ -1,0 +1,467 @@
+#!/usr/bin/env bash
+# Plan0026 GAP-07/08/09/10. Owned two-target daemons; ports20200–20219.
+set -euo pipefail
+command -v python3 >/dev/null || { echo 'SKIP: python3 missing'; exit 77; }
+exec python3 -I - '@IMAGERD_BIN@' '@IMAGERADMIN_BIN@' '@JPEG_FIXTURE@' '@CMAKE_BINARY_DIR@' <<'PY'
+import concurrent.futures
+import hashlib
+import http.client
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import socket
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import traceback
+
+DAEMON, ADMIN, JPEG, BUILD = sys.argv[1:]
+for path in (DAEMON, ADMIN, JPEG):
+    assert Path(path).is_file(), 'required input missing: '+path
+WORK = Path(tempfile.mkdtemp(prefix='phto-auth-lifecycle-gaps-'))
+PASSWORD = 'LifecycleGapsPass123'
+SECRET = 'lifecycle-gaps-secret-at-least-32-bytes'
+TABLES = ('file', 'tag', 'file_tag', 'original_name', 'file_companion')
+checks = 0
+cases = []
+tokens = []
+started = time.monotonic()
+report = {'scenario_ids': ['GAP-07', 'GAP-08', 'GAP-09', 'GAP-10']}
+report_path = Path(BUILD)/'Testing'/'auth-lifecycle-gaps.json'
+check_build = Path(BUILD).is_dir()
+assert check_build, 'configured build directory missing'
+report_path.parent.mkdir(exist_ok=True)
+
+def check(condition, message):
+    global checks
+    checks += 1
+    assert condition, message
+
+def wait_for(predicate, label, timeout=8):
+    deadline = time.monotonic()+timeout
+    while time.monotonic() < deadline:
+        if predicate(): return
+        time.sleep(.01)
+    raise AssertionError('deadline: '+label)
+
+class Case:
+    def __init__(self, name, offset=0, trusted=True, window=5, ip_limit=100000, login_limit=1000):
+        self.name = name
+        self.path = WORK/name
+        self.path.mkdir()
+        self.port = 20200+offset
+        self.roots = [self.path/f'root{i}' for i in range(2)]
+        for root in self.roots: root.mkdir()
+        self.spool = self.path/'spool'
+        self.spool.mkdir()
+        self.cfg = self.path/'config.toml'
+        self.expected = {}
+        self.process = self.log = None
+        self.cfg.write_text(''.join(f'[[targets]]\nroot="{root}"\ndatabase="{self.path}/db{i}"\n' for i, root in enumerate(self.roots))+f'''[server]
+bind="127.0.0.1"
+port={self.port}
+threads=8
+max_upload_mb=16
+trusted_proxies={json.dumps(['127.0.0.1/32'] if trusted else [])}
+access_log=false
+drain_timeout_s=3
+[auth]
+database="{self.path}/auth.db"
+jwt_secret="{SECRET}"
+pbkdf2_iterations=1000
+token_ttl_seconds=3600
+max_login_failures={login_limit}
+max_ip_failures={ip_limit}
+lockout_seconds={window}
+''')
+        result = self.cli('add', 'root', 'Root', '--admin', '--password-stdin', password=True)
+        check(result.returncode == 0, name+': bootstrap admin')
+        cases.append(self)
+
+    def cli(self, *args, password=False):
+        return subprocess.run([ADMIN, str(self.cfg), 'user', *args],
+                              input=PASSWORD.encode() if password else None,
+                              capture_output=True, timeout=12)
+
+    def start(self):
+        self.log = open(self.path/'daemon.log', 'ab')
+        self.process = subprocess.Popen([DAEMON, str(self.cfg)], stdout=self.log, stderr=self.log,
+                                        env={**os.environ, 'TMPDIR': str(self.spool)})
+        def ready():
+            check(self.process.poll() is None, self.name+': daemon alive during readiness')
+            try: return self.request('GET', '/health', timeout=1)[0] == 200
+            except OSError: return False
+        wait_for(ready, self.name+' ready')
+        self.root = self.login('root')
+
+    def stop(self):
+        if self.process and self.process.poll() is None:
+            self.process.terminate()
+            check(self.process.wait(timeout=8) == 0, self.name+': clean drain')
+        if self.log:
+            self.log.close()
+            self.log = None
+
+    def request(self, method, path, body=None, token=None, headers=None, connection=None, timeout=8):
+        own = connection is None
+        c = connection or http.client.HTTPConnection('127.0.0.1', self.port, timeout=timeout)
+        h = dict(headers or {})
+        if token is not None: h['Authorization'] = 'Bearer '+token
+        if isinstance(body, dict):
+            body = json.dumps(body).encode()
+            h['Content-Type'] = 'application/json'
+        try:
+            c.request(method, path, body, h)
+            response = c.getresponse()
+            return response.status, dict(response.getheaders()), response.read()
+        finally:
+            if own: c.close()
+
+    def api(self, method, path, body=None, token=None, status=None):
+        code, headers, data = self.request(method, path, body, token)
+        if status is not None: check(code == status, f'{self.name}: {method} {path}: expected {status}, got {code}')
+        return json.loads(data) if data else None
+
+    def login(self, name, password=PASSWORD, headers=None):
+        code, _, data = self.request('POST', '/auth/login', {'login': name, 'password': password}, headers=headers)
+        check(code == 200, f'{self.name}: login {name}: {code}')
+        token = json.loads(data)['token']
+        tokens.append(token)
+        return token
+
+    def create(self, name, admin=False):
+        self.api('POST', '/users', {'login': name, 'fullName': name, 'password': PASSWORD, 'isAdmin': admin}, self.root, 201)
+        return self.login(name)
+
+    def auth_rows(self):
+        with sqlite3.connect(self.path/'auth.db') as db:
+            check(db.execute('PRAGMA integrity_check').fetchall() == [('ok',)], 'auth DB integrity')
+            return db.execute('SELECT * FROM user ORDER BY login').fetchall()
+
+    def oracle(self):
+        states = []
+        for i, root in enumerate(self.roots):
+            with sqlite3.connect(self.path/f'db{i}') as db:
+                check(db.execute('PRAGMA integrity_check').fetchall() == [('ok',)], 'media DB integrity')
+                check(not db.execute('PRAGMA foreign_key_check').fetchall(), 'media foreign keys')
+                rows = {t: sorted(db.execute('SELECT * FROM '+t).fetchall(), key=repr) for t in TABLES}
+                check({row[0] for row in rows['file']} == set(self.expected), 'independent exact media IDs')
+                states.append(rows)
+            stored = {p.relative_to(root).as_posix(): p.read_bytes() for p in root.rglob('*') if p.is_file()}
+            check(set(stored) == {ident[:2]+'/'+ident+'.jpg' for ident in self.expected}, 'no unexpected/partial stored file')
+            for ident, data in self.expected.items():
+                check(stored[ident[:2]+'/'+ident+'.jpg'] == data, 'acknowledged exact replica bytes')
+        check(states[0] == states[1], 'all five media tables agree')
+        return states[0]
+
+    def upload(self, data, token=None, filename='anchor.jpg'):
+        code, _, body = self.request('PUT', '/items', data, token or self.root, {'X-Filename': filename})
+        check(code == 201, f'{self.name}: successful upload: {code}')
+        ident = hashlib.sha256(data).hexdigest()
+        check(json.loads(body)['id'] == ident, 'acknowledged upload hash')
+        self.expected[ident] = data
+        return ident
+
+    def held(self, body, token):
+        s = socket.create_connection(('127.0.0.1', self.port), timeout=8)
+        s.sendall((f'PUT /items HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n'
+                   f'X-Filename: held.jpg\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n').encode()+body[:1])
+        wait_for(lambda: bool(list(self.spool.iterdir())), 'receive spool proves upload admission')
+        return s
+
+    def finish(self, s, body):
+        try:
+            s.sendall(body[1:])
+            response = http.client.HTTPResponse(s)
+            response.begin()
+            result = response.status, response.read()
+        finally: s.close()
+        wait_for(lambda: not list(self.spool.iterdir()), 'upload spool cleanup')
+        return result
+
+def image(label):
+    raw = Path(JPEG).read_bytes()
+    value = label.encode()
+    return raw[:2]+b'\xff\xfe'+(len(value)+2).to_bytes(2, 'big')+value+raw[2:]
+
+def auth_backend_failures():
+    c = Case('auth-backend', 0)
+    c.start()
+    anchor = image('auth-backend-anchor')
+    c.upload(anchor)
+    c.create('target')
+    baseline = c.oracle()
+    before = c.auth_rows()
+    held_body = image('held-before-auth-failure')
+    held = c.held(held_body, c.root)
+    with sqlite3.connect(c.path/'auth.db') as db:
+        db.execute('ALTER TABLE user RENAME TO unavailable_user')
+    try:
+        with sqlite3.connect(c.path/'auth.db') as db:
+            check(db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='user'").fetchall() == [],
+                  'fault evidence: live auth lookup table absent')
+        for method, path, body in [('GET', '/auth/me', None), ('GET', '/users', None),
+                                   ('PATCH', '/users/target', {'isAdmin': True}),
+                                   ('GET', '/items', None)]:
+            code, headers, data = c.request(method, path, body, c.root, timeout=2)
+            check(code == 500, f'auth backend failure is generic500 at middleware: {method} {path}: {code}')
+            check(json.loads(data)['error'] == {'code': 'Internal', 'message': 'internal error'}, 'generic backend error envelope')
+            check(headers.get('X-Content-Type-Options') == 'nosniff', 'middleware backend error retains hardening')
+            check(headers.get('X-Request-Id'), 'middleware backend error retains request ID')
+        # No body is sent: the header filter must reject the unavailable backend before creating a spool.
+        s = socket.create_connection(('127.0.0.1', c.port), timeout=2)
+        try:
+            s.sendall((f'PUT /items HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {c.root}\r\n'
+                       'Content-Length: 9437184\r\nX-Filename: blocked.jpg\r\nConnection: close\r\n\r\n').encode())
+            response = http.client.HTTPResponse(s)
+            response.begin()
+            check(response.status == 500, 'header admission lookup failure returns500 without waiting for body')
+            check(json.loads(response.read())['error']['message'] == 'internal error', 'header failure generic envelope')
+        finally: s.close()
+        code, data = c.finish(held, held_body)
+        held = None
+        check(code == 500 and json.loads(data)['error']['code'] == 'Internal', 'auth lookup fails closed after received body')
+        check(c.process.poll() is None, 'auth failures never kill daemon')
+        check(c.request('GET', '/health')[0] == 200, 'anonymous health remains alive with unavailable auth store')
+        check(c.oracle() == baseline, 'lookup failures leave exact media baseline')
+    finally:
+        if held: held.close()
+        with sqlite3.connect(c.path/'auth.db') as db:
+            db.execute('ALTER TABLE unavailable_user RENAME TO user')
+    check(c.auth_rows() == before, 'lookup failures never mutate account rows')
+    check(c.request('GET', '/auth/me', token=c.root)[0] == 200, 'restored auth table recovers current token')
+    # WAL allows authentication reads; the actual BEGIN IMMEDIATE must hit the real busy timeout.
+    with sqlite3.connect(c.path/'auth.db') as lock:
+        lock.execute('BEGIN IMMEDIATE')
+        start = time.monotonic()
+        code, _, data = c.request('PATCH', '/users/target', {'fullName': 'must-not-stick'}, c.root, timeout=9)
+        elapsed = time.monotonic()-start
+        check(code == 500, 'auth writer timeout is generic500')
+        check(elapsed >= 4.5, f'actual 5second SQLite busy timeout reached: {elapsed:.3f}s')
+        check(json.loads(data)['error']['message'] == 'internal error', 'writer timeout hides DB details')
+        lock.rollback()
+    check(c.auth_rows() == before, 'writer timeout preserves complete account rows')
+    c.api('PATCH', '/users/target', {'fullName': 'recovered'}, c.root, 204)
+    check(c.api('GET', '/users/target', token=c.root, status=200)['fullName'] == 'recovered', 'healthy account mutation after lock release')
+    c.oracle()
+    c.stop()
+    check('Worker Crash' not in (c.path/'daemon.log').read_text(), 'no uncaught authentication error abandons a network worker')
+    report['backend_lookup_failure_and_busy_timeout'] = 'passed'
+    print('PASS GAP-09: evidenced lookup failure before headers/handler admission, real writer timeout, exact recovery', flush=True)
+
+def username_reuse():
+    c = Case('username-reuse', 1)
+    c.start()
+    c.upload(image('reuse-anchor'))
+    observations = []
+    for transport in ('API', 'CLI'):
+        for was_admin, new_admin in ((False, True), (True, False)):
+            name = 'reuse_'+transport.lower()+('_up' if new_admin else '_down')
+            old = c.create(name, was_admin)
+            connection = http.client.HTTPConnection('127.0.0.1', c.port, timeout=8)
+            check(c.request('GET', '/auth/me', token=old, connection=connection)[0] == 200, 'old token initially valid on real keepalive')
+            if transport == 'API': c.api('DELETE', '/users/'+name, token=c.root, status=204)
+            else: check(c.cli('del', name).returncode == 0, 'CLI deletion succeeds')
+            check(c.request('GET', '/auth/me', token=old, connection=connection)[0] == 401, 'deleted login denied on same connection')
+            check(c.request('GET', '/users', token=old)[0] == 401, 'deleted admin/regular token has no privilege')
+            if transport == 'API':
+                c.api('POST', '/users', {'login': name, 'fullName': 'Recreated '+name,
+                                        'password': 'RecreatedPass123', 'isAdmin': new_admin}, c.root, 201)
+            else:
+                args = ['add', name, 'Recreated '+name, '--password-stdin']+(['--admin'] if new_admin else [])
+                check(c.cli(*args, password=True).returncode == 0, 'CLI recreation succeeds')
+                c.api('PATCH', '/users/'+name, {'password': 'RecreatedPass123'}, c.root, 204)
+            fresh = c.login(name, 'RecreatedPass123')
+            check(c.request('GET', '/auth/me', token=fresh)[0] == 200, 'new account credentials work')
+            old_status, _, old_data = c.request('GET', '/auth/me', token=old, connection=connection)
+            connection.close()
+            check(old_status in (200, 401), 'characterize account-instance policy without demanding old-token revival')
+            if old_status == 200:
+                claims = json.loads(old_data)
+                check(claims['isAdmin'] == new_admin and claims['fullName'] == 'Recreated '+name, 'revived token observes current DB role/name')
+            privileged = c.request('GET', '/users', token=old)[0]
+            check(privileged == (200 if new_admin else 403) if old_status == 200 else privileged == 401,
+                  'old token never retains obsolete admin claims after recreation')
+            # Delete/recreate between observed header admission and final body receipt.
+            body = image(name+'-held')
+            held = c.held(body, fresh)
+            c.api('DELETE', '/users/'+name, token=c.root, status=204)
+            c.api('POST', '/users', {'login': name, 'fullName': 'Third '+name, 'password': PASSWORD, 'isAdmin': False}, c.root, 201)
+            code, data = c.finish(held, body)
+            check(code in (201, 401), 'held request account-instance policy is explicit')
+            if code == 201:
+                ident = hashlib.sha256(body).hexdigest()
+                check(json.loads(data)['id'] == ident, 'revived held upload has exact acknowledged identity')
+                c.expected[ident] = body
+            observations.append({'transport': transport, 'old_admin': was_admin, 'new_admin': new_admin,
+                                 'old_token_status': old_status, 'privileged_status': privileged, 'held_upload_status': code})
+            c.oracle()
+    c.stop()
+    report['username_reuse'] = observations
+    print('CHARACTERIZATION GAP-07: '+json.dumps(observations, sort_keys=True), flush=True)
+    print('FINDING GAP-07 if old_token_status=200: account deletion does not permanently revoke tokens when login is recreated; account-instance policy requires a design decision.', flush=True)
+
+def enabled_admins(c):
+    with sqlite3.connect(c.path/'auth.db') as db:
+        return {r[0] for r in db.execute('SELECT login FROM user WHERE enabled=1 AND is_admin=1')}
+
+def enable_promote_races():
+    c = Case('enable-promote-races', 2)
+    c.start()
+    c.upload(image('admin-race-anchor'))
+    round_number = 0
+    for activate in ('enable', 'promote'):
+        for drop in ('disable', 'demote', 'delete'):
+            for transport in ('API/API', 'API/CLI', 'CLI/API'):
+                round_number += 1
+                a, b = f'a{round_number}', f'b{round_number}'
+                ta = c.create(a, True)
+                tb = c.create(b, activate == 'enable')
+                if activate == 'enable': c.api('PATCH', '/users/'+b, {'enabled': False}, c.root, 204)
+                c.api('PATCH', '/users/root', {'isAdmin': False}, c.root, 204)
+                check(enabled_admins(c) == {a}, 'race starts with precisely one enabled admin')
+                barrier = threading.Barrier(2)
+                def activating():
+                    barrier.wait(timeout=5)
+                    if transport == 'API/CLI':
+                        result = c.cli(activate, b)
+                        check(result.returncode == 0, 'CLI enables/promotes spare admin')
+                        return 204
+                    return c.request('PATCH', '/users/'+b,
+                                     {'enabled': True} if activate == 'enable' else {'isAdmin': True}, ta)[0]
+                def dropping():
+                    barrier.wait(timeout=5)
+                    if transport == 'CLI/API':
+                        result = c.cli('del' if drop == 'delete' else drop, a)
+                        check(result.returncode in (0, 2), 'CLI destructive last-admin command returns guarded result')
+                        return 204 if result.returncode == 0 else 409
+                    if drop == 'delete': return c.request('DELETE', '/users/'+a, token=ta)[0]
+                    return c.request('PATCH', '/users/'+a,
+                                     {'enabled': False} if drop == 'disable' else {'isAdmin': False}, ta)[0]
+                with concurrent.futures.ThreadPoolExecutor(2) as pool:
+                    f1, f2 = pool.submit(activating), pool.submit(dropping)
+                    activated, dropped = f1.result(), f2.result()
+                check(activated == 204, f'{activate}/{drop}/{transport}: activation always legal: {activated}')
+                check(dropped in (204, 409), f'{activate}/{drop}/{transport}: destructive result: {dropped}')
+                survivors = enabled_admins(c)
+                check(survivors == ({b} if dropped == 204 else {a, b}), 'complete final state matches one legal serial mutation order')
+                check(c.request('GET', '/users', token=tb)[0] == 200, 'old spare token observes live enable/promotion')
+                expected_status = 401 if drop in ('disable', 'delete') else 403
+                check(c.request('GET', '/users', token=ta)[0] == (expected_status if dropped == 204 else 200), 'live old admin session observes winner')
+                c.api('PATCH', '/users/root', {'isAdmin': True}, tb, 204)
+                for name in (a, b):
+                    if c.request('GET', '/users/'+name, token=c.root)[0] == 200:
+                        c.api('DELETE', '/users/'+name, token=c.root, status=204)
+                check(enabled_admins(c) == {'root'}, 'race cleanup restores exact enabled-admin baseline')
+                c.oracle()
+    c.stop()
+    report['enable_promote_race_schedules'] = round_number
+    print(f'PASS GAP-08: {round_number} enable/promote versus disable/delete/demote API/API, API/CLI, CLI/API schedules with serial-order oracle', flush=True)
+
+def rss(pid):
+    status = Path(f'/proc/{pid}/status')
+    if not status.exists(): return None
+    for line in status.read_text().splitlines():
+        if line.startswith('VmRSS:'): return int(line.split()[1])*1024
+    return None
+
+def throttle_cardinality():
+    window = 30
+    c = Case('throttle-cardinality', 3, window=window, ip_limit=100000, login_limit=2)
+    c.start()
+    before = c.auth_rows()
+    media = c.oracle()
+    initial_rss = rss(c.process.pid)
+    count = 4352
+    def batch(offset):
+        # Fresh local connections avoid persistent-response delayed-ACK latency.
+        for n in range(offset, count, 8):
+            ip = f'198.18.{n//254}.{n%254+1}'
+            code, _, _ = c.request('POST', '/auth/login', {'login': f'missing_{n}', 'password': PASSWORD},
+                                   headers={'X-Forwarded-For': ip})
+            check(code == 401, 'distinct absent credentials counted without hitting unrelated IP lockout')
+    start = time.monotonic()
+    with concurrent.futures.ThreadPoolExecutor(8) as pool: list(pool.map(batch, range(8)))
+    elapsed = time.monotonic()-start
+    check(elapsed < window, f'phase evidence: all4352 keys created within one unexpired window ({elapsed:.3f}s < {window}s)')
+    populated_rss = rss(c.process.pid)
+    # Threshold-crossing request count is evidenced. Entry count/reclamation is private;
+    # allocator RSS is a characterization, not proof of map size or a memory leak.
+    ip = '198.18.99.1'
+    for expected_status in (401, 401, 429):
+        code, _, _ = c.request('POST', '/auth/login', {'login': 'threshold_key', 'password': PASSWORD}, headers={'X-Forwarded-For': ip})
+        check(code == expected_status, 'configured per-login threshold after high cardinality')
+    expired_at = time.monotonic()+window+.1
+    while time.monotonic() < expired_at: time.sleep(min(.1, expired_at-time.monotonic()))
+    code, _, _ = c.request('POST', '/auth/login', {'login': 'threshold_key', 'password': PASSWORD}, headers={'X-Forwarded-For': ip})
+    check(code == 401, 'expired lockout returns to credential failure')
+    # A new record triggers pruneLocked once a sufficiently large live map remains.
+    code, _, _ = c.request('POST', '/auth/login', {'login': 'after_expiry', 'password': PASSWORD}, headers={'X-Forwarded-For': '198.18.99.2'})
+    check(code == 401, 'new failure after expiry recovers normally')
+    reclaimed_rss = rss(c.process.pid)
+    barrier = threading.Barrier(4)
+    def near_threshold(n):
+        barrier.wait(timeout=5)
+        correct = n % 2 == 0
+        code, _, _ = c.request('POST', '/auth/login', {'login': 'root', 'password': PASSWORD if correct else 'WrongLifecyclePass123'},
+                               headers={'X-Forwarded-For': '198.18.99.3'})
+        check(code in ((200, 429) if correct else (401, 429)), 'concurrent near-threshold login never authenticates incorrect credentials')
+        return {'correct': correct, 'status': code}
+    with concurrent.futures.ThreadPoolExecutor(4) as pool: threshold_race = list(pool.map(near_threshold, range(4)))
+    check(c.auth_rows() == before, 'rotating unknown login/IP attempts never mutate auth DB')
+    check(c.oracle() == media, 'cardinality experiment leaves exact media baseline')
+    c.stop()
+    # A separate untrusted configuration ensures XFF rotation cannot bypass the real peer counter.
+    u = Case('throttle-untrusted', 4, trusted=False, window=5, ip_limit=3, login_limit=2)
+    u.start()
+    for n in range(3):
+        code, _, _ = u.request('POST', '/auth/login', {'login': f'rotating_{n}', 'password': PASSWORD}, headers={'X-Forwarded-For': f'203.0.113.{n+1}'})
+        check(code == 401, 'initial rotating guesses counted against actual peer')
+    code, headers, _ = u.request('POST', '/auth/login', {'login': 'root', 'password': PASSWORD}, headers={'X-Forwarded-For': '203.0.113.200'})
+    check(code == 429 and headers.get('Retry-After') == '5', 'untrusted spoofed XFF cannot bypass per-IP lockout even with correct password')
+    u.stop()
+    print('PASS GAP-10: 4352 distinct login/IP failures, expiry recovery and untrusted-XFF rotating-login guard', flush=True)
+    report['throttle_cardinality'] = {'requests': count, 'batch_seconds': elapsed, 'lockout_window_seconds': window,
+          'rss_before': initial_rss, 'rss_populated': populated_rss, 'rss_after_expiry': reclaimed_rss,
+          'all_initial_entries_within_one_window': elapsed < window,
+          'near_threshold_correct_incorrect_race': threshold_race,
+          'limit': 'No hard active-entry memory cap or internal map-size/reclamation guarantee is claimed.'}
+    print('CHARACTERIZATION GAP-10: '+json.dumps(report['throttle_cardinality'], sort_keys=True), flush=True)
+
+def interrupted(signum, frame): raise SystemExit(128+signum)
+signal.signal(signal.SIGTERM, interrupted)
+signal.signal(signal.SIGINT, interrupted)
+success = False
+try:
+    auth_backend_failures()
+    username_reuse()
+    enable_promote_races()
+    throttle_cardinality()
+    success = True
+    print(f'Results: {checks} auth lifecycle gap assertions passed; complete report: {report_path}', flush=True)
+except BaseException:
+    traceback.print_exc()
+    print('Failure artifacts retained: '+str(WORK), file=sys.stderr)
+    for c in cases:
+        if c.log: c.log.flush()
+        logfile = c.path/'daemon.log'
+        if logfile.exists():
+            text = logfile.read_text(errors='replace')[-8000:]
+            for value in [SECRET, PASSWORD, 'RecreatedPass123', *tokens]: text = text.replace(value, '<redacted>')
+            print(c.name+' log:\n'+text, file=sys.stderr)
+    raise
+finally:
+    for c in cases:
+        if c.process and c.process.poll() is None:
+            c.process.kill()
+            c.process.wait(timeout=5)
+        if c.log: c.log.close()
+    report.update({'assertions': checks, 'success': success, 'duration_seconds': time.monotonic()-started})
+    report_path.write_text(json.dumps(report, indent=2, sort_keys=True)+'\n')
+    if success: shutil.rmtree(WORK)
+PY

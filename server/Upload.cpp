@@ -199,9 +199,14 @@ void installRequestPolicy(
     if (uploadRoute) {
       // Only an authenticated caller may stream a large body to disk; anyone else gets the small JSON cap
       // (and the handler's own 401).
-      if (const auto claims = mw.authenticate(req)) {
-        spooled = true;
-        login = claims->login;
+      try {
+        if (const auto claims = mw.authenticate(req)) {
+          spooled = true;
+          login = claims->login;
+        }
+      } catch (const auth::AuthException&) {
+        CROW_LOG_ERROR << "upload authentication backend unavailable";
+        return reject(sinks, req, res, internalError(), "");
       }
     }
     const uint64_t limit = spooled ? uploadLimit : JSON_BODY_LIMIT;

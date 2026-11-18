@@ -43,8 +43,14 @@ Cross-cutting test structure, build/run commands, and conventions live in
 journeys, reused coverage, integrity fixes, measured local results and deferred matrices.
 Run `python3 tools/run-e2e.py --lane regression` from the project root; the runner
 rejects an empty selection or skipped required tests. `smoke`, `extended` and `fault`
-selections are also available. These are local selections; hosted CI is not configured.
+selections are also available. A manual provisioned Linux workflow is described
+in the follow-up record below; remote execution remains unverified.
 
 [Follow-up E2E coverage](e2e-followup.md) records the additional capacity, mutable-input,
 sidecar-failure, admission, canceled-transfer, media/large-file, nginx and runner checks
 from plan0025, including open recovery findings and external execution limits.
+
+[Next E2E plan](../plan/0026.E2E_RECOVERY_AND_GAPS.md) audits the 69-test baseline
+and defines 27 scenario families, distinguishing known failures that need repair
+gates from untested combinations. [Implementation results](e2e-next.md) record
+the new checks, reproduced fixes, scale/soak evidence and remaining limitations.

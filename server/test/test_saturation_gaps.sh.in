@@ -1,0 +1,303 @@
+#!/usr/bin/env bash
+# Plan0026 GAP-15/16: saturation and evidenced blocked ingest. Ports20240-20259.
+set -euo pipefail
+for tool in python3 openssl; do command -v "$tool" >/dev/null || { echo "SKIP: $tool missing"; exit 77; }; done
+exec python3 -I - '@IMAGERD_BIN@' '@IMAGERADMIN_BIN@' '@JPEG_FIXTURE@' '@BLOCK_WRITE_LIB@' '@CMAKE_BINARY_DIR@/Testing/saturation-gaps.json' <<'PY'
+import concurrent.futures
+import hashlib
+import http.client
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import socket
+import sqlite3
+import ssl
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+
+daemon,admin,jpeg,block_lib,report_name=sys.argv[1:]
+if not Path('/proc/self/status').is_file():print('SKIP: Linux /proc required');sys.exit(77)
+assert Path(block_lib).is_file(),'required exact-path barrier library missing'
+work=Path(tempfile.mkdtemp(prefix='phto-saturation-'))
+process=log=None
+port=20240
+tls_context=None
+token=None
+checks=0
+expected={}
+measurements=[]
+characterizations=[]
+passed=False
+secret='saturation-gaps-secret-at-least32bytes'
+password='SaturationPassword123'
+
+def check(ok,label):
+    global checks
+    checks+=1
+    assert ok,label
+
+def wait_for(predicate,label,timeout=8):
+    deadline=time.monotonic()+timeout
+    while time.monotonic()<deadline:
+        if predicate():return
+        time.sleep(.01)
+    raise AssertionError('deadline: '+label)
+
+def req(method,path,body=None,headers=None,timeout=12):
+    c=(http.client.HTTPSConnection('localhost',port,context=tls_context,timeout=timeout) if tls_context else
+       http.client.HTTPConnection('127.0.0.1',port,timeout=timeout))
+    h=dict(headers or {})
+    if token:h['Authorization']='Bearer '+token
+    if isinstance(body,dict):body=json.dumps(body).encode();h['Content-Type']='application/json'
+    try:
+        c.request(method,path,body,h);r=c.getresponse();return r.status,r.read()
+    finally:c.close()
+
+def client(tls=True):
+    s=socket.create_connection(('127.0.0.1',port),timeout=2)
+    if tls and tls_context:s=tls_context.wrap_socket(s,server_hostname='localhost')
+    s.settimeout(2);return s
+
+def reset(s):
+    try:s.setsockopt(socket.SOL_SOCKET,socket.SO_LINGER,struct.pack('ii',1,0))
+    except OSError:pass
+    s.close()
+
+def resources():
+    result={}
+    for line in Path(f'/proc/{process.pid}/status').read_text().splitlines():
+        if line.startswith(('VmRSS:','VmHWM:','Threads:')):result[line.split(':')[0]]=int(line.split()[1])
+    result['fds']=len(list(Path(f'/proc/{process.pid}/fd').iterdir()))
+    return result
+
+def settle(baseline):
+    wait_for(lambda:not list((work/'spool').iterdir()) and resources()['fds']<=baseline['fds']+4,'owned socket/spool settling',12)
+    now=resources()
+    check(now['Threads']<=baseline['Threads']+2,'thread count returns to bounded baseline')
+    check(now['VmRSS']<=baseline['VmRSS']+160*1024,'RSS remains within warm baseline+160MiB')
+    check(req('GET','/health')[0]==200,'healthy request recovers after releasing blocked clients')
+    check('Worker Crash' not in (work/('tls.log' if tls_context else 'http.log')).read_text(errors='replace'),
+          'canceled/queued requests do not throw out of a Crow worker')
+    return now
+
+def oracle():
+    states=[]
+    for i in range(2):
+        with sqlite3.connect(work/f'db{i}') as db:
+            check(db.execute('PRAGMA integrity_check').fetchall()==[('ok',)],'saturation SQLite integrity')
+            check(not db.execute('PRAGMA foreign_key_check').fetchall(),'saturation foreign keys')
+            states.append({t:sorted(db.execute('SELECT * FROM '+t).fetchall(),key=repr) for t in ('file','tag','file_tag','original_name','file_companion')})
+            check({r[0] for r in states[-1]['file']}==set(expected),'saturation exact independent expected IDs')
+        actual={p.stem:p.read_bytes() for p in (work/f'root{i}').rglob('*') if p.is_file()}
+        check(actual==expected,'saturation exact bytes without partial/stray files')
+    check(states[0]==states[1],'saturation five-table replica parity')
+
+def sized(label,size=9*1024*1024):
+    data=Path(jpeg).read_bytes();value=label.encode();segments=[b'\xff\xfe'+(len(value)+2).to_bytes(2,'big')+value]
+    remaining=size-len(data)-len(segments[0])
+    while remaining:
+        n=min(65537,remaining)
+        if remaining-n in (1,2,3):n-=4
+        segments.append(b'\xff\xfe'+(n-2).to_bytes(2,'big')+b'q'*(n-4));remaining-=n
+    return data[:2]+b''.join(segments)+data[2:]
+
+def upload(data,name):return req('PUT','/items',data,{'X-Filename':name+'.jpg'})
+
+def start(tls=False):
+    global process,log,tls_context,port,token
+    port=20241 if tls else 20240
+    tls_context=ssl.create_default_context(cafile=str(work/'cert.pem')) if tls else None
+    config=''.join(f'[[targets]]\nroot="{work}/root{i}"\ndatabase="{work}/db{i}"\n' for i in range(2))
+    config+=f'''[server]
+bind="127.0.0.1"
+port={port}
+threads=4
+max_upload_mb=16
+drain_timeout_s=3
+access_log=false
+'''
+    if tls:config+=f'tls=true\ntls_cert="{work}/cert.pem"\ntls_key="{work}/key.pem"\n'
+    config+=f'[auth]\ndatabase="{work}/auth.db"\njwt_secret="{secret}"\npbkdf2_iterations=1000\n'
+    (work/'config.toml').write_text(config)
+    if not (work/'auth.db').exists():
+        result=subprocess.run([admin,str(work/'config.toml'),'user','add','root','Root','--admin','--password-stdin'],input=password.encode(),capture_output=True,timeout=10)
+        check(result.returncode==0,'saturation bootstrap')
+    log=open(work/('tls.log' if tls else 'http.log'),'ab')
+    env={**os.environ,'TMPDIR':str(work/'spool'),'LD_PRELOAD':block_lib,
+         'PHTO_BLOCK_PREFIX':str(work/'root1'),'PHTO_BLOCK_ARM':str(work/'arm'),
+         'PHTO_BLOCK_RELEASE':str(work/'release'),'PHTO_BLOCK_EVENT':str(work/'event'),
+         'PHTO_BLOCK_OP':'write','PHTO_BLOCK_AFTER':str(4*1024*1024)}
+    process=subprocess.Popen([daemon,str(work/'config.toml')],stdout=log,stderr=log,env=env)
+    def ready():
+        check(process.poll() is None,'saturation daemon alive at readiness')
+        try:return req('GET','/health')[0]==200
+        except OSError:return False
+    wait_for(ready,'saturation startup')
+    status,body=req('POST','/auth/login',{'login':'root','password':password})
+    check(status==200,'saturation login');token=json.loads(body)['token']
+
+def stop():
+    global process,log
+    process.terminate();check(process.wait(timeout=8)==0,'saturation owned daemon clean shutdown')
+    process=None;log.close();log=None
+
+def measurement(label,sockets):
+    began=time.monotonic()
+    try:status=req('GET','/health',timeout=.6)[0]
+    except OSError as error:status=type(error).__name__
+    state=resources()
+    # These are occupancy observations, not an assertion that every open socket
+    # consumes a worker. In particular slow headers/handshakes can be asynchronous.
+    measurement={'case':label,'configured_workers':4,'clients':len(sockets),'health_result':status,'health_seconds':round(time.monotonic()-began,4),**state}
+    measurements.append(measurement)
+    print('MEASURE',json.dumps(measurement),flush=True)
+    check(process.poll() is None,'daemon survives saturation measurement')
+
+def saturation_case(kind,count,baseline,ident):
+    sockets=[];responses=[];admitted=0
+    try:
+        for _ in range(count):
+            s=client(tls=kind!='handshake');sockets.append(s)
+            if kind=='headers':s.sendall(b'GET /health HTTP/1.1\r\nHost: localhost\r\nX-Pending: incomplete')
+            elif kind=='bodies':s.sendall((f'PUT /items HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nX-Filename: stalled.jpg\r\nContent-Length: 9437184\r\n\r\n').encode()+b'x'*65536)
+            elif kind=='readers':
+                s.setsockopt(socket.SOL_SOCKET,socket.SO_RCVBUF,4096)
+                s.sendall((f'GET /items/{ident}/content HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n\r\n').encode())
+            else:s.sendall(b'\x16\x03\x03')
+        if kind=='bodies':wait_for(lambda:len(list((work/'spool').iterdir()))>=count,'all slow-body spools observed')
+        if kind=='readers':
+            for s in sockets:
+                s.settimeout(.15)
+                try:
+                    r=http.client.HTTPResponse(s);responses.append(r);r.begin()
+                    check(r.status==200,'slow reader admitted successful content response');admitted+=1
+                except TimeoutError:pass
+            print(f'MEASURE unread-response headers admitted={admitted}/{count}',flush=True)
+        measurement(kind+'-'+str(count),sockets)
+    finally:
+        for s in sockets:reset(s)
+        for r in responses:r.close()
+    settle(baseline);oracle()
+
+def db_contains(index,ident):
+    with sqlite3.connect(work/f'db{index}') as db:return bool(db.execute('SELECT 1 FROM file WHERE id=?',(ident,)).fetchone())
+
+def mixed_network(baseline,ident):
+    sockets=[]
+    try:
+        for kind in ('headers','bodies','readers'):
+            for _ in range(2):
+                s=client();sockets.append(s)
+                if kind=='headers':s.sendall(b'GET /health HTTP/1.1\r\nHost: localhost\r\nX-Pending: mixed')
+                elif kind=='bodies':s.sendall((f'PUT /items HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nX-Filename: mixed-stalled.jpg\r\nContent-Length: 9437184\r\n\r\n').encode()+b'x'*65536)
+                else:
+                    s.setsockopt(socket.SOL_SOCKET,socket.SO_RCVBUF,4096)
+                    s.sendall((f'GET /items/{ident}/content HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n\r\n').encode())
+        wait_for(lambda:len(list((work/'spool').iterdir()))>=2,'mixed network receiving bodies observed')
+        measurement('mixed-network-'+('tls' if tls_context else 'http'),sockets)
+    finally:
+        for s in sockets:reset(s)
+    settle(baseline);oracle()
+
+def pipeline_db(baseline):
+    payloads=[sized('db-pipeline-'+str(n),20000 if n%2 else 9*1024*1024) for n in range(4)]
+    lock=sqlite3.connect(work/'db1');lock.execute('BEGIN IMMEDIATE')
+    pool=concurrent.futures.ThreadPoolExecutor(max_workers=3);futures=[];canceled=None
+    try:
+        first=pool.submit(upload,payloads[0],'db-first');futures.append(first)
+        first_id=hashlib.sha256(payloads[0]).hexdigest()
+        wait_for(lambda:db_contains(0,first_id),'first replica commit while second write-locked',2)
+        check(not db_contains(1,first_id),'held target not committed at pipeline barrier')
+        for n in (1,2):futures.append(pool.submit(upload,payloads[n],'db-queued-'+str(n)))
+        canceled=client();data=payloads[3]
+        canceled.sendall((f'PUT /items HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nX-Filename: canceled-queued.jpg\r\nContent-Length: {len(data)}\r\n\r\n').encode()+data)
+        # Crow includes the accepting context in its configured concurrency;
+        # connections also share worker queues. Prove overlapping receipt, but
+        # do not assume every submitted socket has reached the header filter.
+        wait_for(lambda:len(list((work/'spool').iterdir()))>=2,'overlapping queued request spools',2)
+        print('MEASURE blocked-db observed_spools='+str(len(list((work/'spool').iterdir()))),flush=True)
+        measurement('blocked-db-pipeline',futures+[canceled]);reset(canceled);canceled=None
+    finally:
+        if canceled:reset(canceled)
+        lock.rollback();lock.close()
+    try:
+        for n,future in enumerate(futures):
+            status,body=future.result(timeout=12);ident=hashlib.sha256(payloads[n]).hexdigest()
+            check(status==201 and json.loads(body)['id']==ident,'blocked DB accepted request eventually acknowledges exact item')
+            expected[ident]=payloads[n]
+    finally:pool.shutdown(wait=True)
+    # Disconnect after the full body is an unknown client outcome, not rollback.
+    wait_for(lambda:not list((work/'spool').iterdir()),'canceled queued handler finishes')
+    ident=hashlib.sha256(payloads[3]).hexdigest()
+    present=[db_contains(i,ident) for i in range(2)]
+    check(present[0]==present[1],'unknown canceled request agrees across replicas')
+    if present[0]:expected[ident]=payloads[3]
+    print('CHARACTERIZATION GAP-16 canceled queued full-body request committed='+str(present[0]),flush=True)
+    characterizations.append({'case':'canceled_queued_full_body','committed':present[0]})
+    settle(baseline);oracle()
+
+def pipeline_storage(baseline):
+    data=sized('storage-pipeline');ident=hashlib.sha256(data).hexdigest()
+    (work/'arm').touch()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        first=pool.submit(upload,data,'storage-blocked')
+        try:
+            wait_for(lambda:(work/'event').exists(),'actual target write pause')
+            check((work/'event').read_text().startswith('write '+str(work/'root1')+'/'),'exact target write event')
+            partial=work/'root1'/ident[:2]/(ident+'.jpg')
+            check(partial.stat().st_size>=4*1024*1024 and partial.stat().st_size<len(data),'streamed target paused after real prefix')
+            check(not db_contains(0,ident) and not db_contains(1,ident),'no metadata acknowledgement before storage completes')
+            queued_data=sized('storage-queued',20000)
+            queued=pool.submit(upload,queued_data,'storage-queued')
+            wait_for(lambda:len(list((work/'spool').iterdir()))>=2,'queued upload behind blocked storage')
+            measurement('blocked-storage-pipeline',[first,queued])
+        finally:(work/'release').touch()
+        for future,payload in ((first,data),(queued,queued_data)):
+            status,body=future.result(timeout=12);identity=hashlib.sha256(payload).hexdigest()
+            check(status==201 and json.loads(body)['id']==identity,'blocked storage releases to exact successful identity')
+            expected[identity]=payload
+    settle(baseline);oracle()
+
+def interrupted(signum,frame):raise SystemExit(128+signum)
+signal.signal(signal.SIGTERM,interrupted);signal.signal(signal.SIGINT,interrupted)
+try:
+    for name in ('root0','root1','spool'):(work/name).mkdir()
+    subprocess.run(['openssl','req','-x509','-newkey','rsa:2048','-nodes','-days','1','-subj','/CN=localhost','-addext','subjectAltName=DNS:localhost','-keyout',str(work/'key.pem'),'-out',str(work/'cert.pem')],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,check=True,timeout=15)
+    start()
+    seed=sized('saturation-seed');ident=hashlib.sha256(seed).hexdigest()
+    status,body=upload(seed,'seed');check(status==201 and json.loads(body)['id']==ident,'saturation valid large seed')
+    expected[ident]=seed
+    check(req('GET',f'/items/{ident}/content')[1]==seed,'warm content byte verification')
+    baseline=resources()
+    for kind in ('headers','bodies','readers'):
+        for count in (2,4,8):saturation_case(kind,count,baseline,ident)
+    mixed_network(baseline,ident)
+    pipeline_db(baseline);pipeline_storage(baseline);stop()
+    start(True);baseline=resources()
+    for count in (2,4,8):saturation_case('handshake',count,baseline,ident)
+    mixed_network(baseline,ident)
+    check(req('GET',f'/items/{ident}/content')[1]==seed,'verified TLS content exact after partial handshakes')
+    stop();passed=True
+    print(f'Results: {checks} saturation/pipeline assertions; measured latency without inventing admission guarantees',flush=True)
+except BaseException:
+    if log:log.flush()
+    for name in ('http.log','tls.log'):
+        if (work/name).exists():
+            text=(work/name).read_text(errors='replace')
+            for value in (secret,password,token):
+                if value:text=text.replace(value,'<redacted>')
+            print(name+':\n'+text[-7000:])
+    raise
+finally:
+    report=Path(report_name);report.parent.mkdir(parents=True,exist_ok=True)
+    report.write_text(json.dumps({'passed':passed,'checks':checks,'measurements':measurements,'characterizations':characterizations},indent=2)+'\n')
+    (work/'release').touch()
+    if process and process.poll() is None:process.kill();process.wait(timeout=5)
+    if log:log.close()
+    shutil.rmtree(work)
+PY

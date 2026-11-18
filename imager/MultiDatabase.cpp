@@ -125,24 +125,50 @@ void MultiDatabase::addFile(const std::string& id, const std::string& name, uint
 }
 
 void MultiDatabase::deleteFile(const std::string& id) {
-  // Capture state before any deletion for rollback.
-  auto file = m_dbs[0]->getFile(id);
-  if (!file) {
-    throw db::DatabaseException(db::DatabaseErrorCode::NotFound, "File not found: " + id);
+  // Deletion cascades beyond file/tags. Preserve each replica's pairing keys
+  // and ownership, including children whose parent FK becomes NULL.
+  struct Snapshot {
+    db::File file;
+    std::vector<std::string> tags;
+    std::vector<std::pair<std::string, std::string>> names;
+    std::optional<db::Database::CompanionInfo> companion;
+    std::vector<db::Database::CompanionInfo> children;
+  };
+
+  std::vector<Snapshot> snapshots;
+  snapshots.reserve(m_dbs.size());
+  for (const auto& db : m_dbs) {
+    auto file = db->getFile(id);
+    if (!file) {
+      throw db::DatabaseException(db::DatabaseErrorCode::NotFound, "File not found: " + id);
+    }
+    snapshots.push_back(
+      {*file,
+       db->getTagsForFile(id),
+       db->getOriginalNamesForFile(id),
+       db->getCompanion(id),
+       db->getCompanionsForParent(id)}
+    );
   }
-  auto tags = m_dbs[0]->getTagsForFile(id);
 
   parallelWriteAll(
     [&](db::Database& db) { db.deleteFile(id); },
-    [&](db::Database& db, size_t) {
-      try {
-        db.addFile(file->id, file->name, file->size, file->ext);
-        for (const auto& tag : tags) {
-          try {
-            db.bindTag(id, tag);
-          } catch (...) {}
-        }
-      } catch (...) {}
+    [&](db::Database& db, size_t index) {
+      const auto& state = snapshots[index];
+      const auto& file = state.file;
+      db.addFile(file.id, file.name, file.size, file.ext);
+      for (const auto& tag : state.tags) {
+        db.bindTag(id, tag);
+      }
+      for (const auto& [source, base] : state.names) {
+        db.addOriginalName(source, base, id);
+      }
+      if (state.companion) {
+        db.addCompanion(id, state.companion->parentId, state.companion->storageId);
+      }
+      for (const auto& child : state.children) {
+        db.updateCompanionParent(child.fileId, id, child.storageId);
+      }
     }
   );
 }

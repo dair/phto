@@ -337,8 +337,12 @@ std::optional<User> UserStore::get(const std::string& login) {
   std::shared_lock lock(m_impl->mutex);
   auto stmt = m_impl->prepare(SQL_SELECT_USER);
   sqlite3_bind_text(stmt.get(), 1, login.c_str(), -1, SQLITE_STATIC);
-  if (sqlite3_step(stmt.get()) == SQLITE_ROW) {
+  const int rc = sqlite3_step(stmt.get());
+  if (rc == SQLITE_ROW) {
     return rowToUser(stmt.get());
+  }
+  if (rc != SQLITE_DONE) {
+    throw AuthException(AuthErrorCode::QueryFailed, std::string("step failed: ") + sqlite3_errmsg(m_impl->db.get()));
   }
   return std::nullopt;
 }

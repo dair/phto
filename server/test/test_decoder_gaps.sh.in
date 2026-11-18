@@ -1,0 +1,434 @@
+#!/usr/bin/env bash
+# Plan0026 GAP-21/22. Procedural decoder variants + isolated limits; ports20360–20379.
+set -euo pipefail
+command -v python3 >/dev/null || { echo 'SKIP: python3 missing'; exit 77; }
+exec python3 -I - '@IMAGERD_BIN@' '@IMAGERADMIN_BIN@' '@JPEG_FIXTURE@' '@HEIC_FIXTURE@' '@NEF_FIXTURE@' '@MEDIA_FIXTURE_BIN@' '@CMAKE_BINARY_DIR@' <<'PY'
+import concurrent.futures
+import hashlib
+import http.client
+import json
+import os
+from pathlib import Path
+import random
+import resource
+import shutil
+import signal
+import sqlite3
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import traceback
+import zlib
+
+DAEMON, ADMIN, JPEG, HEIC, NEF, GENERATOR, BUILD = sys.argv[1:]
+for path in (DAEMON, ADMIN, JPEG, HEIC, NEF, GENERATOR):
+    assert Path(path).is_file(), 'required input missing: '+path
+FFMPEG, FFPROBE = shutil.which('ffmpeg'), shutil.which('ffprobe')
+if not FFMPEG or not FFPROBE:
+    print('SKIP: installed ffmpeg and ffprobe required for procedural codec/metadata evidence')
+    sys.exit(77)
+WORK = Path(tempfile.mkdtemp(prefix='phto-decoder-gaps-'))
+REPORT = Path(BUILD)/'Testing'/'decoder-gaps.json'
+REPORT.parent.mkdir(exist_ok=True)
+PASSWORD = 'DecoderGapsPass123'
+SECRET = 'decoder-gaps-secret-with-at-least-32-bytes'
+TABLES = ('file', 'tag', 'file_tag', 'original_name', 'file_companion')
+checks = 0
+cases = []
+report = {'scenario_ids': ['GAP-21', 'GAP-22'], 'fixtures': [], 'workloads': [], 'hostile_inputs': [],
+          'limits': ['No additional real camera families or downloaded fixtures.',
+                     'Existing HEIC/NEF fixture manifest has no separate per-file source/license record.',
+                     'MOV validation trial-decodes a video stream; accepting a multitrack file does not validate every track.',
+                     'Resource findings are not claimed to be graceful rejection or a product resource-limit guarantee.']}
+success = False
+started = time.monotonic()
+
+def check(condition, label):
+    global checks
+    checks += 1
+    assert condition, label
+
+def digest(data): return hashlib.sha256(data).hexdigest()
+
+def wait_for(predicate, label, timeout=10):
+    deadline = time.monotonic()+timeout
+    while time.monotonic() < deadline:
+        if predicate(): return
+        time.sleep(.01)
+    raise AssertionError('deadline: '+label)
+
+def command(args, timeout=30):
+    result = subprocess.run([str(x) for x in args], capture_output=True, timeout=timeout)
+    check(result.returncode == 0, 'fixture command succeeds: '+repr(args)+' '+result.stderr.decode(errors='replace')[-1500:])
+    return result.stdout
+
+def chunk(kind, value):
+    return struct.pack('>I', len(value))+kind+value+struct.pack('>I', zlib.crc32(kind+value)&0xffffffff)
+
+def png(width, height, depth, color, seed, palette=False):
+    components = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}[color]
+    rng = random.Random(seed)
+    row_bytes = width*components*(depth//8)
+    rows = b''.join(b'\0'+rng.randbytes(row_bytes) for _ in range(height))
+    result = b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR', struct.pack('>IIBBBBB', width, height, depth, color, 0, 0, 0))
+    if palette:
+        result += chunk(b'PLTE', b''.join(bytes((n, 255-n, (n*3)%256)) for n in range(256)))
+        result += chunk(b'tRNS', bytes(range(256)))
+    return result+chunk(b'IDAT', zlib.compress(rows, 6))+chunk(b'IEND', b'')
+
+def jpeg_size(data, width, height):
+    mutable = bytearray(data)
+    i = 2
+    while i+9 < len(mutable):
+        check(mutable[i] == 255, 'JPEG segment parser stays on marker')
+        marker = mutable[i+1]
+        if marker in (0xc0, 0xc1, 0xc2):
+            mutable[i+5:i+9] = struct.pack('>HH', height, width)
+            return bytes(mutable)
+        if marker == 0xda: break
+        length = int.from_bytes(mutable[i+2:i+4], 'big')
+        check(length >= 2, 'JPEG segment has valid length')
+        i += length+2
+    raise AssertionError('fixture JPEG SOF not found')
+
+def jpeg_pad(data, size):
+    remaining = size-len(data)
+    pieces = [data[:2]]
+    while remaining:
+        amount = min(65537, remaining)
+        if remaining-amount in (1, 2, 3): amount -= 4
+        check(amount >= 4, 'valid length-delimited JPEG padding')
+        pieces.append(b'\xff\xfe'+(amount-2).to_bytes(2, 'big')+b'x'*(amount-4))
+        remaining -= amount
+    return b''.join(pieces)+data[2:]
+
+def png_dimensions(data, width, height):
+    # Replace complete IHDR and its CRC, so dimension limits, not a bad CRC, decide.
+    value = struct.pack('>II', width, height)+data[24:29]
+    return data[:8]+chunk(b'IHDR', value)+data[33:]
+
+def fixture(path, provenance, recipe=None, properties=None):
+    data = path.read_bytes()
+    entry = {'name': path.name, 'sha256': digest(data), 'size_bytes': len(data),
+             'provenance': provenance, 'recipe': recipe, 'properties': properties or {}}
+    report['fixtures'].append(entry)
+    return path.name, data
+
+def generated_corpus():
+    corpus = WORK/'corpus'
+    corpus.mkdir()
+    command([GENERATOR, corpus])
+    result = {}
+    for path in sorted(corpus.iterdir()):
+        name, data = fixture(path, 'Existing repository native generator: procedural JPEG/libpng/libheif pixels.',
+                             [Path(GENERATOR).name, 'OUTPUT_DIRECTORY'])
+        result[name] = data
+    for sampling in ('yuvj420p', 'yuvj422p', 'yuvj444p'):
+        path = corpus/(sampling+'.jpg')
+        args = [FFMPEG, '-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=192x128:rate=1',
+                '-frames:v', '1', '-c:v', 'mjpeg', '-threads', '1', '-pix_fmt', sampling, '-update', '1', str(path)]
+        command(args)
+        name, data = fixture(path, 'Procedural ffmpeg testsrc2; no externally sourced image.', args[:-1]+['OUTPUT.jpg'], {'pixel_format': sampling})
+        result[name] = data
+    for name, width, height, depth, color, seed, palette in (
+            ('rgba8.png', 257, 129, 8, 6, 21, False),
+            ('gray16.png', 256, 128, 16, 0, 22, False),
+            ('gray-alpha16.png', 255, 127, 16, 4, 23, False),
+            ('palette-alpha.png', 256, 128, 8, 3, 24, True),
+            ('rgba16-streamed.png', 1100, 1024, 16, 6, 25, False)):
+        path = corpus/name
+        path.write_bytes(png(width, height, depth, color, seed, palette))
+        properties = {'width': width, 'height': height, 'bit_depth': depth, 'color_type': color, 'seed': seed,
+                      'alpha': color in (4, 6) or palette}
+        name, data = fixture(path, 'Python standard-library zlib/struct procedural PNG, CRC checked; deterministic pixels.',
+                             'Filter0 rows; seeded random bytes; IHDR/PLTE/tRNS/IDAT/IEND chunks.', properties)
+        result[name] = data
+    check(len(result['rgba16-streamed.png']) > 8*1024**2, 'actual16bit alpha PNG crosses streaming threshold without padding')
+    path = corpus/'multitrack.mp4'
+    args = [FFMPEG, '-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=160x120:rate=4',
+            '-f', 'lavfi', '-i', 'color=c=blue:size=80x64:rate=4', '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=8000',
+            '-map', '0:v', '-map', '1:v', '-map', '2:a', '-t', '1', '-c:v', 'libx264', '-threads', '1',
+            '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-movflags', '+faststart', str(path)]
+    command(args)
+    probe = json.loads(command([FFPROBE, '-v', 'error', '-show_streams', '-of', 'json', path]))
+    check(sum(s['codec_type'] == 'video' for s in probe['streams']) == 2 and
+          sum(s['codec_type'] == 'audio' for s in probe['streams']) == 1, 'independent probe proves two video tracks and one audio track')
+    name, data = fixture(path, 'Procedural ffmpeg testsrc2/color/sine; H264/H264/AAC tracks.', args[:-1]+['OUTPUT.mp4'], probe)
+    result[name] = data
+    rotated = corpus/'rotated-multitrack.mp4'
+    args = [FFMPEG, '-hide_banner', '-loglevel', 'error', '-display_rotation:v:0', '90', '-i', str(path), '-map', '0', '-c', 'copy', str(rotated)]
+    command(args)
+    probe = json.loads(command([FFPROBE, '-v', 'error', '-show_streams', '-of', 'json', rotated]))
+    rotation = [s.get('rotation') for stream in probe['streams'] for s in stream.get('side_data_list', []) if 'rotation' in s]
+    check(any(abs(value) == 90 for value in rotation), 'independent probe proves video display rotation metadata')
+    name, data = fixture(rotated, 'Remux of generated multitrack fixture with90degree display matrix.',
+                         ['ffmpeg', '-display_rotation:v:0', '90', '-i', 'multitrack.mp4', '-map', '0', '-c', 'copy', 'OUTPUT.mp4'], probe)
+    result[name] = data
+    for source in (HEIC, NEF):
+        path = Path(source)
+        name = 'repository'+path.suffix
+        report['fixtures'].append({'name': name, 'sha256': digest(path.read_bytes()), 'size_bytes': path.stat().st_size,
+                                   'provenance': 'Existing repository fixture, unchanged; see e2e-fixtures.json for current provenance/license limitation.'})
+        result[name] = path.read_bytes()
+    return result
+
+class Case:
+    def __init__(self, name, limited=False):
+        self.name = name
+        self.path = WORK/name
+        self.path.mkdir()
+        self.roots = [self.path/f'root{i}' for i in range(3)]
+        for root in self.roots: root.mkdir()
+        self.spool = self.path/'spool'
+        self.spool.mkdir()
+        self.port = 20361 if limited else 20360
+        self.cfg = self.path/'config.toml'
+        self.cfg.write_text(''.join(f'[[targets]]\nroot="{root}"\ndatabase="{self.path}/db{i}"\n' for i, root in enumerate(self.roots))+f'''[server]
+bind="127.0.0.1"
+port={self.port}
+threads=8
+max_upload_mb=32
+access_log=false
+drain_timeout_s=3
+[auth]
+database="{self.path}/auth.db"
+jwt_secret="{SECRET}"
+pbkdf2_iterations=1000
+token_ttl_seconds=3600
+''')
+        self.expected = {}
+        self.process = self.log = self.token = None
+        self.limited = limited
+        self.monitor_stop = threading.Event()
+        self.peak_rss = 0
+        self.monitor = None
+        cases.append(self)
+        run = subprocess.run([ADMIN, str(self.cfg), 'user', 'add', 'root', 'Root', '--admin', '--password-stdin'],
+                             input=PASSWORD.encode(), capture_output=True, timeout=10)
+        check(run.returncode == 0, 'bootstrap decoder case '+name)
+
+    def request(self, method, path, body=None, filename=None, timeout=15):
+        c = http.client.HTTPConnection('127.0.0.1', self.port, timeout=timeout)
+        headers = {'Authorization': 'Bearer '+self.token} if self.token else {}
+        if filename: headers['X-Filename'] = filename
+        if isinstance(body, dict):
+            body = json.dumps(body).encode()
+            headers['Content-Type'] = 'application/json'
+        try:
+            c.request(method, path, body, headers)
+            response = c.getresponse()
+            return response.status, dict(response.getheaders()), response.read()
+        finally: c.close()
+
+    def start(self):
+        def limits():
+            resource.setrlimit(resource.RLIMIT_AS, (1024**3, 1024**3))
+            resource.setrlimit(resource.RLIMIT_CPU, (10, 12))
+            resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+        self.log = open(self.path/'daemon.log', 'ab')
+        self.process = subprocess.Popen([DAEMON, str(self.cfg)], stdout=self.log, stderr=self.log,
+                                        preexec_fn=limits if self.limited else None,
+                                        env={**os.environ, 'TMPDIR': str(self.spool)})
+        def ready():
+            check(self.process.poll() is None, self.name+': daemon alive under setup limits')
+            try: return self.request('GET', '/health', timeout=1)[0] == 200
+            except OSError: return False
+        wait_for(ready, 'decoder daemon ready')
+        if self.limited and hasattr(resource, 'prlimit'):
+            check(resource.prlimit(self.process.pid, resource.RLIMIT_AS) == (1024**3, 1024**3), 'live child address-space limit proved')
+            check(resource.prlimit(self.process.pid, resource.RLIMIT_CPU) == (10, 12), 'live child CPU limit proved')
+        code, _, body = self.request('POST', '/auth/login', {'login': 'root', 'password': PASSWORD})
+        check(code == 200, 'decoder case login')
+        self.token = json.loads(body)['token']
+        self.monitor_stop.clear()
+        self.sample()
+        def measure():
+            while not self.monitor_stop.wait(.01):
+                self.sample()
+        self.monitor = threading.Thread(target=measure, daemon=True)
+        self.monitor.start()
+
+    def sample(self):
+        try:
+            for line in Path(f'/proc/{self.process.pid}/status').read_text().splitlines():
+                if line.startswith(('VmRSS:', 'VmHWM:')):
+                    self.peak_rss = max(self.peak_rss, int(line.split()[1])*1024)
+        except (OSError, AttributeError): pass
+
+    def stop(self, clean=True):
+        self.monitor_stop.set()
+        if self.monitor: self.monitor.join(timeout=2)
+        if self.process and self.process.poll() is None:
+            self.process.terminate() if clean else self.process.kill()
+            code = self.process.wait(timeout=8)
+            if clean: check(code == 0, 'decoder daemon clean drain')
+        if self.log: self.log.close()
+        self.log = None
+
+    def ingest(self, name, data, duplicate=False):
+        code, _, body = self.request('PUT', '/items', data, name)
+        ident = digest(data)
+        check(code == (200 if duplicate else 201), f'valid decoder fixture {name}: {code} {body[:160]!r}')
+        check(json.loads(body) == {'id': ident, 'duplicate': duplicate}, 'accepted decoder identity/dedup exact')
+        if not duplicate: self.expected[ident] = (name, data)
+        return ident
+
+    def oracle(self, online=True):
+        expected_rows = {(ident, name, len(data), Path(name).suffix) for ident, (name, data) in self.expected.items()}
+        expected_names = {('', Path(name).stem, ident) for ident, (name, data) in self.expected.items()}
+        for index, root in enumerate(self.roots):
+            with sqlite3.connect(self.path/f'db{index}') as db:
+                check(db.execute('PRAGMA integrity_check').fetchall() == [('ok',)], 'three-target decoder SQLite integrity')
+                check(not db.execute('PRAGMA foreign_key_check').fetchall(), 'decoder foreign keys')
+                state = {t: set(db.execute('SELECT * FROM '+t)) for t in TABLES}
+            check(state['file'] == expected_rows and state['original_name'] == expected_names, 'every metadata column/name independently expected')
+            check(not state['tag'] and not state['file_tag'] and not state['file_companion'], 'no unexpected decoder tag/companion rows')
+            expected_paths = {ident[:2]+'/'+ident+Path(name).suffix for ident, (name, data) in self.expected.items()}
+            actual = {p.relative_to(root).as_posix(): p.read_bytes() for p in root.rglob('*') if p.is_file()}
+            check(set(actual) == expected_paths, 'no partial/extra decoder file')
+            for ident, (name, data) in self.expected.items():
+                check(actual[ident[:2]+'/'+ident+Path(name).suffix] == data, 'every target exact original decoder bytes')
+        if online:
+            for ident, (name, data) in self.expected.items():
+                code, headers, body = self.request('GET', '/items/'+ident+'/content')
+                check(code == 200 and body == data, 'accepted decoder payload exact over HTTP')
+                check(headers.get('Content-Length') == str(len(data)), 'decoder content response complete length')
+
+def valid_workload(corpus):
+    c = Case('accepted-corpus')
+    c.start()
+    for name, data in corpus.items(): c.ingest(name, data)
+    for workers in (1, 4, 8):
+        before = time.monotonic()
+        with concurrent.futures.ThreadPoolExecutor(workers) as pool:
+            list(pool.map(lambda pair: c.ingest(pair[0], pair[1], True), list(corpus.items())*2))
+        c.oracle()
+        measurement = {'client_workers': workers, 'server_threads': 8, 'targets': 3,
+                       'uploads': len(corpus)*2, 'seconds': time.monotonic()-before, 'sampled_peak_rss_bytes': c.peak_rss}
+        report['workloads'].append(measurement)
+        print('MEASURE GAP-21: '+json.dumps(measurement, sort_keys=True), flush=True)
+    c.stop()
+    print(f'PASS GAP-21 generated subset: {len(corpus)} accepted variants, client workers1/4/8, three exact targets.', flush=True)
+
+def hostile_variants(corpus):
+    progressive = corpus['progressive.jpg']
+    rgba = corpus['rgba8.png']
+    heif = corpus['generated.heif']
+    nef = corpus['repository.nef']
+    movie = corpus['multitrack.mp4']
+    primary = heif.find(b'pitm')
+    check(primary >= 4 and heif[primary+4] == 0, 'HEIF primary-item fullbox version0 fixture known')
+    missing_primary = heif[:primary+8]+b'\xff\xff'+heif[primary+10:]
+    bad_ifd = nef[:4]+struct.pack('<I' if nef[:2] == b'II' else '>I', 0xfffffff0)+nef[8:1024]
+    oversized_png = png_dimensions(rgba, 0x7fffffff, 0x7fffffff)
+    invalid_crc = rgba[:29]+bytes([rgba[29]^1])+rgba[30:]
+    truncated_jpeg = progressive[:min(256, len(progressive))]
+    size = 9*1024**2
+    variants = [
+        ('progressive-65000.jpg', jpeg_size(progressive, 65000, 65000), 'Progressive SOF dimensions65000x65000; encoded source pixels unchanged.'),
+        ('oversized-dimensions.png', oversized_png, 'IHDR dimensions2^31-1 with recalculated CRC; encoded source rows unchanged.'),
+        ('invalid-ihdr-crc.png', invalid_crc, 'Single IHDR CRC bit changed.'),
+        ('truncated-idat.png', rgba[:len(rgba)//3], 'Truncated in compressed IDAT before required image rows/IEND.'),
+        ('missing-primary.heif', missing_primary, 'pitm references missing primary item65535.'),
+        ('truncated-meta.heif', heif[:32], 'HEIF truncated before complete metadata/image.'),
+        ('invalid-first-ifd.nef', bad_ifd, 'TIFF first IFD offset0xfffffff0 and truncated remainder.'),
+        ('truncated-raw.nef', nef[:1024], 'Existing NEF truncated to1024bytes.'),
+        ('ftyp-only.mp4', movie[:32], 'MP4 truncated before moov/sample metadata.'),
+        ('streamed-truncated.jpg', jpeg_pad(truncated_jpeg, size), 'Length-delimited COM padding forces stream path; original image remains truncated.'),
+        ('streamed-dimensions.png', oversized_png+b'\0'*(size-len(oversized_png)), 'Malformed IHDR plus trailing bytes forces stream path; no validity assumption from padding.'),
+        ('streamed-missing-primary.heif', missing_primary+struct.pack('>I4s', size-len(missing_primary), b'free')+b'\0'*(size-len(missing_primary)-8), 'Missing primary HEIF plus free atom forces stream path.'),
+        ('streamed-ftyp-only.mp4', movie[:32]+struct.pack('>I4s', size-32, b'free')+b'\0'*(size-40), 'MP4 ftyp plus free atom without moov, stream path.'),
+        ('streamed-invalid-ifd.nef', bad_ifd+b'\0'*(size-len(bad_ifd)), 'Invalid TIFF IFD offset plus trailing bytes, stream path.')]
+    return variants
+
+def hostile_workload(corpus):
+    for number, (name, data, recipe) in enumerate(hostile_variants(corpus)):
+        c = Case('hostile-'+str(number), limited=True)
+        c.start()
+        anchor = Path(JPEG).read_bytes()
+        c.ingest('anchor.jpg', anchor)
+        before = time.monotonic()
+        result = {'name': name, 'size_bytes': len(data), 'sha256': digest(data), 'mutation': recipe,
+                  'address_space_bytes': 1024**3, 'cpu_soft_seconds': 10, 'cpu_hard_seconds': 12,
+                  'wall_request_timeout_seconds': 8, 'targets': 3}
+        code = None
+        try:
+            code, headers, body = c.request('PUT', '/items', data, name, timeout=8)
+            result['status'] = code
+            check(code not in (200, 201), 'known malformed decoder input must never be acknowledged/stored: '+name)
+            if code == 400:
+                check(json.loads(body)['error']['code'] == 'BrokenFile', 'malformed decoder uses documented BrokenFile response')
+                result['outcome'] = 'graceful BrokenFile rejection'
+            else:
+                result['outcome'] = 'finding: bounded error response rather than documented malformed rejection'
+                result['error_body'] = body[:256].decode(errors='replace')
+        except (OSError, http.client.HTTPException) as error:
+            result['outcome'] = 'finding: decoder request timeout/connection loss'
+            result['client_error'] = type(error).__name__+': '+str(error)
+        result['wall_seconds'] = time.monotonic()-before
+        result['exit_code_before_cleanup'] = c.process.poll()
+        c.sample()
+        result['sampled_peak_rss_bytes'] = c.peak_rss
+        recovery_marker = f'healthy-after-decoder-{number}'.encode()
+        recovery = anchor[:2]+b'\xff\xfe'+(len(recovery_marker)+2).to_bytes(2, 'big')+recovery_marker+anchor[2:]
+        if c.process.poll() is None and code == 400:
+            check(c.request('GET', '/health', timeout=2)[0] == 200, 'daemon remains responsive after malformed decoder input')
+            c.oracle()
+            wait_for(lambda: not list(c.spool.iterdir()), 'rejected decoder spool cleanup')
+            c.ingest('healthy-retry.jpg', recovery)
+            c.oracle()
+            c.stop()
+        else:
+            if code is None: result['outcome'] = 'finding: resource-limit exit or timeout requiring harness cleanup'
+            c.stop(clean=False)
+            c.oracle(online=False)
+            # Restart without resource limits: verify acknowledged bytes independently,
+            # then prove healthy ingest/retrieval. Do not call a killed decoder graceful.
+            c.limited = False
+            c.start()
+            c.oracle()
+            c.ingest('healthy-retry.jpg', recovery)
+            c.oracle()
+            result['spool_files_after_restart'] = len(list(c.spool.iterdir()))
+            c.stop()
+        report['hostile_inputs'].append(result)
+        print(('FINDING' if result['outcome'].startswith('finding:') else 'PASS')+' GAP-22: '+json.dumps(result, sort_keys=True), flush=True)
+    findings = [item for item in report['hostile_inputs'] if item['outcome'].startswith('finding:')]
+    print(f'GAP-22 outcomes: {len(report["hostile_inputs"])-len(findings)} graceful rejections; {len(findings)} resource/error findings. Kills/timeouts are never counted as graceful rejection.', flush=True)
+
+def interrupted(signum, frame): raise SystemExit(128+signum)
+signal.signal(signal.SIGTERM, interrupted)
+signal.signal(signal.SIGINT, interrupted)
+try:
+    report['ffmpeg_version'] = command([FFMPEG, '-version']).decode().splitlines()[0]
+    corpus = generated_corpus()
+    valid_workload(corpus)
+    hostile_workload(corpus)
+    success = True
+    print(f'Results: {checks} decoder assertions passed; complete recipes/results: {REPORT}', flush=True)
+except BaseException:
+    traceback.print_exc()
+    print('Failure artifacts retained: '+str(WORK), file=sys.stderr)
+    for c in cases:
+        if c.log: c.log.flush()
+        path = c.path/'daemon.log'
+        if path.exists():
+            text = path.read_text(errors='replace')[-3000:]
+            for value in (PASSWORD, SECRET, c.token or '<no-token>'): text = text.replace(value, '<redacted>')
+            print(c.name+' log:\n'+text, file=sys.stderr)
+    raise
+finally:
+    for c in cases:
+        c.monitor_stop.set()
+        if c.monitor: c.monitor.join(timeout=2)
+        if c.process and c.process.poll() is None:
+            c.process.kill()
+            c.process.wait(timeout=5)
+        if c.log: c.log.close()
+    report.update({'success': success, 'assertions': checks, 'duration_seconds': time.monotonic()-started})
+    REPORT.write_text(json.dumps(report, indent=2, sort_keys=True)+'\n')
+    if success: shutil.rmtree(WORK)
+PY

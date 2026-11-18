@@ -64,7 +64,9 @@ public:
 
   /// Write blob to ALL roots in parallel. Rolls back on partial failure.
   /// Takes Blob by value so each per-root coroutine shares ownership.
-  coro::Task<void> writeFileAsync(const std::string& id, const std::string& ext, Blob blob);
+  coro::Task<void> writeFileAsync(
+    const std::string& id, const std::string& ext, Blob blob, std::filesystem::path sourcePath = {}
+  );
 
   /// Delete from all roots in parallel (best-effort).
   coro::Task<void> deleteFileAsync(const std::string& id, const std::string& ext);
@@ -89,6 +91,10 @@ private:
 
   std::filesystem::path filePath(
     const std::filesystem::path& root, const std::string& id, const std::string& ext
+  ) const;
+
+  void checkSourceIsNotDestination(
+    const std::string& id, const std::string& ext, const std::filesystem::path& sourcePath
   ) const;
 
   /// Write blob to a single root on a pool thread.

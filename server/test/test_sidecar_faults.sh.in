@@ -267,6 +267,7 @@ def cascade_failures():
         for child in children:
             require(c.api('PUT',f'/items/{child}/tags',{'tags':['child-tag']})[0]==200,'tag cascade child')
         c.oracle(); c.checkpoint()
+        baseline=c.states()
         for failed_id in (parent,children[0]):
             c.trigger(1,f"DELETE ON file WHEN OLD.id='{failed_id}'")
             try:
@@ -276,6 +277,19 @@ def cascade_failures():
                     require(body['error']['code']=='Internal','cascade generic error')
             finally:
                 c.untrigger(1)
+            if failed_id==children[0]:
+                require(status==500,'GAP-01 child metadata rejection aborts cascade before removing its bytes')
+                for index,(rows,files) in enumerate(c.states()):
+                    for table in ('file','file_tag','original_name','file_companion'):
+                        key=2 if table=='original_name' else 0
+                        require([row for row in rows[table] if row[key]==failed_id] ==
+                                [row for row in baseline[index][0][table] if row[key]==failed_id],
+                                'GAP-01/GAP-03 rejected child retains complete '+table+' metadata')
+                    storage=next(row[2] for row in rows['file_companion'] if row[0]==failed_id)
+                    require(files[storage[:2]+'/'+storage+'.aae']==c.expected[failed_id],
+                            'GAP-01 rejected child still owns exact replica bytes')
+                require(c.request('GET','/items/'+failed_id+'/content')==(200,c.expected[failed_id]),
+                        'GAP-01 rejected child remains HTTP-readable')
             c.report('DATA-05 secondary deletion rejection '+('parent' if failed_id==parent else 'child'))
             c.restore()
         require(os.geteuid()!=0,'permission fault requires designated non-root test environment')

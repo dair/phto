@@ -1,0 +1,365 @@
+#!/usr/bin/env bash
+# Plan0026 GAP-17/18. Real owned nginx; ports20260-20279.
+set -euo pipefail
+for tool in python3 openssl; do command -v "$tool" >/dev/null || { echo "SKIP: $tool missing"; exit 77; }; done
+exec python3 -I - '@IMAGERD_BIN@' '@IMAGERADMIN_BIN@' '@JPEG_FIXTURE@' '@NGINX_BIN@' <<'PY'
+import hashlib
+import http.client
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import socket
+import sqlite3
+import ssl
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+
+daemon,admin,jpeg,nginx=sys.argv[1:]
+if not Path(nginx).is_file():
+    print('SKIP: preinstalled nginx required');sys.exit(77)
+work=Path(tempfile.mkdtemp(prefix='phto-proxy-inflight-'))
+backend=proxy=None
+logs=[]
+token=None
+checks=0
+expected={}
+secret='proxy-inflight-secret-at-least32bytes'
+password='InflightPassword123'
+tls_context=None
+
+def check(ok,label):
+    global checks
+    checks+=1
+    assert ok,label
+
+def wait_for(predicate,label,timeout=8):
+    deadline=time.monotonic()+timeout
+    while time.monotonic()<deadline:
+        if predicate():return
+        time.sleep(.02)
+    raise AssertionError('deadline: '+label)
+
+def req(method,path,body=None,headers=None,edge=True,tls=False):
+    kwargs={'timeout':12}
+    if edge:kwargs['source_address']=('127.0.0.2',0)
+    c=(http.client.HTTPSConnection('localhost',20262,context=tls_context,**kwargs) if tls else
+       http.client.HTTPConnection('127.0.0.1',20261 if edge else 20260,**kwargs))
+    h=dict(headers or {})
+    if token:h['Authorization']='Bearer '+token
+    if isinstance(body,dict):body=json.dumps(body).encode();h['Content-Type']='application/json'
+    try:
+        c.request(method,path,body,h);r=c.getresponse();return r.status,dict(r.getheaders()),r.read()
+    finally:c.close()
+
+def connect(tls=False):
+    s=socket.create_connection(('127.0.0.1',20262 if tls else 20261),timeout=12,source_address=('127.0.0.2',0))
+    if tls:s=tls_context.wrap_socket(s,server_hostname='localhost')
+    s.settimeout(12);return s
+
+def prefix_upload(s,data,name):
+    s.sendall((f'PUT /items HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nX-Filename: {name}.jpg\r\nContent-Length: {len(data)}\r\nConnection: close\r\n\r\n').encode()+data[:131072])
+
+def response(s):
+    r=http.client.HTTPResponse(s);r.begin();return r.status,r.read()
+
+def reset(s):
+    try:s.setsockopt(socket.SOL_SOCKET,socket.SO_LINGER,struct.pack('ii',1,0))
+    except OSError:pass
+    s.close()
+
+def sized(label):
+    data=Path(jpeg).read_bytes();value=label.encode()
+    parts=[b'\xff\xfe'+(len(value)+2).to_bytes(2,'big')+value]
+    remaining=9*1024*1024-len(data)-len(parts[0])
+    while remaining:
+        n=min(65537,remaining)
+        if remaining-n in (1,2,3):n-=4
+        parts.append(b'\xff\xfe'+(n-2).to_bytes(2,'big')+b'q'*(n-4));remaining-=n
+    return data[:2]+b''.join(parts)+data[2:]
+
+def ids():
+    with sqlite3.connect(work/'db0') as db:return {r[0] for r in db.execute('SELECT id FROM file')}
+
+def committed(ident):
+    for i in range(2):
+        with sqlite3.connect(work/f'db{i}') as db:
+            if not db.execute('SELECT 1 FROM file WHERE id=?',(ident,)).fetchone():return False
+    return True
+
+def oracle():
+    states=[]
+    for i in range(2):
+        with sqlite3.connect(work/f'db{i}') as db:
+            check(db.execute('PRAGMA integrity_check').fetchall()==[('ok',)],'proxy DB integrity')
+            check(not db.execute('PRAGMA foreign_key_check').fetchall(),'proxy foreign keys')
+            states.append({t:sorted(db.execute('SELECT * FROM '+t).fetchall(),key=repr) for t in ('file','tag','file_tag','original_name','file_companion')})
+            check({r[0] for r in states[-1]['file']}==set(expected),'proxy exact independent IDs')
+        actual={p.stem:p.read_bytes() for p in (work/f'root{i}').rglob('*') if p.is_file()}
+        check(actual==expected,'proxy exact replica bytes, no orphan/partial files')
+    check(states[0]==states[1],'proxy five-table parity')
+
+def buffered_files():
+    # nginx unlinks body/proxy temp names while keeping the actual files open.
+    # Observe descriptors owned by this test's workers, not the directory alone.
+    found=[]
+    if proxy and proxy.poll() is None:
+        for pid in workers():
+            try:descriptors=list(Path(f'/proc/{pid}/fd').iterdir())
+            except (FileNotFoundError,PermissionError):continue
+            for descriptor in descriptors:
+                try:
+                    target=os.readlink(descriptor)
+                    if any(target.startswith(str(work/name)+'/') for name in ('client-body','proxy-temp')):
+                        found.append((target,descriptor.stat().st_size))
+                except (FileNotFoundError,PermissionError):pass
+    return found
+
+def settled():
+    return not list((work/'spool').iterdir()) and not buffered_files()
+
+def settle():
+    # After a reload plus a cancelled buffered download, the retiring nginx worker
+    # keeps its unlinked proxy-temp file open until send_timeout (set to 3 s in the
+    # location block; the 60 s default made this check fail ~1 run in 4). The
+    # backend spool is already empty then. On failure, print what is still held.
+    try:
+        wait_for(settled,'backend and nginx temporary-file cleanup',timeout=15)
+    except AssertionError:
+        print('DIAG spool:',[(p.name,p.stat().st_size) for p in (work/'spool').iterdir()],flush=True)
+        print('DIAG nginx fds:',buffered_files(),flush=True)
+        raise
+    check(req('GET','/health')[0]==200,'proxy useful work after interrupted traffic')
+
+def start_backend():
+    global backend
+    log=open(work/'backend.log','ab');logs.append(log)
+    backend=subprocess.Popen([daemon,str(work/'daemon.toml')],stdout=log,stderr=log,env={**os.environ,'TMPDIR':str(work/'spool')})
+    def ready():
+        check(backend.poll() is None,'backend alive at readiness')
+        try:return req('GET','/health',edge=False)[0]==200
+        except OSError:return False
+    wait_for(ready,'backend readiness')
+
+def stop_backend(code=0):
+    global backend
+    if backend.poll() is None:backend.terminate()
+    check(backend.wait(timeout=8)==code,'backend owned shutdown result')
+    backend=None
+
+def start_proxy(buffered):
+    global proxy
+    settings=f'''proxy_http_version 1.1;
+   proxy_set_header Connection "";
+   proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+   proxy_request_buffering {'on' if buffered else 'off'};
+   proxy_buffering {'on' if buffered else 'off'};
+   proxy_connect_timeout 2s;
+   proxy_read_timeout 10s;
+   proxy_send_timeout 10s;
+   # A worker retiring after a reload keeps a cancelled client's buffered response
+   # (and its proxy-temp file) until send_timeout, which defaults to 60 s.
+   send_timeout 3s;'''
+    config=f'''daemon off;
+master_process on;
+worker_processes 1;
+pid {work}/nginx.pid;
+error_log {work}/nginx-error.log notice;
+events {{ worker_connections 128; }}
+http {{
+ client_body_temp_path {work}/client-body;
+ proxy_temp_path {work}/proxy-temp;
+ client_body_buffer_size 8k;
+ access_log {work}/nginx-access.log;
+ client_max_body_size 16m;
+ server {{
+  listen 127.0.0.1:20261;
+  listen 127.0.0.1:20262 ssl;
+  ssl_certificate {work}/cert.pem;
+  ssl_certificate_key {work}/key.pem;
+  location / {{
+   proxy_pass http://127.0.0.1:20263;
+   {settings}
+  }}
+ }}
+ server {{
+  listen 127.0.0.1:20263;
+  location / {{
+   proxy_pass http://127.0.0.1:20260;
+   proxy_bind 127.0.0.3;
+   {settings}
+  }}
+ }}
+}}
+'''
+    (work/'nginx.conf').write_text(config)
+    log=open(work/'nginx.log','ab');logs.append(log)
+    proxy=subprocess.Popen([nginx,'-p',str(work)+'/', '-c',str(work/'nginx.conf')],stdout=log,stderr=log,start_new_session=True)
+    def ready():
+        check(proxy.poll() is None,'owned nginx master alive')
+        if not workers():return False
+        try:return req('GET','/health')[0]==200
+        except OSError:return False
+    wait_for(ready,'nginx readiness')
+
+def stop_proxy():
+    global proxy
+    proxy.send_signal(signal.SIGQUIT)
+    check(proxy.wait(timeout=10)==0,'owned nginx graceful shutdown')
+    proxy=None
+
+def workers():
+    children=Path(f'/proc/{proxy.pid}/task/{proxy.pid}/children')
+    return set(children.read_text().split())
+
+def reload_proxy():
+    before=workers();check(bool(before),'nginx worker observed before reload')
+    proxy.send_signal(signal.SIGHUP)
+    wait_for(lambda: bool(workers()-before),'new nginx worker after owned reload')
+
+def aborted_receipt(buffered,tls):
+    data=sized(f'aborted-{buffered}-{tls}');ident=hashlib.sha256(data).hexdigest()
+    s=connect(tls)
+    try:
+        prefix_upload(s,data,'aborted')
+        if buffered:
+            wait_for(lambda:any('/client-body/' in name and size>0 for name,size in buffered_files()),'nginx body buffer before forwarding')
+            check(not list((work/'spool').iterdir()),'buffered canceled body has not reached daemon spool')
+        else:wait_for(lambda:bool(list((work/'spool').iterdir())),'backend receive phase before cancellation')
+    finally:reset(s)
+    settle();check(ident not in ids(),'incomplete proxy upload cannot commit')
+
+def lost_ack(buffered):
+    data=sized('lost-response-'+str(buffered));ident=hashlib.sha256(data).hexdigest()
+    s=connect()
+    try:
+        prefix_upload(s,data,'lost-response');s.sendall(data[131072:])
+        wait_for(lambda:committed(ident),'both backend commits before unread client response')
+    finally:reset(s)
+    expected[ident]=data;settle()
+    status,_,body=req('PUT','/items',data,{'X-Filename':'retry.jpg'})
+    check(status==200 and json.loads(body)['id']==ident,'lost acknowledgement retry deduplicates committed identity')
+
+def reload_upload(buffered):
+    data=sized('reload-'+str(buffered));ident=hashlib.sha256(data).hexdigest()
+    s=connect(True)
+    try:
+        prefix_upload(s,data,'reload')
+        wait_for(lambda:(any('/client-body/' in name and size>0 for name,size in buffered_files()) if buffered else
+                         bool(list((work/'spool').iterdir()))),'inflight upload before nginx reload')
+        reload_proxy();s.sendall(data[131072:]);status,body=response(s)
+        check(status==201 and json.loads(body)['id']==ident,'accepted TLS upload survives nginx worker reload')
+    finally:s.close()
+    expected[ident]=data;settle()
+    # Pin an actual response across reload, retaining the client-side prefix.
+    c=http.client.HTTPSConnection('localhost',20262,context=tls_context,timeout=12)
+    try:
+        c.request('GET',f'/items/{ident}/content',headers={'Authorization':'Bearer '+token})
+        r=c.getresponse();prefix=r.read(32768)
+        check(r.status==200 and prefix==data[:32768],'inflight TLS download prefix exact')
+        reload_proxy();check(prefix+r.read()==data,'download exact across nginx worker reload')
+    finally:c.close()
+    for tls in (False,True):
+        for use_range in (False,True):
+            s=connect(tls)
+            try:
+                h=f'GET /items/{ident}/content HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n'
+                if use_range:h+='Range: bytes=0-8388607\r\n'
+                s.sendall((h+'\r\n').encode());r=http.client.HTTPResponse(s);r.begin()
+                check(r.status==(206 if use_range else 200),'proxy canceled download admitted')
+                check(r.read(32768)==data[:32768],'proxy canceled download prefix exact')
+            finally:reset(s)
+    settle();check(req('GET',f'/items/{ident}/content',tls=True)[2]==data,'full retry exact after canceled proxy downloads')
+
+def trust_chain():
+    marker='proxy-two-hop-trust'
+    check(req('GET','/health',headers={'X-Forwarded-For':'198.51.100.4, 203.0.113.7','X-Request-Id':marker},tls=True)[0]==200,'two-hop TLS edge request')
+    def observed():
+        records=[]
+        for line in (work/'backend.log').read_text(errors='replace').splitlines():
+            try:record=json.loads(line)
+            except json.JSONDecodeError:continue
+            if record.get('request_id')==marker:records.append(record)
+        return records
+    wait_for(observed,'forwarded client access log')
+    check(observed()[-1]['client_ip']=='127.0.0.2','two trusted hops stop at real untrusted caller, ignoring spoofed chain')
+
+def backend_drain():
+    data=sized('backend-drain');ident=hashlib.sha256(data).hexdigest()
+    s=connect()
+    try:
+        prefix_upload(s,data,'drain');wait_for(lambda:bool(list((work/'spool').iterdir())),'backend accepted forwarding before SIGTERM')
+        backend.terminate();s.sendall(data[131072:]);status,body=response(s)
+        check(status==201 and json.loads(body)['id']==ident,'forwarded accepted upload finishes during backend drain')
+    finally:s.close()
+    expected[ident]=data;stop_backend();start_backend()
+    check(req('GET',f'/items/{ident}/content')[2]==data,'drained upload exact after backend restart')
+    # Distinct forced-timeout case: no final body, so no handler commit is possible.
+    data=sized('forced-drain');ident=hashlib.sha256(data).hexdigest();s=connect()
+    try:
+        prefix_upload(s,data,'forced-drain');wait_for(lambda:bool(list((work/'spool').iterdir())),'receiving upload before forced drain')
+        backend.terminate();status,_=response(s)
+        check(status in (502,504),'edge reports backend timeout without false success')
+    finally:s.close()
+    stop_backend(3);check(not list((work/'spool').iterdir()),'forced backend drain removes partial spool')
+    start_backend();check(ident not in ids(),'forced incomplete proxy request absent after restart');settle()
+
+def interrupted(signum,frame):raise SystemExit(128+signum)
+signal.signal(signal.SIGTERM,interrupted);signal.signal(signal.SIGINT,interrupted)
+try:
+    for name in ('root0','root1','spool','client-body','proxy-temp'):(work/name).mkdir()
+    config=''.join(f'[[targets]]\nroot="{work}/root{i}"\ndatabase="{work}/db{i}"\n' for i in range(2))
+    config+=f'''[server]
+bind="127.0.0.1"
+port=20260
+threads=4
+max_upload_mb=12
+drain_timeout_s=2
+access_log_format="json"
+trusted_proxies=["127.0.0.1/32", "127.0.0.3/32"]
+[auth]
+database="{work}/auth.db"
+jwt_secret="{secret}"
+pbkdf2_iterations=1000
+'''
+    (work/'daemon.toml').write_text(config)
+    result=subprocess.run([admin,str(work/'daemon.toml'),'user','add','root','Root','--admin','--password-stdin'],input=password.encode(),capture_output=True,timeout=10)
+    check(result.returncode==0,'proxy bootstrap')
+    subprocess.run(['openssl','req','-x509','-newkey','rsa:2048','-nodes','-days','1','-subj','/CN=localhost','-addext','subjectAltName=DNS:localhost','-keyout',str(work/'key.pem'),'-out',str(work/'cert.pem')],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,check=True,timeout=15)
+    tls_context=ssl.create_default_context(cafile=str(work/'cert.pem'))
+    start_backend()
+    status,_,body=req('POST','/auth/login',{'login':'root','password':password},edge=False)
+    check(status==200,'backend login');token=json.loads(body)['token']
+    for buffered in (False,True):
+        start_proxy(buffered)
+        for tls in (False,True):aborted_receipt(buffered,tls)
+        lost_ack(buffered);reload_upload(buffered);trust_chain()
+        if not buffered:backend_drain()
+        settle();oracle();stop_proxy()
+    stop_backend()
+    print(f'Results: {checks} proxy-inflight assertions; buffering on/off, HTTP/TLS, two real proxy hops, reload and backend drain',flush=True)
+except BaseException:
+    for log in logs:log.flush()
+    for name in ('backend.log','nginx.log','nginx-error.log'):
+        if (work/name).exists():
+            text=(work/name).read_text(errors='replace')
+            for sensitive in (secret,password,token):
+                if sensitive:text=text.replace(sensitive,'<redacted>')
+            print(name+':\n'+text[-7000:])
+    print('Failure workspace:',work,flush=True)
+    raise
+finally:
+    if proxy:
+        # The owned master can die before its workers; clean their dedicated
+        # process group too, without touching another test or the system service.
+        try:os.killpg(proxy.pid,signal.SIGKILL)
+        except ProcessLookupError:pass
+    for process in (proxy,backend):
+        if process and process.poll() is None:process.kill();process.wait(timeout=5)
+    for log in logs:log.close()
+    shutil.rmtree(work)
+PY

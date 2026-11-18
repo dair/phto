@@ -8,6 +8,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace metrics {
@@ -66,6 +67,9 @@ public:
   /// Record that file @p fileId was originally at (@p sourceDir, @p baseName).
   /// All files (not just sidecars) are recorded here for efficient parent lookup.
   void addOriginalName(const std::string& sourceDir, const std::string& baseName, const std::string& fileId);
+
+  /// Pairing keys owned by a file, used to restore deletion compensation.
+  std::vector<std::pair<std::string, std::string>> getOriginalNamesForFile(const std::string& fileId);
 
   /// Find all files with a given (@p sourceDir, @p baseName) pairing key.
   /// Used to find parent candidates for a sidecar.

@@ -99,7 +99,7 @@ Config is read once at startup (no hot reload).
 
 ## Testing
 
-CPPUnit-based. Test suites (`ctest --preset default -N`, 69 tests): `metrics_tests`, `blob_tests`, `coro_tests`, `DatabaseTests`, `jpeg_validator_tests`, `test_validate_png`, `heic_validator_tests`, `nef_validator_tests`, `mov_validator_tests`, `aae_validator_tests`, `config_tests`, `auth_tests`, `auth_userstore_tests`, `auth_token_tests`, `auth_validation_tests`, `ImagerTests`, `ImagerMemoryTests`, `TimestampTests`, `imagestore_cli_tests`, `imagestore_memcheck`, `imagestore_heic_rss_test`, `imagestore_output_tests`, `imagestore_dryrun_streaming_tests`, `imageradmin_cli_tests`, and the server tests `server_health_test`, `server_auth_test`, `server_authz_test`, `server_json_tests`, `server_clientip_tests` (CPPUnit: client IP / `X-Forwarded-For`, access-log format incl. JSON lines), `server_items_test`, `server_content_test`, `server_list_test`, `server_item_tags_test`, `server_tags_test`, `server_users_test`, `server_hardening_test`, `server_tls_test`, `server_api_test`, `server_fixups_test`, `server_loose_ends_test`, `server_streaming_mem_test`, `server_metrics_test`, `server_access_log_json_test`, `server_heic_test`, `server_drain_test`, `server_aae_sidecars_test` (AAE sidecar naming, several AAEs per parent, legacy names; `AaeSidecarIntegrityTest` cases run inside `ImagerTests`) (shell tests run a live `imagerd`).
+CPPUnit-based. Test suites (`ctest --preset default -N`, 79 ordinary tests): `metrics_tests`, `blob_tests`, `coro_tests`, `DatabaseTests`, `jpeg_validator_tests`, `test_validate_png`, `heic_validator_tests`, `nef_validator_tests`, `mov_validator_tests`, `aae_validator_tests`, `config_tests`, `auth_tests`, `auth_userstore_tests`, `auth_token_tests`, `auth_validation_tests`, `ImagerTests`, `ImagerMemoryTests`, `TimestampTests`, `imagestore_cli_tests`, `imagestore_memcheck`, `imagestore_heic_rss_test`, `imagestore_output_tests`, `imagestore_dryrun_streaming_tests`, `imageradmin_cli_tests`, and the server tests `server_health_test`, `server_auth_test`, `server_authz_test`, `server_json_tests`, `server_clientip_tests` (CPPUnit: client IP / `X-Forwarded-For`, access-log format incl. JSON lines), `server_items_test`, `server_content_test`, `server_list_test`, `server_item_tags_test`, `server_tags_test`, `server_users_test`, `server_hardening_test`, `server_tls_test`, `server_api_test`, `server_fixups_test`, `server_loose_ends_test`, `server_streaming_mem_test`, `server_metrics_test`, `server_access_log_json_test`, `server_heic_test`, `server_drain_test`, `server_aae_sidecars_test` (AAE sidecar naming, several AAEs per parent, legacy names; `AaeSidecarIntegrityTest` cases run inside `ImagerTests`) (shell tests run a live `imagerd`).
 
 Use temporary directories for test databases and file storage; clean up in `tearDown()`.
 
@@ -114,6 +114,13 @@ and `crow-empty-response.patch` (respect explicit empty errors), applied idempot
 Follow-up scenarios, real capacity/nginx/large-file requirements, sanitizer results
 and known sidecar recovery findings are in [docs/testing/e2e-followup.md](docs/testing/e2e-followup.md).
 Package installation remains user-controlled; test scripts/workflow do not install packages.
+
+Plan0026 adds source/auth/recovery/proxy/model/decoder coverage and reproduced
+integrity/worker fixes; [docs/testing/e2e-next.md](docs/testing/e2e-next.md) records
+results and remaining limits. Ordinary builds register79 tests (56 E2E); the
+optional hour soak requires `PHTO_ENABLE_SOAK_TESTS=ON` and the explicit `soak`
+runner lane. Ordinary runner lanes exclude it. Crow also carries the cached-peer
+`crow-endpoint-error.patch`; all six patches have clean-prefix/idempotence checks.
 
 ## Design documents
 
@@ -143,6 +150,7 @@ Detailed plans live in `docs/plan/`:
 - **[0021.REORGANIZATION](docs/plan/0021.REORGANIZATION.md)** — Workspace/submodule reorganization
 - **[0022.SERVER](docs/plan/0022.SERVER.md)** — Phase 2 HTTP(S) REST server: Crow, JWT auth, users, items, tags, TLS
 - **[0025.E2E_REMAINING](docs/plan/0025.E2E_REMAINING.md)** — Follow-up scenarios; results and limits in docs/testing/e2e-followup.md
+- **[0026.E2E_RECOVERY_AND_GAPS](docs/plan/0026.E2E_RECOVERY_AND_GAPS.md)** — Further recovery, lifecycle, source, proxy and scale scenarios; results in docs/testing/e2e-next.md
 - **[0024.E2E_TESTING](docs/plan/0024.E2E_TESTING.md)** — E2E scenarios, current implementation/coverage in docs/testing/e2e.md
 - **[0023.TRANSCODING](docs/plan/0023.TRANSCODING.md)** — Content transcoding and format negotiation for `GET /items/{id}/content` (proposal, not implemented)
 
