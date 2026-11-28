@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.28)
-project(Imager LANGUAGES C CXX)
+project(Imager VERSION 0.1.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -73,3 +73,6 @@ add_subdirectory(imager)
 add_subdirectory(imagestore)
 add_subdirectory(imageradmin)
 add_subdirectory(server)
+
+# Debian package for imagestore (cpack --preset package).
+include(cmake/Packaging.cmake)

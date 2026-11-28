@@ -13,6 +13,29 @@ target_include_directories(imagestore PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(imagestore PRIVATE libimager config_lib)
 
 # ---------------------------------------------------------------------------
+# Install rules (component `imagestore`, packaged by cmake/Packaging.cmake)
+# ---------------------------------------------------------------------------
+include(GNUInstallDirs)
+set(IMAGESTORE_DOCDIR "${CMAKE_INSTALL_DATAROOTDIR}/doc/imagestore")
+
+install(TARGETS imagestore
+    RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
+    COMPONENT imagestore)
+install(FILES "${CMAKE_SOURCE_DIR}/LICENSE"
+    DESTINATION "${IMAGESTORE_DOCDIR}"
+    RENAME copyright
+    COMPONENT imagestore)
+install(FILES
+        "${CMAKE_SOURCE_DIR}/docs/user/imagestore-cli.md"
+        "${CMAKE_SOURCE_DIR}/docs/user/configuration.md"
+    DESTINATION "${IMAGESTORE_DOCDIR}"
+    COMPONENT imagestore)
+install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/imagestore.toml.example"
+    DESTINATION "${IMAGESTORE_DOCDIR}/examples"
+    RENAME imagestore.toml
+    COMPONENT imagestore)
+
+# ---------------------------------------------------------------------------
 # CLI tests (shell script, no external test framework needed)
 # ---------------------------------------------------------------------------
 enable_testing()

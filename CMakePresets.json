@@ -1,5 +1,5 @@
 {
-  "version": 3,
+  "version": 6,
   "configurePresets": [
     {
       "name": "default",
@@ -9,12 +9,28 @@
         "CMAKE_PROJECT_TOP_LEVEL_INCLUDES": "${sourceDir}/cmake/SelectCompiler.cmake",
         "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
       }
+    },
+    {
+      "name": "package",
+      "displayName": "Release build for .deb packaging (build in build-package/)",
+      "binaryDir": "${sourceDir}/build-package",
+      "cacheVariables": {
+        "CMAKE_PROJECT_TOP_LEVEL_INCLUDES": "${sourceDir}/cmake/SelectCompiler.cmake",
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_INSTALL_PREFIX": "/usr",
+        "CMAKE_SKIP_INSTALL_ALL_DEPENDENCY": "ON"
+      }
     }
   ],
   "buildPresets": [
     {
       "name": "default",
       "configurePreset": "default"
+    },
+    {
+      "name": "package",
+      "configurePreset": "package",
+      "targets": ["imagestore"]
     }
   ],
   "testPresets": [
@@ -22,6 +38,13 @@
       "name": "default",
       "configurePreset": "default",
       "output": { "outputOnFailure": true }
+    }
+  ],
+  "packagePresets": [
+    {
+      "name": "package",
+      "configurePreset": "package",
+      "generators": ["DEB"]
     }
   ]
 }

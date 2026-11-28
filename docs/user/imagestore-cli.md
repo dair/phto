@@ -2,6 +2,17 @@
 
 `imagestore` is the primary tool for bulk importing photo and video collections into Imager. It reads file paths from standard input, one per line, and ingests each through the full `libimager` validation and deduplication pipeline with configurable parallelism, progress reporting, and error tracking.
 
+## Installation (Debian package)
+
+`imagestore` can be built as a standalone `.deb` (CPack, Release build in `build-package/`, separate from the development `build/`):
+
+```bash
+cmake --preset package && cmake --build --preset package && cpack --preset package
+sudo apt install ./build-package/imagestore_0.1.0_amd64.deb
+```
+
+The package installs `/usr/bin/imagestore` plus `/usr/share/doc/imagestore/` (this guide, the [Configuration Guide](configuration.md), and `examples/imagestore.toml`). Runtime library dependencies (libheif, libavformat, LibRaw, ...) are computed by `dpkg-shlibdeps`, so `apt` pulls them in. Copy the example to `~/.imagestore.toml` (the default config location) and edit the paths. The version comes from `project(... VERSION)` in the root `CMakeLists.txt`; override the maintainer with `-DIMAGER_DEB_MAINTAINER="Name <email>"`.
+
 ## Synopsis
 
 ```

@@ -1,0 +1,18 @@
+# Example imagestore configuration.
+#
+# Copy to ~/.imagestore.toml (the default location) or pass with --config.
+# Each [[targets]] entry pairs a storage root with its own SQLite database;
+# every imported file is written to ALL targets (redundant copies).
+# The root directories and the directories holding the databases must exist;
+# database files are created on first use.
+#
+# Full reference: /usr/share/doc/imagestore/configuration.md
+
+[[targets]]
+root     = "/mnt/disk1/photos"
+database = "/mnt/disk1/imager.db"
+
+# Optional second copy on another drive:
+# [[targets]]
+# root     = "/mnt/disk2/photos"
+# database = "/mnt/disk2/imager.db"
