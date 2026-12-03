@@ -39,6 +39,10 @@ Cross-cutting test structure, build/run commands, and conventions live in
 | Transcode negotiation core — `negotiate()`, Accept parsing, param/ext parsing (0023.TRANSCODING §5, step 1; `transcode_tests`) | [transcode-negotiation.md](transcode-negotiation.md) | complete | 11/11 (100%) |
 | Transcode pixel primitives — `Image`, `Resampler` (box + Lanczos-3), `Orientation`, `Exif` (0023.TRANSCODING §4.2/§4.4, step 2; `transcode_tests`) | [transcode-pixels.md](transcode-pixels.md) | complete | 12/12 (100%) |
 
+Further transcoding coverage is planned in [0027 — Transcoding E2E and Additional Testing](../plan/0027.TRANSCODING_TESTING.md).
+It covers additional negotiation checks and the remaining pixel, codec, cache, live-server,
+signed media URL and resource tests; these proposed scenarios are not implemented coverage.
+
 ## End-to-end suite
 
 [End-to-end implementation and scenario map](e2e.md) records plan 0024's new process

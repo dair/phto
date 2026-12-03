@@ -60,13 +60,14 @@ Each plan carries its own `Status` line; this table is a summary. Per-plan desig
 | 0019 DELETE, 0020 TIMESTAMPS | Implemented |
 | 0021 REORGANIZATION | Implemented (settings hygiene done 2026-10-31) |
 | 0022 SERVER (Phase 2) | Implemented (incl. JSON access log, request ids); see [API](../user/API.md), [DEPLOYMENT](../user/DEPLOYMENT.md) |
-| [0023 TRANSCODING](0023.TRANSCODING.md) | Design revised 2026-12-03 (images-first v1, decisions in §16; video deferred); not implemented |
+| [0023 TRANSCODING](0023.TRANSCODING.md) | Steps 1–2 implemented (negotiation core, pixel primitives; 230 unit cases); remaining images-first v1 steps planned; video deferred |
 | [0024 E2E_TESTING](0024.E2E_TESTING.md) | Local Linux suite implemented; see [coverage and limits](../testing/e2e.md) |
 | [0025 E2E_REMAINING](0025.E2E_REMAINING.md) | Local follow-up coverage implemented; [28-scenario results and limits](../testing/e2e-followup.md) |
 | [0026 E2E_RECOVERY_AND_GAPS](0026.E2E_RECOVERY_AND_GAPS.md) | Local additions validated, including hour soak; [27-family results and remaining limits](../testing/e2e-next.md) |
+| [0027 TRANSCODING_TESTING](0027.TRANSCODING_TESTING.md) | Planned: negotiation additions, pixel/codec/cache tests, live-server journeys, media URL auth and resource gates for 0023 |
 
 ## Next work
 
-1. **[0023 TRANSCODING](0023.TRANSCODING.md)** — design only so far; the next piece of planned work.
+1. **[0023 TRANSCODING](0023.TRANSCODING.md)** — negotiation core and pixel primitives implemented; JPEG/PNG codecs (step 3) next. [0027](0027.TRANSCODING_TESTING.md) defines additional testing alongside each step.
 2. **[0011 ARCHIVES](0011.ARCHIVES.md)** — needs a decision on which archive library to use before implementation (the project allows no new libraries without discussion).
 3. **Measure decoder memory:** the per-format decoder figures in [DEPLOYMENT.md](../user/DEPLOYMENT.md#large-uploads-and-memory) are estimates from reading the code, except HEIC (measured at 12 MP, plan 0018). Measure peak RSS with real large files per format (progressive JPEG, large HEIC, NEF, 4K HEVC MOV) and consider caps such as a maximum image pixel count or libheif security limits.
