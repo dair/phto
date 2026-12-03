@@ -11,7 +11,7 @@ ctest --preset default
 
 Build artifacts go to `build/` in the repo root (configured in `CMakePresets.json`).
 
-**Debian package** (`imagestore` only): `cmake --preset package && cmake --build --preset package && cpack --preset package` → `build-package/imagestore_<ver>_<arch>.deb`. Release build in its own `build-package/` dir; CPack config in `cmake/Packaging.cmake` packages only the `imagestore` install component (keeps FetchContent install rules out); `Depends:` from `dpkg-shlibdeps`. See `docs/user/imagestore-cli.md`.
+**Debian package** (`imagestore` only): `cmake --preset package && cmake --build --preset package && cpack --preset package` → `build-package/imagestore_<ver>_<arch>.deb`. Release build in its own `build-package/` dir; CPack config in `cmake/Packaging.cmake` packages only the `imagestore` install component (keeps FetchContent install rules out); `Depends:` from `dpkg-shlibdeps`. `tools/build-deb-chroot.sh [SUITE] [OUTDIR]` builds committed `HEAD` in a clean `mmdebstrap` chroot (g++, smoke-installs and imports; output `dist/`, gitignored) so `Depends:` match the target suite. See `docs/user/imagestore-cli.md`.
 
 - **Compiler**: clang++ preferred (auto-selected), g++ fallback — both supported; override with `-DCMAKE_CXX_COMPILER=...` or `CXX` env var
 - **Warnings**: `-Wall -Wextra -Wpedantic -Werror` on all first-party targets (set centrally in the root `CMakeLists.txt`; FetchContent deps are `SYSTEM`). Disable `-Werror` with `-DIMAGER_WERROR=OFF` (default `ON`), e.g. when packaging against a newer compiler

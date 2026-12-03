@@ -54,3 +54,6 @@ resume.sh
 # Sanitized failure diagnostics from standalone E2E scripts.
 /e2e-artifacts/
 /e2e-ci-artifacts/
+
+# Packages produced by tools/build-deb-chroot.sh.
+/dist/

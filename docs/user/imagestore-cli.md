@@ -13,6 +13,14 @@ sudo apt install ./build-package/imagestore_0.1.0_amd64.deb
 
 The package installs `/usr/bin/imagestore` plus `/usr/share/doc/imagestore/` (this guide, the [Configuration Guide](configuration.md), and `examples/imagestore.toml`). Runtime library dependencies (libheif, libavformat, LibRaw, ...) are computed by `dpkg-shlibdeps`, so `apt` pulls them in. Copy the example to `~/.imagestore.toml` (the default config location) and edit the paths. The version comes from `project(... VERSION)` in the root `CMakeLists.txt`; override the maintainer with `-DIMAGER_DEB_MAINTAINER="Name <email>"`.
 
+A package built this way depends on the library versions installed on the build host. To build for a specific Debian suite instead, use the clean-chroot script:
+
+```bash
+tools/build-deb-chroot.sh [SUITE] [OUTDIR]   # defaults: testing, ./dist
+```
+
+It builds the committed `HEAD` (via `git archive`, not the working tree) inside a fresh unprivileged chroot (`mmdebstrap --mode=unshare`, no root required), so `Depends:` matches that suite's current libraries. It then installs the package with `apt` inside the chroot and runs a smoke import of JPEG, HEIC and MOV fixtures before copying the `.deb` to `OUTDIR`. Requirements: `mmdebstrap`, subuid/subgid ranges for your user, and network access (Debian mirror and GitHub for the FetchContent dependencies). It compiles with `g++` rather than the default `clang++`, because LibRaw's `-fopenmp` would otherwise mix LLVM libomp with LibRaw's GCC libgomp.
+
 ## Synopsis
 
 ```
