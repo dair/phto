@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -82,7 +83,8 @@ struct FreeDeleter {
 struct Reader {
   ErrorManager em{};
   jpeg_decompress_struct cinfo{};
-  FilePtr file;
+  FilePtr file;                   // file source; null for a memory source
+  std::span<const uint8_t> bytes; // memory source (jpeg_mem_src), unused for a file
   bool created{false};
   CancelHook hook{};
   std::vector<uint8_t> row;
@@ -93,6 +95,13 @@ struct Reader {
     if (!file) {
       throw CodecException(CodecErrorCode::OpenFailed, "cannot open " + path.string());
     }
+    cinfo.err = jpeg_std_error(&em.pub);
+    em.pub.error_exit = onError;
+    em.pub.emit_message = onMessage;
+  }
+
+  explicit Reader(std::span<const uint8_t> data)
+    : bytes(data) {
     cinfo.err = jpeg_std_error(&em.pub);
     em.pub.error_exit = onError;
     em.pub.emit_message = onMessage;
@@ -163,7 +172,11 @@ bool openHeader(Reader& r) {
   }
   r.created = true;
   jpeg_create_decompress(&r.cinfo);
-  jpeg_stdio_src(&r.cinfo, r.file.get());
+  if (r.file) {
+    jpeg_stdio_src(&r.cinfo, r.file.get());
+  } else {
+    jpeg_mem_src(&r.cinfo, r.bytes.data(), r.bytes.size());
+  }
   jpeg_save_markers(&r.cinfo, JPEG_APP0 + 1, 0xFFFF);
   jpeg_save_markers(&r.cinfo, JPEG_APP0 + 2, 0xFFFF);
   return jpeg_read_header(&r.cinfo, TRUE) == JPEG_HEADER_OK;
@@ -325,6 +338,12 @@ ProbeResult probeJpeg(const std::filesystem::path& path) {
   return describe(r);
 }
 
+ProbeResult probeJpeg(std::span<const uint8_t> bytes) {
+  Reader r(bytes);
+  open(r);
+  return describe(r);
+}
+
 JpegScale chooseJpegScale(Extent src, Extent dst) noexcept {
   const auto scaled = [](uint32_t dim, unsigned num) {
     return static_cast<uint32_t>((uint64_t{dim} * num + 7) / 8);
@@ -351,13 +370,18 @@ size_t estimateJpegMemory(const ProbeResult& probe, Extent target) {
   return satAdd(total, finishBytes(target, probe.format));
 }
 
-DecodeResult decodeJpeg(const std::filesystem::path& path, uint8_t scaleNum, Resampler& sink) {
+namespace {
+
+void checkScale(uint8_t scaleNum) {
   if (scaleNum < 1 || scaleNum > 8) {
     throw CodecException(CodecErrorCode::InvalidArgument, "JPEG scale must be 1..8 (over 8)");
   }
-  Reader r(path);
+}
+
+DecodeResult decodeFrom(Reader& r, uint8_t scaleNum, Resampler& sink) {
   open(r);
   DecodeResult result{};
+  result.path = DecodePath::JpegScaled;
   const ProbeResult header = describe(r);
   if (!selectScale(r, scaleNum)) {
     fail(CodecErrorCode::Corrupt, r.em, "JPEG scale");
@@ -382,6 +406,20 @@ DecodeResult decodeJpeg(const std::filesystem::path& path, uint8_t scaleNum, Res
     result.status = ResampleStatus::Cancelled;
   }
   return result;
+}
+
+} // namespace
+
+DecodeResult decodeJpeg(const std::filesystem::path& path, uint8_t scaleNum, Resampler& sink) {
+  checkScale(scaleNum);
+  Reader r(path);
+  return decodeFrom(r, scaleNum, sink);
+}
+
+DecodeResult decodeJpeg(std::span<const uint8_t> bytes, uint8_t scaleNum, Resampler& sink) {
+  checkScale(scaleNum);
+  Reader r(bytes);
+  return decodeFrom(r, scaleNum, sink);
 }
 
 EncodeResult encodeJpeg(const Image& img, Preset preset, std::span<const uint8_t> icc) {

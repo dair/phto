@@ -58,6 +58,8 @@ const char* codeName(transcode::CodecErrorCode c) {
       return "EncodeFailed";
     case transcode::CodecErrorCode::OutOfMemory:
       return "OutOfMemory";
+    case transcode::CodecErrorCode::TooLarge:
+      return "TooLarge";
   }
   return "?";
 }

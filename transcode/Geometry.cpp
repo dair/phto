@@ -29,4 +29,14 @@ uint32_t boxFactor(uint32_t srcW, uint32_t srcH, uint32_t dstW, uint32_t dstH) n
   return static_cast<uint32_t>(std::max<uint64_t>(k, 1));
 }
 
+bool aspectWithinOnePercent(Extent a, Extent b) noexcept {
+  if (a.width == 0 || a.height == 0 || b.width == 0 || b.height == 0) {
+    return false;
+  }
+  const uint64_t lhs = uint64_t{a.width} * b.height; // a.w/a.h vs b.w/b.h, cross-multiplied
+  const uint64_t rhs = uint64_t{b.width} * a.height;
+  const uint64_t diff = lhs > rhs ? lhs - rhs : rhs - lhs;
+  return diff <= rhs / 100; // diff * 100 <= rhs for integers, without overflow
+}
+
 } // namespace transcode

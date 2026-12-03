@@ -362,6 +362,7 @@ DecodeResult decodePng(const std::filesystem::path& path, Resampler& sink) {
     r.row.resize(rowBytes);
   }
   DecodeResult result{};
+  result.path = DecodePath::Png;
   result.size = header.size();
   result.icc = header.icc;
   result.orientation = header.orientation;

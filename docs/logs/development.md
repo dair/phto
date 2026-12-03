@@ -347,3 +347,15 @@
 - **Task**: Cooperative cancellation for progressive JPEG `jpeg_start_decompress` and the Adam7 read.
 - **Outcome**: `Resampler::pollCancel()` (public, sticky). JPEG installs a libjpeg `progress_monitor` that polls it and longjmps through the error manager with a `cancelled` flag; `decodeJpeg` reports `DecodeResult::status == Cancelled` instead of throwing. PNG polls once per row in every Adam7 pass. The cancel check is now polled twice per JPEG row (progress hook and pushRow).
 - **Next Step**: t3-test adds cancel tests; lead runs the full ctest.
+
+## [2026-12-03 21:00] - Plan 0023 step 4: HEIC and NEF decoders
+- **Agent**: cpp-spec-coder (t4-dev)
+- **Task**: `HeicDecoder` and `NefDecoder` (one TU per library) with probe, pure source selection, memory estimate and streaming decode; no pipeline, no server change.
+- **Outcome**: Two phases: `probeHeic`/`probeNef` (headers only) + pure `selectHeicSource`/`selectNefSource` (smallest qualifying candidate, aspect within 1 %, NEF Full needs a preview >= 90 % of the raw size) then `decodeHeic`/`decodeNef(path, selection, DecodeLimits, cancel, SinkFactory)`. A `Resampler::CancelCheck` parameter was added to the decode calls (the sink does not exist before the decoded size is known, so pre-decode and LibRaw-progress polling cannot use it). HEIC: libheif applies transformations, 1 decoding thread, security limits from `DecodeLimits`, ICC from the decoded item (thumbnail falls back to the primary), nclx P3/BT.2020 sets `wideGamutUntagged`. NEF: preview via `unpack_thumb_ex` + new `probeJpeg`/`decodeJpeg` memory-span overloads, DCT scale chosen in the selection (`NefSelection.scaleNum`); HalfSize/Full via LibRaw (`user_flip=-1`, sRGB, 8 bit, `dcraw_make_mem_image`, progress callback cancel). Findings: LibRaw's half-size output rounds down (3039 -> 1519), so the HalfSize rule uses floor(rawLong/2); `libraw_adjust_sizes_info_only` is used only by the probe (it advances LibRaw's progress state, so it must not precede `unpack`). `DecodeResult.path` (`DecodePath`) is set for JPEG/PNG too; `CodecErrorCode::TooLarge` added; `aspectWithinOnePercent`/`longEdge` added to Geometry. clang build warning-free, g++ -O2 -fsyntax-only -Werror clean for the touched TUs, `transcode_tests` pass (fixture smoke tests in `DecoderSanityTest`).
+- **Next Step**: t4-test comprehensive suite and mutation check; lead runs the full ctest and commits.
+
+## [2026-12-03 22:00] - Plan 0023 step 4: HEIC strict decoding (lead ruling)
+- **Agent**: cpp-spec-coder (t4-dev)
+- **Task**: Make `decodeHeic` strict like the ingest validator.
+- **Outcome**: `strict_decoding = 1`; any libheif decoding warning on the decoded image is `CodecException(Corrupt)`. A damaged thumbnail (the validator only decodes the primary) also throws Corrupt, so the pipeline may retry with the primary. Also exposed `orientationFromFlip(int)` in `NefDecoder.h`. Not yet built (t4-test owns the build).
+- **Next Step**: t4-test rebuilds and tests truncated HEIC -> Corrupt.

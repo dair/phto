@@ -71,7 +71,30 @@ add_executable(transcode_tests
     CodecErrorTest.cpp
     CodecCancelTest.cpp
     CodecEstimateTest.cpp
+    HeicNefSupport.cpp
+    HeicNefDecode.cpp
+    HeicTestUtil.cpp
+    HeicFixtures.cpp
+    NefFixtures.cpp
+    HeicSelectTest.cpp
+    HeicProbeTest.cpp
+    HeicDecodeTest.cpp
+    HeicColourTest.cpp
+    HeicErrorTest.cpp
+    HeicCancelTest.cpp
+    NefSelectTest.cpp
+    NefSelectFullTest.cpp
+    NefProbeTest.cpp
+    NefDecodeTest.cpp
+    NefErrorTest.cpp
+    NefCancelTest.cpp
+    HeicNefEstimateTest.cpp
 )
+
+# HEIC/NEF tests build HEIC fixtures with libheif and read NEF references with LibRaw directly (same rule).
+find_package(libheif REQUIRED)
+find_library(TRANSCODE_TEST_LIBRAW_LIBRARY NAMES raw REQUIRED)
+find_path(TRANSCODE_TEST_LIBRAW_INCLUDE_DIR libraw/libraw.h REQUIRED)
 
 # Codec tests build fixtures and check outputs with libjpeg/libpng directly (plan 0027 §3 independence rule).
 find_package(JPEG REQUIRED)
@@ -79,10 +102,12 @@ find_package(PNG REQUIRED)
 target_compile_definitions(transcode_tests PRIVATE
     TRANSCODE_TEST_JPEG="${CMAKE_SOURCE_DIR}/validations/jpeg/test/testimg.jpg"
     TRANSCODE_TEST_PNG="${CMAKE_SOURCE_DIR}/validations/png/test/testimg.png"
+    TRANSCODE_TEST_HEIC="${CMAKE_SOURCE_DIR}/validations/heic/test/fixtures/valid.heic"
+    TRANSCODE_TEST_NEF="${CMAKE_SOURCE_DIR}/validations/nef/test/fixtures/valid.nef"
 )
 
 target_include_directories(transcode_tests
-    PRIVATE ${CPPUNIT_INCLUDE_DIRS}
+    PRIVATE ${CPPUNIT_INCLUDE_DIRS} ${TRANSCODE_TEST_LIBRAW_INCLUDE_DIR}
 )
 
 target_link_libraries(transcode_tests
@@ -90,8 +115,11 @@ target_link_libraries(transcode_tests
         transcode_lib
         JPEG::JPEG
         PNG::PNG
+        heif
+        ${TRANSCODE_TEST_LIBRAW_LIBRARY}
         ${CPPUNIT_LIBRARIES}
 )
 
 include(CTest)
 add_test(NAME transcode_tests COMMAND transcode_tests)
+set_tests_properties(transcode_tests PROPERTIES ENVIRONMENT "LSAN_OPTIONS=suppressions=${CMAKE_CURRENT_SOURCE_DIR}/lsan.supp")

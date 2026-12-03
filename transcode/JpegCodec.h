@@ -23,6 +23,9 @@ namespace transcode {
 /// the first APP1 "Exif\0\0" segment, and the ICC profile (dropped for CMYK/YCCK). Allocates no pixel buffers.
 ProbeResult probeJpeg(const std::filesystem::path& path);
 
+/// Same for JPEG bytes in memory (jpeg_mem_src, no copy: `bytes` must outlive the call). Used for NEF previews.
+ProbeResult probeJpeg(std::span<const uint8_t> bytes);
+
 /// The smallest scale_num/8 (1..8) whose scaled size, ceil(dim * num / 8), is >= `dst` in BOTH dimensions;
 /// 8 when none is (dst larger than src). Pure; decodeJpeg verifies the size against jpeg_calc_output_dimensions.
 JpegScale chooseJpegScale(Extent src, Extent dst) noexcept;
@@ -38,6 +41,9 @@ size_t estimateJpegMemory(const ProbeResult& probe, Extent target);
 /// read; the result then has status Cancelled (not an exception). Stops after the first non-Ok pushRow; the caller
 /// calls sink.finish()/release(). Throws InvalidArgument when `sink` does not match the library's output size/layout.
 DecodeResult decodeJpeg(const std::filesystem::path& path, uint8_t scaleNum, Resampler& sink);
+
+/// Same for JPEG bytes in memory; `bytes` must outlive the call. Shares every code path with the file variant.
+DecodeResult decodeJpeg(std::span<const uint8_t> bytes, uint8_t scaleNum, Resampler& sink);
 
 /// Encodes `img` (Gray, Rgb or Rgba; RGBA is composited on white) as JFIF with 4:2:0 subsampling:
 /// Thumb q80 baseline optimized, Preview q85 progressive, Full q90 baseline. Only APP0 and, when `icc` is not

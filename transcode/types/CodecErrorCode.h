@@ -2,7 +2,7 @@
 
 namespace transcode {
 
-/// Reasons a JPEG/PNG codec call fails (see CodecException).
+/// Reasons a codec call fails (see CodecException).
 enum class CodecErrorCode {
   OpenFailed,      ///< the file cannot be opened
   Corrupt,         ///< the codec library rejected the data (also its integrity warnings)
@@ -10,6 +10,7 @@ enum class CodecErrorCode {
   InvalidArgument, ///< caller error: empty image, bad scale, Resampler size/format differs from the decode size
   EncodeFailed,    ///< the codec library failed while writing
   OutOfMemory,     ///< the codec library could not allocate
+  TooLarge,        ///< HEIC/NEF: the library refused the decode because of a DecodeLimits bound (pixels, memory)
 };
 
 } // namespace transcode

@@ -7,7 +7,7 @@
 
 namespace transcode {
 
-/// Thrown by the JPEG and PNG codecs; the library's own message is part of what().
+/// Thrown by the codecs (JPEG, PNG, HEIC, NEF); the library's own message is part of what().
 class CodecException: public std::runtime_error {
 public:
   CodecException(CodecErrorCode code, const std::string& message);

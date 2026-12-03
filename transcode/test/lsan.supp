@@ -1,0 +1,4 @@
+# LeakSanitizer suppressions for transcode_tests (ASan builds only).
+# The test fixtures encode HEIC through libheif's x265 plugin. x265 leaks one small block per encoder
+# internally even though the fixture helper releases the libheif encoder; production code never encodes HEVC.
+leak:libx265
