@@ -4,9 +4,15 @@ cmake_minimum_required(VERSION 3.28)
 # (plan 0023). Independent of Crow and libimager.
 add_library(transcode_lib
     Accept.cpp
+    Exif.cpp
+    Geometry.cpp
+    Image.cpp
     Mime.cpp
     Negotiation.cpp
+    Orient.cpp
     Parse.cpp
+    PixelException.cpp
+    Resampler.cpp
     Source.cpp
 )
 

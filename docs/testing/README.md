@@ -37,6 +37,7 @@ Cross-cutting test structure, build/run commands, and conventions live in
 | Server request metrics — admin `/stats` sections, Prometheus `/metrics` (`server_metrics_test`, 87 checks) | [metrics.md](metrics.md) | complete | 6/6 (100%) |
 | Fix step fx2 — HEIC truncation, duplicate id from `addFile`, `--memory-report` shutdown (`ImagerTests`, `server_heic_test`, `imagestore_cli_tests`) | [fixes-fx2.md](fixes-fx2.md) | complete | 3/3 (100%) |
 | Transcode negotiation core — `negotiate()`, Accept parsing, param/ext parsing (0023.TRANSCODING §5, step 1; `transcode_tests`) | [transcode-negotiation.md](transcode-negotiation.md) | complete | 11/11 (100%) |
+| Transcode pixel primitives — `Image`, `Resampler` (box + Lanczos-3), `Orientation`, `Exif` (0023.TRANSCODING §4.2/§4.4, step 2; `transcode_tests`) | [transcode-pixels.md](transcode-pixels.md) | complete | 12/12 (100%) |
 
 ## End-to-end suite
 

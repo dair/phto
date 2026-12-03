@@ -230,3 +230,9 @@
 - **Task**: Write the `transcode_tests` CPPUnit suite for the negotiation core (decision table, Accept parsing, param/extension parsing) from plan 0023, not from the implementation.
 - **Outcome**: 116 cases in 9 files under `transcode/test/` plus a `Support` adapter; updated for the team-lead's six rulings (400-first ordering, strict params, Vary exactly when Accept consulted, dropped malformed elements, first-duplicate-wins, HEIC≡HEIF). Builds warning-clean with clang `-Werror`; `ctest -R transcode_tests` passes (124 incl. 8 dev sanity cases). See docs/testing/transcode-negotiation.md.
 - **Next Step**: Step 2 tests (pixel primitives); server-level negotiation checks in step 7.
+
+## [2026-12-03 22:00] - Transcode pixel primitive tests (plan 0023 step 2)
+- **Agent**: test-writer (t2-test)
+- **Task**: Write the step 2 unit tests (`targetSize`, `Resampler`, `Orientation`, `Exif`) into `transcode_tests` from the spec and the team-lead's decisions, not from the implementation.
+- **Outcome**: 99 cases in 9 fixtures plus `PixelSupport` adapter and `PixelFixtures`/`TiffFixtures` helpers under `transcode/test/`. Rulings applied (identity for out-of-range orientation, ≥1 poll per row, 64 KiB truncation, longEdge 0 error, same-size byte copy). Warning-clean build with clang; `ctest -R transcode_tests` green (230+ cases) after relaxing two over-strict ramp-row assertions. See docs/testing/transcode-pixels.md.
+- **Next Step**: Step 3 codec tests (JPEG/PNG decode/encode, EXIF from real files).

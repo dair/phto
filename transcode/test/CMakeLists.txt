@@ -41,6 +41,19 @@ add_executable(transcode_tests
     ParamParsingTest.cpp
     NegotiateRequestTest.cpp
     SanityTest.cpp
+    PixelSanityTest.cpp
+    PixelSupport.cpp
+    PixelFixtures.cpp
+    TiffFixtures.cpp
+    TargetSizeTest.cpp
+    ResamplerSizeTest.cpp
+    ResamplerQualityTest.cpp
+    ResamplerAlphaTest.cpp
+    ResamplerStreamingTest.cpp
+    ResamplerErrorTest.cpp
+    OrientationTest.cpp
+    ExifTest.cpp
+    ExifMalformedTest.cpp
 )
 
 target_include_directories(transcode_tests
