@@ -224,3 +224,9 @@
 - **Task**: Write tests for the AAE sidecar collision fix (keep-all semantics, `<parentId>_<aaeId>.aae`, legacy compat).
 - **Outcome**: `AaeSidecarIntegrityTest.cpp` (16 cases, naming-independent integrity helper) and `server_aae_sidecars_test` (32 checks, port 19720). Failed on old code (12 imager_tests, 7 server checks), pass with the fix. 46/46 on clang x2 and g++ x1. See docs/testing/aae-sidecars.md.
 - **Next Step**: None.
+
+## [2026-12-03 20:00] - Transcode negotiation core tests (plan 0023 step 1)
+- **Agent**: test-writer (t1-test)
+- **Task**: Write the `transcode_tests` CPPUnit suite for the negotiation core (decision table, Accept parsing, param/extension parsing) from plan 0023, not from the implementation.
+- **Outcome**: 116 cases in 9 files under `transcode/test/` plus a `Support` adapter; updated for the team-lead's six rulings (400-first ordering, strict params, Vary exactly when Accept consulted, dropped malformed elements, first-duplicate-wins, HEIC≡HEIF). Builds warning-clean with clang `-Werror`; `ctest -R transcode_tests` passes (124 incl. 8 dev sanity cases). See docs/testing/transcode-negotiation.md.
+- **Next Step**: Step 2 tests (pixel primitives); server-level negotiation checks in step 7.
