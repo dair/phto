@@ -271,6 +271,22 @@ Resampler::~Resampler() = default;
 Resampler::Resampler(Resampler&&) noexcept = default;
 Resampler& Resampler::operator=(Resampler&&) noexcept = default;
 
+uint32_t Resampler::srcWidth() const noexcept {
+  return m_impl->srcW;
+}
+
+uint32_t Resampler::srcHeight() const noexcept {
+  return m_impl->srcH;
+}
+
+PixelFormat Resampler::format() const noexcept {
+  return m_impl->ch == 1 ? PixelFormat::Gray : (m_impl->ch == 3 ? PixelFormat::Rgb : PixelFormat::Rgba);
+}
+
+bool Resampler::pollCancel() {
+  return m_impl->pollCancel();
+}
+
 ResampleStatus Resampler::pushRow(const uint8_t* row) {
   Impl& s = *m_impl;
   if (s.pollCancel()) {

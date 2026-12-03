@@ -45,6 +45,15 @@ public:
   Resampler(const Resampler&) = delete;
   Resampler& operator=(const Resampler&) = delete;
 
+  /// Declared source size and layout, so decoders can verify they feed matching rows.
+  uint32_t srcWidth() const noexcept;
+  uint32_t srcHeight() const noexcept;
+  PixelFormat format() const noexcept;
+
+  /// Runs the cancel check now; true once it has fired (sticky: later pushRow/finish report Cancelled). For decoders
+  /// to poll during phases that push no rows.
+  bool pollCancel();
+
   /// Feeds the next source row: srcWidth x channels bytes. Ok; Cancelled (check fired, sticky);
   /// TooManyRows (all srcHeight rows already pushed; row ignored); NullRow.
   ResampleStatus pushRow(const uint8_t* row);

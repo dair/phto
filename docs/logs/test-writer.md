@@ -236,3 +236,10 @@
 - **Task**: Write the step 2 unit tests (`targetSize`, `Resampler`, `Orientation`, `Exif`) into `transcode_tests` from the spec and the team-lead's decisions, not from the implementation.
 - **Outcome**: 99 cases in 9 fixtures plus `PixelSupport` adapter and `PixelFixtures`/`TiffFixtures` helpers under `transcode/test/`. Rulings applied (identity for out-of-range orientation, ≥1 poll per row, 64 KiB truncation, longEdge 0 error, same-size byte copy). Warning-clean build with clang; `ctest -R transcode_tests` green (230+ cases) after relaxing two over-strict ramp-row assertions. See docs/testing/transcode-pixels.md.
 - **Next Step**: Step 3 codec tests (JPEG/PNG decode/encode, EXIF from real files).
+
+## [2026-12-03 23:30] - Transcode JPEG/PNG codec tests (plan 0023 step 3)
+- **Agent**: test-writer (t3-test)
+- **Task**: Write the step 3 codec tests (JPEG/PNG probe, estimate, decode, encode) into `transcode_tests` from the spec, 0027 TC-U03 and the team-lead's nine decisions, with fixtures and output checks built from raw libjpeg/libpng.
+- **Outcome**: 115 cases in 11 fixtures plus `CodecSupport` adapter and `RawJpeg`/`RawPng`/`RawPngSpec`/`CodecFixtures` helpers. First run against the implementation: 6 of 350 failing, all test-side (libpng rejects ICC profiles shorter than 176 bytes or with an empty tag table; estimate monotonicity compared different aspect ratios); fixed, then green (352 cases). Mutation check recorded in docs/testing/transcode-codecs.md. See that file.
+- **Next Step**: Step 4 tests (HEIC/NEF decoders); step 5 pipeline and measurement tests.
+

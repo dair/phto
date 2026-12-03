@@ -54,6 +54,31 @@ add_executable(transcode_tests
     OrientationTest.cpp
     ExifTest.cpp
     ExifMalformedTest.cpp
+    CodecSanityTest.cpp
+    CodecSupport.cpp
+    CodecFixtures.cpp
+    RawJpeg.cpp
+    RawPng.cpp
+    RawPngSpec.cpp
+    JpegScaleTest.cpp
+    JpegDecodeTest.cpp
+    JpegProbeTest.cpp
+    JpegEncodeTest.cpp
+    JpegMetadataTest.cpp
+    PngDecodeTest.cpp
+    PngProbeTest.cpp
+    PngEncodeTest.cpp
+    CodecErrorTest.cpp
+    CodecCancelTest.cpp
+    CodecEstimateTest.cpp
+)
+
+# Codec tests build fixtures and check outputs with libjpeg/libpng directly (plan 0027 §3 independence rule).
+find_package(JPEG REQUIRED)
+find_package(PNG REQUIRED)
+target_compile_definitions(transcode_tests PRIVATE
+    TRANSCODE_TEST_JPEG="${CMAKE_SOURCE_DIR}/validations/jpeg/test/testimg.jpg"
+    TRANSCODE_TEST_PNG="${CMAKE_SOURCE_DIR}/validations/png/test/testimg.png"
 )
 
 target_include_directories(transcode_tests
@@ -63,6 +88,8 @@ target_include_directories(transcode_tests
 target_link_libraries(transcode_tests
     PRIVATE
         transcode_lib
+        JPEG::JPEG
+        PNG::PNG
         ${CPPUNIT_LIBRARIES}
 )
 
