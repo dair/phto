@@ -238,8 +238,9 @@ size_t estimateHeicMemory(const HeicProbe& probe, HeicSelection selection, Exten
     return std::numeric_limits<size_t>::max();
   }
   const PixelFormat format = probe.hasAlpha ? PixelFormat::Rgba : PixelFormat::Rgb;
-  // libheif planes + the interleaved output of the whole item; measured 60-80 MiB at 12 MP (plan 0018)
-  size_t total = satAdd(CODEC_OVERHEAD_BYTES, satMul(satMul(src.width, src.height), probe.hasAlpha ? 8 : 6));
+  // libheif/libde265 planes + the interleaved output of the whole item. Calibrated in plan 0023 step 5: peak RSS growth
+  // was 7.3-7.8 B per source pixel (12 MP and 48 MP x265, 12 MP tiled iPhone-style grid); 9 B (RGBA 11) adds ~15 %.
+  size_t total = satAdd(CODEC_OVERHEAD_BYTES, satMul(satMul(src.width, src.height), probe.hasAlpha ? 11 : 9));
   total = satAdd(total, resamplerBytes(src, target, format));
   return satAdd(total, finishBytes(target, format));
 }

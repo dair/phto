@@ -12,6 +12,7 @@ How to build, configure, run, and operate the `imagerd` HTTP(S) daemon. The endp
 - [Native TLS](#native-tls)
 - [Reverse proxy](#reverse-proxy)
 - [Large uploads and memory](#large-uploads-and-memory)
+- [Rendition memory](#rendition-memory)
 - [Backups and multiple targets](#backups-and-multiple-targets)
 - [Logging](#logging)
 - [Monitoring](#monitoring)
@@ -195,6 +196,8 @@ Restart=on-failure
 TimeoutStopSec=40
 # Uploads are spooled to the temp dir; give it room (see Large uploads)
 PrivateTmp=false
+# LibRaw (NEF transcoding) starts one OpenMP thread per core; see Rendition memory
+Environment=OMP_NUM_THREADS=2
 
 [Install]
 WantedBy=multi-user.target
@@ -312,6 +315,60 @@ HEIC decoding (libheif + libde265) uses worker threads that allocate large plane
 Throughput is unchanged (5 files/s at `--jobs 1`, 14 files/s at 8 jobs). Budget roughly 60-80 MiB per concurrent HEIC decode of a 12 MP image after the cap; an all-HEIC workload at the default 8 jobs needs about 600 MiB in total.
 
 To override the cap, set the `MALLOC_ARENA_MAX` environment variable (for example `Environment=MALLOC_ARENA_MAX=4` in the systemd unit). If it is set, the built-in cap is not applied. Raising it bought nothing measurable here: in a single-thread decode loop, 4 arenas used about 150 MiB and 8 used about 200 MiB, against about 110 MiB at 2.
+
+### Rendition memory
+
+Image renditions (`thumb`, `preview`, `full` derivatives, [plan 0023](../plan/0023.TRANSCODING.md)) decode the source on the thread that handles the request (or the background thumbnail worker). They are separate from the validator decodes above and add to them. Each job reserves its **estimate** from the memory budget before it decodes (`transcode::planRendition`; the same figure becomes the libheif `max_total_memory` and LibRaw `max_raw_memory_mb` limit after a safety margin of 25 % + 8 MiB, capped at the budget). A source over `max_source_megapixels`, or an estimate over the whole budget, is `TooLarge`.
+
+Measured with `transcode_measure` (one plan + run per process, `transcode/tools/`): peak RSS growth (`ru_maxrss` after minus before planning), wall time on an 8-core machine, maximum thread count seen by a 2 ms sampler (it counts the main thread and the sampler, so a single-threaded job reads 2). `capMallocArenas()` was applied as in `imagerd`. Sources: synthetic files from `transcode_genfixtures` (smooth gradients plus noise; JPEG q90, PNG zlib level 3, HEIC x265 q70 without thumbnail), the repository's `valid.heic` (3024x4032, 48 tile grid) and `valid.nef` (Nikon D40, 3037x2014 raw, 6.1 MP). Sizes in MiB; `ratio` = estimate / measured.
+
+| Source | Path | Preset -> output | Estimate | Measured | Ratio | Time (ms) | Threads |
+|--------|------|------------------|---------:|---------:|------:|----------:|--------:|
+| JPEG baseline 24 MP | DCT-scaled | thumb -> JPEG | 4.4 | 2.2 | 2.0 | 82 | 2 |
+| | | preview -> JPEG | 27.2 | 17.8 | 1.5 | 479 | 2 |
+| | | full -> JPEG | 210.2 | 82.1 | 2.6 | 138 | 2 |
+| | | full -> PNG | 210.2 | 104.1 | 2.0 | 4132 | 2 |
+| JPEG progressive 24 MP | DCT-scaled | thumb -> JPEG | 141.7 | 70.1 | 2.0 | 195 | 2 |
+| | | preview -> JPEG | 164.6 | 77.9 | 2.1 | 585 | 2 |
+| | | full -> JPEG | 347.5 | 139.5 | 2.5 | 242 | 2 |
+| PNG RGB 24 MP | row decode | thumb -> PNG | 3.7 | 1.9 | 1.9 | 518 | 2 |
+| | | preview -> PNG | 26.7 | 15.0 | 1.8 | 2444 | 2 |
+| | | full -> PNG | 209.5 | 103.5 | 2.0 | 4181 | 2 |
+| | | full -> JPEG | 209.5 | 82.0 | 2.6 | 311 | 2 |
+| PNG Adam7 RGBA 12 MP | whole image | thumb -> PNG | 56.0 | 47.5 | 1.2 | 466 | 2 |
+| | | preview -> PNG | 90.3 | 59.3 | 1.5 | 2180 | 2 |
+| | | full -> PNG | 192.1 | 93.2 | 2.1 | 2623 | 2 |
+| HEIC 12 MP (x265) | primary | preview -> JPEG | 132.5 | 87.1 | 1.5 | 1380 | 3 |
+| | | full -> JPEG | 208.9 | 110.1 | 1.9 | 498 | 3 |
+| HEIC 48 MP (x265) | primary | preview -> JPEG | 441.7 | 335.6 | 1.3 | 4469 | 3 |
+| | | full -> JPEG | 827.8 | 427.3 | 1.9 | 1957 | 3 |
+| `valid.heic` 12.2 MP (grid) | primary (no usable thumbnail) | thumb -> JPEG | 108.4 | 90.3 | 1.2 | 674 | 51 |
+| | | preview -> JPEG | 134.1 | 90.2 | 1.5 | 1456 | 51 |
+| | | full -> JPEG | 212.0 | 107.8 | 2.0 | 504 | 51 |
+| `valid.nef` D40 6.1 MP | embedded preview | thumb -> JPEG | 3.8 | 3.1 | 1.2 | 28 | 2 |
+| | | preview -> JPEG | 27.5 | 19.1 | 1.4 | 440 | 2 |
+| | | full -> JPEG | 55.4 | 21.8 | 2.5 | 31 | 2 |
+| | LibRaw `half_size` (forced) | preview -> JPEG | 54.0 | 29.5 | 1.8 | 122 | 9 |
+| | LibRaw full demosaic (forced) | preview -> JPEG | 108.1 | 86.5 | 1.25 | 847 | 9 |
+| | | preview -> JPEG, `OMP_NUM_THREADS=2` | 108.1 | 78.2 | 1.4 | 872 | 3 |
+| | | full -> JPEG | 136.9 | 86.3 | 1.6 | 239 | 9 |
+| 45.4 MP NEF (8256x5504), **extrapolated** from the D40 | embedded preview, `thumb`/`preview` | | depends on the preview size, not the raw size (D40: 3008x2000 preview) | about 20 | | | |
+| | LibRaw `half_size` | thumb / preview -> JPEG | 209 / 232 | about 157 | 1.3-1.5 | | |
+| | LibRaw full demosaic | thumb / preview -> JPEG | 610 / 633 | about 580 | 1.05-1.1 | | |
+| | LibRaw full demosaic | full -> JPEG | 1001 | about 580 | 1.7 | | |
+
+How the estimate behaves and where it is conservative:
+
+- **Calibration.** The initial constants were 6 B per HEIC pixel, 13 B per NEF full-demosaic pixel and 1 B per Adam7 byte. The measurements showed the 48 MP HEIC preview (352 MB against 319 MB) and the real 12 MP HEIC thumbnail case (95 MB against 77 MB) above the estimate. Now: HEIC 9 B per decoded pixel (11 with alpha; measured 7.3-7.8), NEF full demosaic 14 B per raw pixel (measured 13.2-13.4), Adam7 PNG the decoded image plus 12.5 %. Every measured case is at or below its estimate.
+- **Cases above 2x.** Progressive JPEG assumes the coefficient array of 4:4:4 (6 B per pixel); the files measured were 4:2:0 (3 B per pixel), so a 4:4:4 progressive JPEG would use about twice what was measured. `full` derivatives (and previews that reach the source size) assume an orientation copy plus an encode buffer as large as the raw image (`finishBytes`); a measured Normal-orientation JPEG output needs one raw copy and a few MB.
+- **NEF at 45 MP is extrapolated, not measured** (no such file was available): linear in raw pixels from the D40 (13.2 B per pixel for demosaic, about 3.4 B for `half_size`). The full-resolution NEF derivative (full demosaic at 45 MP, estimate about 1.0 GiB) just fits the default 1024 MiB budget; give the budget headroom if you expect it. Most recent bodies embed a full-size preview, which avoids this path.
+- **10-bit and 16-bit HEIC** were not measured (the encoder here only writes 8-bit); libheif uses 16-bit planes for them. The library limit (estimate x 1.25 + 8 MiB) turns an underestimate into `TooLarge` instead of unbounded memory.
+- **Time.** Resampling 12 MP to 2048 px takes about 0.9 s of the HEIC preview time and PNG deflate dominates the `full -> PNG` rows.
+
+Threads and the OpenMP setting:
+
+- LibRaw in Debian is built with OpenMP, and without a limit `dcraw_process` starts one worker per core: 9 threads (main, sampler and 7 workers) on the 8-core test machine for `half_size` and full demosaic. **Set `OMP_NUM_THREADS=2`** (the unit above): the same demosaic then ran with 3 threads, the same speed (847 ms against 872 ms) and 8 MiB less memory. libgomp reads the variable before `main()`, so it cannot be set from code. Embedded-preview NEF, JPEG, PNG and 12-48 MP HEIC from a single image use no extra threads (HEIC: 1 decoding thread, 3 threads in total with the sampler).
+- **Tiled (grid) HEIC files such as iPhone photos start about one thread per tile**: `valid.heic` (48 tiles) reached 51 threads although each job asks libheif for one decoding thread. Memory was the same as for a single-image HEIC (7.7 B per pixel), but the thread count means two concurrent jobs can have around 100 threads; `ulimit -u` / `TasksMax=` should not be set too low (systemd's default `TasksMax` is far above this).
 
 ## Backups and multiple targets
 

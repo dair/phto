@@ -333,7 +333,9 @@ size_t estimatePngMemory(const ProbeResult& probe, Extent target) {
   size_t total = CODEC_OVERHEAD_BYTES;
   total = satAdd(total, satMul(probe.width, SOURCE_ROW_FACTOR * 2)); // libpng row buffers + our row
   if (probe.progressive) {
-    total = satAdd(total, satMul(satMul(probe.width, probe.height), ch));
+    // the whole decoded image; calibrated in plan 0023 step 5 (measured 1.0 x it plus library state), +12.5 % margin
+    const size_t image = satMul(satMul(probe.width, probe.height), ch);
+    total = satAdd(total, satAdd(image, image / 8));
   }
   total = satAdd(total, resamplerBytes(probe.size(), target, probe.format));
   return satAdd(total, finishBytes(target, probe.format));

@@ -304,7 +304,8 @@ size_t estimateNefMemory(const NefProbe& probe, NefSelection selection, Extent t
     case NefSourceKind::Full:
       break;
   }
-  size_t total = satAdd(CODEC_OVERHEAD_BYTES, satMul(pixels, 13)); // raw 2 + image 8 + output 3 B per pixel
+  // raw 2 + image 8 + output 3 B per pixel; plan 0023 step 5 measured 13.3 B per raw pixel on a 6 MP D40, 14 adds ~5 %
+  size_t total = satAdd(CODEC_OVERHEAD_BYTES, satMul(pixels, 14));
   total = satAdd(total, resamplerBytes(probe.rawSize, target, PixelFormat::Rgb));
   return satAdd(total, finishBytes(target, PixelFormat::Rgb));
 }

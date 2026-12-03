@@ -30,8 +30,8 @@ HeicSelection selectHeicSource(const HeicProbe& probe, uint32_t targetLongEdge) 
 /// Size of the image `selection` decodes to, per the probe; {0, 0} for a Thumbnail index outside probe.thumbnails.
 Extent heicSourceSize(const HeicProbe& probe, HeicSelection selection) noexcept;
 
-/// Peak bytes of decode + resample + encode for `selection` -> `target` (initial §8.1 figure: 6 B per decoded
-/// pixel, 8 with alpha, plus the Resampler stages and the encode buffers). SIZE_MAX for an invalid selection.
+/// Peak bytes of decode + resample + encode for `selection` -> `target` (calibrated in plan 0023 step 5: 9 B per
+/// decoded pixel, 11 with alpha, plus the Resampler stages and the encode buffers). SIZE_MAX for an invalid selection.
 size_t estimateHeicMemory(const HeicProbe& probe, HeicSelection selection, Extent target);
 
 /// Decodes `selection` as interleaved 8-bit RGB, or RGBA when the decoded item has alpha. libheif applies irot/imir/

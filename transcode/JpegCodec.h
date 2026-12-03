@@ -30,9 +30,9 @@ ProbeResult probeJpeg(std::span<const uint8_t> bytes);
 /// 8 when none is (dst larger than src). Pure; decodeJpeg verifies the size against jpeg_calc_output_dimensions.
 JpegScale chooseJpegScale(Extent src, Extent dst) noexcept;
 
-/// Peak bytes of a decode + resample + encode job for `probe` -> `target` (initial §8.1 figures, calibrated in
-/// plan step 5): scaled streaming rows, the box/Lanczos stages, the progressive coefficient buffer
-/// (2 B per source pixel and component), the output image and the encode buffer. Saturates at SIZE_MAX.
+/// Peak bytes of a decode + resample + encode job for `probe` -> `target` (calibrated in plan 0023 step 5): scaled
+/// streaming rows, the box/Lanczos stages, the progressive coefficient buffer (2 B per source pixel and component), the
+/// output image and the encode buffer. Saturates at SIZE_MAX.
 size_t estimateJpegMemory(const ProbeResult& probe, Extent target);
 
 /// Decodes `path` at scale `scaleNum`/8 and pushes the rows into `sink`, which the caller built for the scaled

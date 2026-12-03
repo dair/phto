@@ -37,9 +37,9 @@ NefProbe probeNef(const std::filesystem::path& path);
 ///  - None qualifies, Full: Full.
 NefSelection selectNefSource(const NefProbe& probe, Preset preset, uint32_t targetLongEdge) noexcept;
 
-/// Peak bytes of decode + resample + encode for `selection` -> `target` (initial §8.1 figures: preview = compressed
-/// bytes + baseline JPEG decode of the preview; HalfSize 2 + 2 + 0.75 B per raw pixel; Full 13 B per raw pixel; plus
-/// the Resampler stages and encode buffers). SIZE_MAX for a Preview index outside probe.previews.
+/// Peak bytes of decode + resample + encode for `selection` -> `target` (calibrated in plan 0023 step 5: preview =
+/// compressed bytes + baseline JPEG decode of the preview; HalfSize 2 + 2 + 0.75 B per raw pixel; Full 14 B per raw
+/// pixel; plus the Resampler stages and encode buffers). SIZE_MAX for a Preview index outside probe.previews.
 size_t estimateNefMemory(const NefProbe& probe, NefSelection selection, Extent target);
 
 /// Decodes `selection` and pushes the rows into the Resampler returned by `sinkFactory` (called with the real decoded

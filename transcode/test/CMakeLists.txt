@@ -89,6 +89,23 @@ add_executable(transcode_tests
     NefErrorTest.cpp
     NefCancelTest.cpp
     HeicNefEstimateTest.cpp
+    PipelineSupport.cpp
+    PipelineFixtures.cpp
+    PipelineChecks.cpp
+    PipelineMatrix.cpp
+    PipelineHeicDamage.cpp
+    PipelineMatrixTest.cpp
+    PipelineHeicNefTest.cpp
+    PipelineOrientationTest.cpp
+    PipelinePngExactTest.cpp
+    PipelineMetadataTest.cpp
+    PipelineLimitsTest.cpp
+    PipelineEstimateTest.cpp
+    PipelineFallbackTest.cpp
+    PipelineCancelTest.cpp
+    PipelineErrorTest.cpp
+    PipelineLeakTest.cpp
+    PipelinePlanTest.cpp
 )
 
 # HEIC/NEF tests build HEIC fixtures with libheif and read NEF references with LibRaw directly (same rule).

@@ -36,6 +36,7 @@ add_library(transcode_lib
     MemoryEstimate.cpp
     Mime.cpp
     NefDecoder.cpp
+    Pipeline.cpp
     Negotiation.cpp
     Orient.cpp
     Parse.cpp
@@ -51,4 +52,5 @@ target_include_directories(transcode_lib
 
 target_link_libraries(transcode_lib PRIVATE JPEG::JPEG PNG::PNG heif ${LIBRAW_TARGET})
 
+add_subdirectory(tools)
 add_subdirectory(test)
