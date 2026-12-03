@@ -60,7 +60,7 @@ Each plan carries its own `Status` line; this table is a summary. Per-plan desig
 | 0019 DELETE, 0020 TIMESTAMPS | Implemented |
 | 0021 REORGANIZATION | Implemented (settings hygiene done 2026-10-31) |
 | 0022 SERVER (Phase 2) | Implemented (incl. JSON access log, request ids); see [API](../user/API.md), [DEPLOYMENT](../user/DEPLOYMENT.md) |
-| 0023 TRANSCODING | Proposal, not implemented |
+| [0023 TRANSCODING](0023.TRANSCODING.md) | Design revised 2026-12-03 (images-first v1, decisions in §16; video deferred); not implemented |
 | [0024 E2E_TESTING](0024.E2E_TESTING.md) | Local Linux suite implemented; see [coverage and limits](../testing/e2e.md) |
 | [0025 E2E_REMAINING](0025.E2E_REMAINING.md) | Local follow-up coverage implemented; [28-scenario results and limits](../testing/e2e-followup.md) |
 | [0026 E2E_RECOVERY_AND_GAPS](0026.E2E_RECOVERY_AND_GAPS.md) | Local additions validated, including hour soak; [27-family results and remaining limits](../testing/e2e-next.md) |
