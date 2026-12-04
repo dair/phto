@@ -13,7 +13,7 @@ All request and response bodies are JSON (`Content-Type: application/json`) exce
 - [Validation rules](#validation-rules)
 - [Common response headers](#common-response-headers)
 - [Signed media URLs](#signed-media-urls)
-- Endpoints: [health](#get-health), [stats](#get-stats), [metrics](#get-metrics), [capabilities](#get-capabilities), [auth](#post-authlogin), [users](#get-users), [items](#put-items), [item tags](#get-itemsidtags), [global tags](#get-tags)
+- Endpoints: [health](#get-health), [stats](#get-stats), [metrics](#get-metrics), [capabilities](#get-capabilities), [library warm-up](#post-derivativeswarm), [auth](#post-authlogin), [users](#get-users), [items](#put-items), [item tags](#get-itemsidtags), [global tags](#get-tags)
 - [curl walkthrough](#curl-walkthrough)
 - [Differences from plan 0022](#differences-from-plan-0022)
 
@@ -168,7 +168,7 @@ For an admin, the same two fields plus a `server`, a `library` and a `transcode`
 - `rejected_total` counts every `401`, `413` and `429` response. `logins_total` counts `POST /auth/login` answered `200` (success) or `401`/`403` (failure). `upload_bytes_total` counts bytes accepted into the upload spool, including uploads later rejected by validation. `media_url_auth_total` counts [signed media URL](#signed-media-urls) attempts (a content `GET`/`HEAD` without `Authorization` that carries at least one of `u`, `exp`, `sig`) by outcome: `ok`; `expired` (authentic signature outside its validity window); `invalid` (missing/repeated/malformed parameter, bad signature including after a password change or user recreation, or media URLs disabled); `disabled_user` (user deleted or disabled). Failed attempts also count in `rejected_total.unauthorized`.
 - Histogram `buckets` are cumulative, `le` is in seconds, and the last bucket is `"+Inf"`. Early `413` rejections are counted in `requests` but not in `request_duration` or `in_flight_requests`.
 - `library` mirrors `Imager::metrics()` with its snake_case names (`images_added`, `validate`, `hash`, ...); see [Metrics and Monitoring](metrics.md) for the list. Library histograms use the same bucket layout (100 ns to 30 s, then `+Inf`).
-- `transcode` is `{"enabled":false}` when `[transcode]` is disabled. When enabled it holds `enabled: true`, `requests` (`thumb`/`preview`/`full` x `original`, `hit`, `miss`, `not_modified`, `busy`, `too_large`, `failed`, `unsupported`), `jobs_run`, the gauges `running`, `waiting`, `reserved_bytes`, `cache_bytes`, `cache_files`, `negative_entries`, the counters `evictions`, `write_failures`, `untagged_wide_gamut`, `eager_queued`, `eager_dropped`, and `duration` (a histogram per `source` x `size` that has samples, same bucket layout as `request_duration`). See [Metrics](metrics.md#rendition-metrics-imagerd).
+- `transcode` is `{"enabled":false}` when `[transcode]` is disabled. When enabled it holds `enabled: true`, `requests` (`thumb`/`preview`/`full` x `original`, `hit`, `miss`, `not_modified`, `busy`, `too_large`, `failed`, `unsupported`), `jobs_run`, the gauges `running`, `waiting`, `reserved_bytes`, `cache_bytes`, `cache_files`, `negative_entries`, the counters `evictions`, `write_failures`, `untagged_wide_gamut`, `eager_queued`, `eager_dropped`, the per-origin worker outcomes `eager_generated`/`eager_failed`/`eager_skipped` (upload-triggered thumbnails) and `warm_queued`/`warm_generated`/`warm_failed`/`warm_skipped`/`warm_dropped` (library warm-up), `warm` (the [warm-up status body](#post-derivativeswarm); `{"state":"disabled"}` when `[transcode]` is disabled, in which case `transcode` is `{"enabled":false,"warm":{"state":"disabled"}}`), and `duration` (a histogram per `source` x `size` that has samples, same bucket layout as `request_duration`). See [Metrics](metrics.md#rendition-metrics-imagerd).
 - Nothing user-identifying is recorded (no logins, item ids, IPs or concrete paths).
 
 Errors: `401 Unauthorized`, `500 Internal`.
@@ -466,6 +466,42 @@ Auth: Bearer (any user). Describes the renditions the server offers:
 
 Errors: `401 Unauthorized`.
 
+### POST /derivatives/warm
+
+Auth: Bearer, **admin only** (`401` without a token, `403` for a non-admin). Starts a **library warm-up**: a server-side background run that generates the `thumb` (or `preview`) rendition of every image already in the library, so the first view of each image is a cache hit. Use it once after enabling `[transcode]` on an existing library (or after bulk `imagestore` imports, which do not trigger eager thumbnails). See [Deployment: Warming an existing library](DEPLOYMENT.md#warming-an-existing-library).
+
+Query: `size=thumb|preview` (default `thumb`). `full` is rejected on purpose (it is expensive and a `full` derivative is only useful on demand), as is any other value, a repeated `size` or an encoded NUL: `400 BadRequest`.
+
+- `202 Accepted` with the [status body](#warm-up-status-body) (`"state":"running"`). The run continues after the response.
+- `409 Conflict` if a warm-up is already running: the body is the current status body plus the usual error envelope (`"error":{"code":"Conflict","message":"a warm-up is already running"}`). The request is not idempotent and never restarts or changes the running one; cancel it first to start another size.
+- `409 Conflict` with the plain error envelope and message `transcoding is disabled` when `[transcode]` is disabled.
+
+How it works: one thread pages through the library (200 items per page) and, for each image, queues the rendition that default negotiation would choose for that size (PNG for PNG sources, JPEG for everything else) into the eager worker's queue. The submitter **blocks** while the queue is half full (it never drops jobs, and the other half stays free for upload thumbnails). The worker is the same single background worker as for uploads and takes a job only when no request is waiting for a rendition slot, so **interactive requests always have priority** and a warm-up slows down only when the server is idle enough. Videos and AAE sidecars, and renditions that are already cached or remembered as failed, are skipped. The run is `done` when every queued job has completed.
+
+The state is kept in memory only: after a restart it is `idle`. Items added or deleted while the run pages through the library may be seen or missed (offset paging); a missed new image still gets its eager thumbnail from the upload, and everything else generates lazily on first view.
+
+### GET /derivatives/warm
+
+Auth: Bearer, admin only. `200` with the status body of the current or last run (`{"state":"idle",...}` before any run since start). Works when transcoding is disabled: `{"state":"disabled"}`.
+
+### DELETE /derivatives/warm
+
+Auth: Bearer, admin only. Cancels a running warm-up: listing and submitting stop, queued warm jobs are dropped (upload thumbnails stay queued) and the job that is already running finishes. The call returns when the run has ended (at most one rendition, bounded by `job_timeout_ms`) with `200` and the status body, whose `state` is `cancelled`. When nothing is running it is a no-op: `200` with the unchanged status (idempotent). A drain (SIGTERM) cancels a running warm-up in the same way.
+
+#### Warm-up status body
+
+```json
+{"state":"running","size":"thumb","scanned":4200,"queued":3100,"generated":2950,"skipped":1090,"failed":3,
+ "startedAt":1764800000,"finishedAt":null}
+```
+
+- `state`: `idle` (never run since start), `running`, `done`, `cancelled`, `failed` (the library listing itself failed, e.g. a database error; individual rendition failures only count in `failed`), or `disabled` (then it is the only field).
+- `size`: `thumb` or `preview`. `scanned`: items listed. `queued`: image items submitted to the worker. `skipped`: items already cached or negative-cached, and non-images (video, AAE). `generated` and `failed`: outcomes of this run's jobs, counted when the worker finishes them. `startedAt`/`finishedAt`: epoch seconds, `null` until set.
+- `done` means listing ended and every queued job has completed; while `running`, `queued` minus the jobs already counted in `generated`, `failed` and the worker-side part of `skipped` is the work still in flight.
+- The same body is `transcode.warm` of the admin [`GET /stats`](#get-stats); Prometheus has `phto_transcode_warm_running`, `phto_transcode_warm_generated_total` and `phto_transcode_warm_failed_total` ([metrics](metrics.md#rendition-metrics-imagerd)).
+
+Errors (all three): `401 Unauthorized`, `403 Forbidden`.
+
 ### DELETE /items/{id}
 
 Auth: Bearer (any user, not admin-only). Deletes the item from all targets and cascades to its AAE sidecars (all of them). Deleting an AAE item directly removes only that AAE. `204`. Errors: `400`, `401`, `404 NotFound`, `500`.
@@ -532,6 +568,11 @@ curl -s -i $BASE/items/$ID/content -H "$AUTH" -H 'Range: bytes=0-1023' -o /dev/n
 # Admin: create a user
 curl -s -X POST $BASE/users -H "$AUTH" \
   -d '{"login":"bob","fullName":"Bob","password":"another-pass","isAdmin":false}'
+
+# Admin: warm the thumbnails of the whole library, watch progress, cancel
+curl -s -X POST "$BASE/derivatives/warm?size=thumb" -H "$AUTH"
+curl -s $BASE/derivatives/warm -H "$AUTH"
+curl -s -X DELETE $BASE/derivatives/warm -H "$AUTH"
 
 # Delete the item
 curl -s -X DELETE $BASE/items/$ID -H "$AUTH"

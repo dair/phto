@@ -100,7 +100,26 @@ A value outside its range, or of the wrong type, makes `imagerd` exit `2` with a
 - *Threads:* a rendition runs synchronously on the request's worker thread, so keep `max_concurrent + max_waiting` well below `[server].threads` (enforced at startup); at least one worker always stays free for health checks, listings and cache hits.
 - *Memory:* `max_memory_mb` is shared by running jobs on top of the upload decode budget; see [Rendition memory](#rendition-memory). A 45 MP NEF `full` demosaic needs about 1 GiB, which fits the default budget only when it runs alone.
 - *Eager thumbnails:* with `eager_thumbnails = true` a background worker generates `thumb` after each new image upload when no request is waiting; imports through `imagestore` do not trigger it, so the first view of such images generates lazily.
-- *Shutdown:* a draining server lets renditions that are already running finish (the drain waits for them within `drain_timeout_s`, so keep it at least as long as `job_timeout_ms` if you want slow jobs to complete). Requests still waiting for a slot, and new requests that would need to generate, get `503 Retry-After: 2`; cache hits are still served. Pending eager thumbnails are dropped. After the drain the service cancels anything still running as a backstop and joins its threads; after a forced exit only files in `<cache_dir>/tmp/` can be left, and the next start removes them.
+- *Warm-up of an existing library:* see [Warming an existing library](#warming-an-existing-library).
+- *Shutdown:* a draining server lets renditions that are already running finish (the drain waits for them within `drain_timeout_s`, so keep it at least as long as `job_timeout_ms` if you want slow jobs to complete). Requests still waiting for a slot, and new requests that would need to generate, get `503 Retry-After: 2`; cache hits are still served. Pending eager thumbnails are dropped and a running warm-up is cancelled. After the drain the service cancels anything still running as a backstop and joins its threads; after a forced exit only files in `<cache_dir>/tmp/` can be left, and the next start removes them.
+
+### Warming an existing library
+
+Renditions are generated lazily, so after you **enable `[transcode]` on a library that already has photos** (or after bulk `imagestore` imports, which do not trigger eager thumbnails) the first grid view of every image generates its thumbnail on demand and a burst can answer `503`. Run a warm-up once instead; it fills the cache in the background:
+
+```bash
+# as an admin
+curl -s -X POST "https://photos.example/derivatives/warm?size=thumb" -H "Authorization: Bearer $TOKEN"
+# 202 {"state":"running","size":"thumb","scanned":0,"queued":0,...}
+curl -s https://photos.example/derivatives/warm -H "Authorization: Bearer $TOKEN"      # progress
+curl -s -X DELETE https://photos.example/derivatives/warm -H "Authorization: Bearer $TOKEN"   # cancel
+```
+
+- `size=thumb` (default) or `preview`; `full` is not offered. Run `thumb` first; `preview` is about ten times larger on disk, so add it only if you want it (it must still fit in `cache_max_mb`, or eviction removes files you just made).
+- **Interactive traffic has priority.** The warm-up runs through the same single background worker as eager thumbnails, which takes a job only when no request is waiting for a rendition slot. It does not disturb browsing; it also goes slower while people browse, and the bounded queue (half of it is reserved for uploads) never grows.
+- **Time.** One job runs at a time: about 0.03-0.2 s per JPEG or NEF thumbnail, 0.5-0.7 s per HEIC or large PNG ([measurements](#rendition-memory)), so roughly 5-10 images per second for a JPEG library and 1-2 per second for a HEIC library: 100 000 JPEG photos take about 3-6 hours, 100 000 HEIC photos about a day. Watch `generated` in the status body (or `phto_transcode_warm_generated_total`) and the cache size (about 35-50 KB per thumb).
+- A second `POST` while it runs answers `409` (check the status first). A restart (or a drain) cancels the run and forgets its state; a repeated warm-up is cheap, because renditions that are already cached are skipped without decoding the source.
+- `failed` counts renditions that could not be generated (corrupt sources, over the limits); they are remembered for 10 minutes and answer `500`/`413` on request as usual.
 
 ### Example
 

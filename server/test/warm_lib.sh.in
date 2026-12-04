@@ -1,0 +1,71 @@
+# server/test/warm_lib.sh.in — helpers of server_warm_test (plan 0023 step 10, §16.4; plan 0027 §5 TC-E10, §7).
+# Sourced by test_warm.sh.in after server_transcode_lib.sh (check/eq/get/http/prom/tstat/start_daemon/... live there).
+# Every judgement about the warm-up is made from HTTP bodies, the cache directory on disk and /metrics; nothing from
+# transcode/ or server/ is used.
+
+# ---- the warm-up endpoint -----------------------------------------------------------------------------------------
+# <verb> <prefix> [token-header|-] [query]   → <prefix>.{hdr,body,status}; "-" sends no Authorization header
+warm_call() {
+  local verb="$1" p="$2" who="${3:-$ADMIN_AUTH}" q="${4:-}" args=()
+  [ "$who" = "-" ] || args=(-H "$who")
+  http "$p" -X "$verb" "${args[@]}" "$BASE/derivatives/warm$q"
+}
+wpost() { warm_call POST "$@"; }
+wget_() { warm_call GET "$@"; }
+wdel() { warm_call DELETE "$@"; }
+
+wf() { jq_py "$1.body" "d['$2']"; } # wf <prefix> <field> of a status body
+# status_now <field> → one GET with the admin token; the field of the status body ("" when unreadable)
+status_now() {
+  wget_ "$T/sn"
+  jq_py "$T/sn.body" "d['$1']" 2>/dev/null || echo ""
+}
+state_is() { [ "$(status_now state)" = "$1" ]; }
+state_in() { local s; s=$(status_now state); [[ " $* " == *" $s "* ]]; }
+# wait_state <seconds> <state>: poll until the run reaches the state
+wait_state() { wait_for "$1" state_is "$2"; }
+wait_finished() { wait_for "$1" state_in done cancelled failed; }
+# status_json <prefix> <python-expression over d>: true iff the expression holds for the body of <prefix>
+sj() { python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1] + ".body")); sys.exit(0 if eval(sys.argv[2]) else 1)' "$1" "$2"; }
+jchk() { python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if eval(sys.argv[2]) else 1)' "$1" "$2"; }
+STATUS_KEYS="['state','size','scanned','queued','generated','skipped','failed','startedAt','finishedAt']"
+
+# counters of the last status read: "scanned queued generated skipped failed"
+counts() { jq_py "$1.body" "' '.join(str(d[k]) for k in ('scanned','queued','generated','skipped','failed'))"; }
+
+# ---- fixtures and the library -------------------------------------------------------------------------------------
+gen() { "$MAKE" "$@" || { echo "FATAL: image_make $* failed"; exit 1; }; }
+declare -A ID
+up() { # up <key> <file> <name> → ID[key]
+  ID[$1]=$(sha_of "$2")
+  upload "$T/up-$1" "$2" "$3"
+  check "upload $1 → 201" eq "$(st "$T/up-$1")" 201
+}
+items_total() { # number of items GET /items lists (paged to the end)
+  local off=0 n total=0
+  while :; do
+    get "$T/il" "/items?offset=$off&limit=500"
+    n=$(jq_py "$T/il.body" "len(d['items'])" 2>/dev/null || echo 0)
+    total=$((total + n))
+    [ "$n" -ge 500 ] || break
+    off=$((off + 500))
+  done
+  echo "$total"
+}
+# stop the running daemon (if any) and wipe the derivative cache so every key is cold again
+reset_cache() { rm -rf "$CACHE/r1" "$CACHE/tmp"; mkdir -p "$CACHE/r1" "$CACHE/tmp"; }
+
+# thumbs_present <size jpg|png> ... : how many <id>.<preset>.* files exist in the cache
+preset_files() { find "$CACHE/r1" -type f -name "*.$1.*" 2>/dev/null | wc -l; }
+cache_inventory() { find "$CACHE/r1" -type f 2>/dev/null | sort | sha256sum | cut -d' ' -f1; }
+# has_derivative <id> <preset>: a regular, non-empty cache file for the item (jpg or png)
+has_derivative() { local f; for f in jpg png; do [ -s "$(cpath "$1" "$2" "$f")" ] && return 0; done; return 1; }
+no_derivative() { ! has_derivative "$1" "$2"; }
+damage() { # damage <file> <keep-bytes>: keep the signature, replace the rest with 0xAA
+  python3 -I -c '
+import os, sys
+p, keep = sys.argv[1], int(sys.argv[2])
+head = open(p, "rb").read()[:keep]
+os.chmod(p, 0o644)
+open(p, "wb").write(head + b"\xaa" * 3000)' "$1" "$2"
+}

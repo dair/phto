@@ -1,5 +1,6 @@
 #include "TranscodeService.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <condition_variable>
@@ -35,11 +36,28 @@ struct Flight {
   TranscodeResult result;
 };
 
+/// A queued background job: an upload-triggered thumbnail (`warm` false) or a library warm-up job.
 struct EagerJob {
   std::string id;
   std::filesystem::path path;
   SourceFormat source{SourceFormat::Unknown};
+  Preset preset{Preset::Thumb};
+  bool warm{false};
+  uint64_t epoch{0}; ///< warm jobs: the cancelWarm() generation they were queued in
 };
+
+/// What the worker did with a job; counted per origin.
+enum class Outcome : size_t {
+  Generated,
+  Failed,
+  Skipped,
+  Dropped,
+};
+constexpr size_t OUTCOME_COUNT = 4;
+
+OutputFormat defaultFormat(SourceFormat source) noexcept {
+  return source == SourceFormat::Png ? OutputFormat::Png : OutputFormat::Jpeg;
+}
 
 bool isImage(SourceFormat f) noexcept {
   return f == SourceFormat::Jpeg || f == SourceFormat::Png || f == SourceFormat::Heic || f == SourceFormat::Nef;
@@ -117,6 +135,8 @@ struct TranscodeService::Impl {
   std::atomic<uint64_t> wideGamut{0};
   std::atomic<uint64_t> eagerQueued{0};
   std::atomic<uint64_t> eagerDropped{0};
+  std::atomic<uint64_t> warmQueued{0};
+  std::array<std::array<std::atomic<uint64_t>, OUTCOME_COUNT>, 2> outcomes{}; ///< [warm][Outcome]
 
   std::mutex flightsMutex;
   std::unordered_map<DerivativeKey, std::shared_ptr<Flight>, DerivativeKeyHash> flights;
@@ -127,6 +147,8 @@ struct TranscodeService::Impl {
   bool eagerStop{false};
   bool eagerBusy{false};
   bool eagerDone{false};
+  size_t warmPending{0}; ///< warm jobs queued or running (guarded by eagerMutex)
+  uint64_t warmEpoch{0}; ///< bumped by cancelWarm(); warm jobs of an older epoch are dropped (guarded by eagerMutex)
   std::thread eagerThread;
 
   void count(Preset p, RequestResult r) noexcept {
@@ -256,13 +278,16 @@ struct TranscodeService::Impl {
 
   // ---- eager thumbnails ----
 
-  void eagerProcess(const EagerJob& job) {
-    const DerivativeKey key{
-      job.id, Preset::Thumb, job.source == SourceFormat::Png ? OutputFormat::Png : OutputFormat::Jpeg
-    };
+  bool warmCancelled(const EagerJob& job) {
+    std::lock_guard lock{eagerMutex};
+    return job.warm && job.epoch != warmEpoch;
+  }
+
+  Outcome eagerProcess(const EagerJob& job) {
+    const DerivativeKey key{job.id, job.preset, defaultFormat(job.source)};
     try {
       if (cached(key)) {
-        return;
+        return Outcome::Skipped;
       }
       const RenditionPlan plan = options.plan(job.path, job.source, key.preset, key.format, limits);
       Admission::Ticket ticket;
@@ -274,30 +299,43 @@ struct TranscodeService::Impl {
         }
         if (out.status == AdmissionStatus::TooLarge) {
           negative.put(key, TranscodeStatus::TooLarge, "estimate exceeds the memory budget");
-          return;
+          return Outcome::Failed;
         }
         if (out.status == AdmissionStatus::ShuttingDown) {
-          return;
+          return Outcome::Dropped;
         }
         std::unique_lock lock{eagerMutex}; // Busy: an interactive request has priority; retry shortly
-        if (eagerCv.wait_for(lock, EAGER_RETRY, [&] { return eagerStop; })) {
-          return;
+        if (eagerCv.wait_for(lock, EAGER_RETRY, [&] { return eagerStop || (job.warm && job.epoch != warmEpoch); })) {
+          return Outcome::Dropped;
         }
+      }
+      if (warmCancelled(job)) {
+        return Outcome::Dropped;
       }
       auto flight = std::make_shared<Flight>();
       {
         std::lock_guard lock{flightsMutex};
         if (!flights.try_emplace(key, flight).second) {
-          return; // an interactive request is already generating this key
+          return Outcome::Skipped; // an interactive request is already generating this key
         }
       }
       if (auto c = cached(key)) { // published or failed between our first check and the registration
         finish(key, flight, *c);
-        return;
+        return Outcome::Skipped;
       }
-      finish(key, flight, runJob(key, plan, std::move(ticket), true));
+      const TranscodeResult r = runJob(key, plan, std::move(ticket), true);
+      finish(key, flight, r);
+      switch (r.status) {
+        case TranscodeStatus::Generated:
+          return Outcome::Generated;
+        case TranscodeStatus::ShuttingDown:
+          return Outcome::Dropped;
+        default:
+          return Outcome::Failed;
+      }
     } catch (const std::exception& e) {
       (void)failure(key, e);
+      return Outcome::Failed;
     }
   }
 
@@ -311,10 +349,15 @@ struct TranscodeService::Impl {
       EagerJob job = std::move(eagerQueue.front());
       eagerQueue.pop_front();
       eagerBusy = true;
+      eagerCv.notify_all(); // room for a blocked enqueueWarm
       lock.unlock();
-      eagerProcess(job);
+      const Outcome outcome = eagerProcess(job);
+      outcomes[job.warm][static_cast<size_t>(outcome)].fetch_add(1, std::memory_order_relaxed);
       lock.lock();
       eagerBusy = false;
+      if (job.warm) {
+        --warmPending;
+      }
       eagerCv.notify_all();
     }
     eagerDone = true;
@@ -324,11 +367,7 @@ struct TranscodeService::Impl {
 
 TranscodeService::TranscodeService(Options options)
   : m_impl(std::make_unique<Impl>(std::move(options))) {
-  if (m_impl->options.eagerThumbnails) {
-    m_impl->eagerThread = std::thread{[this] { m_impl->eagerRun(); }};
-  } else {
-    m_impl->eagerDone = true;
-  }
+  m_impl->eagerThread = std::thread{[this] { m_impl->eagerRun(); }}; // also serves the warm-up
 }
 
 TranscodeService::~TranscodeService() {
@@ -398,11 +437,61 @@ bool TranscodeService::enqueueEager(std::string_view id, const std::filesystem::
       s.eagerDropped.fetch_add(1, std::memory_order_relaxed);
       return false;
     }
-    s.eagerQueue.push_back({std::string{id}, sourcePath, source});
+    s.eagerQueue.push_back({std::string{id}, sourcePath, source, Preset::Thumb, false, 0});
     s.eagerQueued.fetch_add(1, std::memory_order_relaxed);
   }
   s.eagerCv.notify_all();
   return true;
+}
+
+TranscodeService::WarmResult TranscodeService::enqueueWarm(
+  std::string_view id,
+  const std::filesystem::path& sourcePath,
+  SourceFormat source,
+  Preset preset,
+  const std::atomic<bool>& cancel
+) {
+  Impl& s = *m_impl;
+  const DerivativeKey key{std::string{id}, preset, defaultFormat(source)};
+  if (!DerivativeCache::validId(id) || preset == Preset::Full || !isImage(source) || s.cached(key)) {
+    s.outcomes[1][static_cast<size_t>(Outcome::Skipped)].fetch_add(1, std::memory_order_relaxed);
+    return WarmResult::Skipped;
+  }
+  const size_t limit = std::max<size_t>(1, s.options.eagerQueueCapacity / 2);
+  {
+    std::unique_lock lock{s.eagerMutex};
+    s.eagerCv.wait(lock, [&] {
+      return s.eagerStop || cancel.load(std::memory_order_acquire) || s.eagerQueue.size() < limit;
+    });
+    if (s.eagerStop || cancel.load(std::memory_order_acquire)) {
+      return WarmResult::Cancelled;
+    }
+    s.eagerQueue.push_back({std::string{id}, sourcePath, source, preset, true, s.warmEpoch});
+    ++s.warmPending;
+    s.warmQueued.fetch_add(1, std::memory_order_relaxed);
+  }
+  s.eagerCv.notify_all();
+  return WarmResult::Queued;
+}
+
+void TranscodeService::cancelWarm() {
+  Impl& s = *m_impl;
+  {
+    std::lock_guard lock{s.eagerMutex};
+    ++s.warmEpoch;
+    const size_t before = s.eagerQueue.size();
+    std::erase_if(s.eagerQueue, [](const EagerJob& j) { return j.warm; });
+    const size_t dropped = before - s.eagerQueue.size();
+    s.warmPending -= dropped;
+    s.outcomes[1][static_cast<size_t>(Outcome::Dropped)].fetch_add(dropped, std::memory_order_relaxed);
+  }
+  s.eagerCv.notify_all();
+}
+
+void TranscodeService::waitWarmIdle() {
+  Impl& s = *m_impl;
+  std::unique_lock lock{s.eagerMutex};
+  s.eagerCv.wait(lock, [&] { return s.warmPending == 0; });
 }
 
 void TranscodeService::purge(std::string_view id) {
@@ -429,6 +518,17 @@ TranscodeMetrics TranscodeService::snapshot() const {
   m.writeFailures = c.writeFailures;
   m.eagerQueued = s.eagerQueued.load(std::memory_order_relaxed);
   m.eagerDropped = s.eagerDropped.load(std::memory_order_relaxed);
+  const auto outcome = [&s](bool warm, Outcome o) {
+    return s.outcomes[warm][static_cast<size_t>(o)].load(std::memory_order_relaxed);
+  };
+  m.eagerGenerated = outcome(false, Outcome::Generated);
+  m.eagerFailed = outcome(false, Outcome::Failed);
+  m.eagerSkipped = outcome(false, Outcome::Skipped);
+  m.warmQueued = s.warmQueued.load(std::memory_order_relaxed);
+  m.warmGenerated = outcome(true, Outcome::Generated);
+  m.warmFailed = outcome(true, Outcome::Failed);
+  m.warmSkipped = outcome(true, Outcome::Skipped);
+  m.warmDropped = outcome(true, Outcome::Dropped);
   m.running = s.admission.running();
   m.waiting = s.admission.waiting();
   m.reservedBytes = s.admission.reservedBytes();
@@ -445,7 +545,11 @@ void TranscodeService::beginShutdown() {
   {
     std::lock_guard lock{s.eagerMutex};
     s.eagerStop = true;
-    s.eagerDropped.fetch_add(s.eagerQueue.size(), std::memory_order_relaxed);
+    const auto warmJobs =
+      static_cast<size_t>(std::ranges::count_if(s.eagerQueue, [](const EagerJob& j) { return j.warm; }));
+    s.eagerDropped.fetch_add(s.eagerQueue.size() - warmJobs, std::memory_order_relaxed);
+    s.outcomes[1][static_cast<size_t>(Outcome::Dropped)].fetch_add(warmJobs, std::memory_order_relaxed);
+    s.warmPending -= warmJobs;
     s.eagerQueue.clear();
   }
   s.eagerCv.notify_all();

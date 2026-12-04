@@ -123,6 +123,11 @@ add_executable(transcode_tests
     ServiceFlightTest.cpp
     ServiceNegativeTest.cpp
     ServiceEagerTest.cpp
+    ServiceWarmTest.cpp
+    ServiceWarmQueueTest.cpp
+    ServiceWarmCancelTest.cpp
+    ServiceWarmRealTest.cpp
+    ServiceWarmPriorityTest.cpp
     ServiceShutdownTest.cpp
     ServiceMetricsTest.cpp
     ServiceRealTest.cpp

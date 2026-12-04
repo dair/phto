@@ -16,6 +16,7 @@
 #include "Drain.h"
 #include "RenditionContext.h"
 #include "ServerMetrics.h"
+#include "WarmUp.h"
 
 namespace auth {
 
@@ -98,6 +99,7 @@ private:
   DrainGate m_drain;
   std::optional<transcode::TranscodeService> m_transcode; // null when [transcode] is disabled; outlives m_crow
   RenditionContext m_renditions;
+  std::optional<WarmUp> m_warm; // library warm-up thread; joined before m_transcode is destroyed
   crow::App<AuthMiddleware> m_crow;
 };
 

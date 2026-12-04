@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# server/test/test_warm.sh.in — live-server library warm-up tests (plan 0023 step 10, §8.3, §16.4; plan 0027 §5 TC-E10
+# and §7 "Warm-up API"). Registered as "server_warm_test"; configured by CMake configure_file(@ONLY).
+# Ports 20460–20479:
+#   A 20460 (small mixed library, eager off, default limits)   OFF 20461 (transcoding disabled)
+#   S 20462 (slow library, max_concurrent=1, max_waiting=1)    P 20463 (slow library, default limits)
+#   D 20464 (slow library, drain)                              X 20465 (library with a damaged stored file)
+#   NOSEC 20466 (no [transcode] section at all)  F 20467 (listing fails: database error after startup)
+#
+# Binding contract (team-lead, 2026-12-04):
+#   - POST/GET/DELETE /derivatives/warm are admin only (401 without a token, 403 for a regular user).
+#   - POST ?size=thumb|preview (default thumb); "full" or anything else is 400; a start is 202 with the status body; a
+#     running warm-up answers 409 with the current status; transcoding disabled answers 409 "transcoding is disabled".
+#   - GET is 200 with the status ({"state":"disabled"} when transcoding is disabled); DELETE cancels, is idempotent and
+#     answers 200 with the status.
+#   - Status: state (idle|running|done|cancelled|failed), size, scanned, queued, generated, skipped, failed, startedAt,
+#     finishedAt. Not persisted across restarts. skipped = already cached, negative-cached or not an image.
+#   - done = every submitted job completed; failed = listing itself failed. Submission blocks on queue space and never
+#     drops; interactive traffic has priority (Admission::tryAcquire). Cancel/drain stop submitting and drop queued
+#     warm jobs, a running job finishes, the state becomes cancelled.
+#   - Observability: /stats transcode.warm, gauge phto_transcode_warm_running, counters
+#     phto_transcode_warm_generated_total and phto_transcode_warm_failed_total.
+#
+# Independence: cache files are judged on disk, image properties with image_probe, JSON with python, counters with
+# /metrics; nothing from transcode/ or server/ is used.
+
+set -uo pipefail
+
+IMAGERD_BIN="@IMAGERD_BIN@"
+IMAGERADMIN_BIN="@IMAGERADMIN_BIN@"
+PROBE="@PROBE_BIN@"
+MAKE="@MAKE_BIN@"
+LIB_DIR="@LIB_DIR@"
+JPEG_FIXTURE="@JPEG_FIXTURE@"
+PNG_FIXTURE="@PNG_FIXTURE@"
+HEIC_FIXTURE="@HEIC_FIXTURE@"
+NEF_FIXTURE="@NEF_FIXTURE@"
+MOV_FIXTURE="@MOV_FIXTURE@"
+AAE_FIXTURE="@AAE_FIXTURE@"
+
+for tool in curl python3 sha256sum find cmp; do
+  if ! command -v "$tool" >/dev/null 2>&1; then
+    echo "SKIP: $tool not found — server_warm_test skipped"
+    exit 77
+  fi
+done
+for f in "$PROBE" "$MAKE" "$IMAGERD_BIN" "$IMAGERADMIN_BIN" "$JPEG_FIXTURE" "$PNG_FIXTURE" "$HEIC_FIXTURE" \
+  "$NEF_FIXTURE" "$MOV_FIXTURE" "$AAE_FIXTURE"; do
+  [ -e "$f" ] || { echo "FATAL: $f missing"; exit 1; }
+done
+
+T=$(mktemp -d)
+SECRET="this-is-a-32-byte-test-secret-ok"
+trap cleanup EXIT
+# shellcheck source=/dev/null
+. "$LIB_DIR/server_transcode_lib.sh"
+. "$LIB_DIR/server_warm_lib.sh"
+. "$LIB_DIR/server_warm_library.sh"
+. "$LIB_DIR/server_warm_slow.sh"
+. "$LIB_DIR/server_warm_observe.sh"
+
+P_A=20460; P_OFF=20461; P_S=20462; P_P=20463; P_D=20464; P_X=20465; P_NOSEC=20466; P_F=20467
+G="$T/gen"; mkdir -p "$G"
+
+# ---- users: the shared auth db is seeded through the CLI before the first daemon starts ---------------------------
+write_cfg "$T/a.toml" "$P_A" a 8 "$(transcode_block a false)"
+printf '%s' "alicepass1" | "$IMAGERADMIN_BIN" "$T/a.toml" user add alice "Alice" --password-stdin || { echo "FATAL: seed alice"; exit 1; }
+printf '%s' "bosspass12" | "$IMAGERADMIN_BIN" "$T/a.toml" user add boss "Boss" --admin --password-stdin || { echo "FATAL: seed boss"; exit 1; }
+
+section_library      # daemon A: full warm-up, second run, preview, rejections, conflict-free restarts
+section_disabled     # daemon OFF
+section_damaged      # daemon X
+section_listing_failure # daemon F: state failed, then recovery
+section_slow         # daemons S, P, D: cancel, double start, priority, drain
+
+echo "---- server_warm_test: $PASS passed, $FAIL failed"
+[ "$FAIL" -eq 0 ]

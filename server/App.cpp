@@ -19,6 +19,7 @@
 #include "TagRoutes.h"
 #include "Upload.h"
 #include "UserRoutes.h"
+#include "WarmRoutes.h"
 
 namespace server {
 
@@ -64,6 +65,7 @@ App::App(
   }
   m_renditions.config = &m_transcodeCfg;
   m_renditions.metrics = &m_metrics;
+  m_warm.emplace(m_imager, m_renditions.service);
 }
 
 App::~App() = default;
@@ -96,6 +98,7 @@ void App::registerRoutes() {
         const auto snap = m_metrics.snapshot();
         body["server"] = serverJson(snap);
         body["transcode"] = transcodeJson(m_transcode.has_value(), transcodeMetrics(), snap);
+        body["transcode"]["warm"] = warmJson(m_warm->status());
         body["library"] = libraryJson(m_imager.metrics().snapshot());
       }
       return jsonOk(200, body);
@@ -142,6 +145,7 @@ void App::registerRoutes() {
   registerUserRoutes(m_crow, m_userStore, m_authCfg.pbkdf2Iterations);
   registerItemRoutes(m_crow, m_imager, m_renditions, MediaUrlContext{&m_mediaSigner, &m_userStore});
   registerTagRoutes(m_crow, m_imager);
+  registerWarmRoutes(m_crow, *m_warm);
   installRequestPolicy(m_crow, m_cfg.maxUploadBytes, m_log, m_drain, m_cfg.drainTimeoutSeconds);
 }
 
@@ -207,7 +211,8 @@ void App::run() {
 }
 
 void App::beginDrain() {
-  m_drain.begin(); // before closing the listener: anything that starts from now on gets 503
+  m_drain.begin();       // before closing the listener: anything that starts from now on gets 503
+  m_warm->requestStop(); // stops listing and submitting; the thread is joined by shutdownTranscode()
   if (m_transcode) {
     m_transcode->beginShutdown(); // running jobs end as ShuttingDown (503), the eager queue is dropped
   }
@@ -215,11 +220,14 @@ void App::beginDrain() {
 }
 
 bool App::shutdownTranscode(std::chrono::steady_clock::time_point deadline) {
-  return !m_transcode || m_transcode->shutdown(deadline);
+  const bool warmJoined = m_warm->shutdown(deadline); // before the service: it waits for the worker
+  return (!m_transcode || m_transcode->shutdown(deadline)) && warmJoined;
 }
 
 transcode::TranscodeMetrics App::transcodeMetrics() const {
-  return m_transcode ? m_transcode->snapshot() : transcode::TranscodeMetrics{};
+  transcode::TranscodeMetrics m = m_transcode ? m_transcode->snapshot() : transcode::TranscodeMetrics{};
+  m.warmRunning = m_warm->status().state == WarmUp::State::Running ? 1 : 0;
+  return m;
 }
 
 bool App::waitDrained(std::chrono::steady_clock::time_point deadline) {

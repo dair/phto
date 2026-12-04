@@ -44,6 +44,7 @@ Cross-cutting test structure, build/run commands, and conventions live in
 | Transcode cache, admission, service, negative cache, `[transcode]` config (0023.TRANSCODING §7/§8/§10, step 6; `transcode_tests` +185, `config_tests` +32) | [transcode-service.md](transcode-service.md) | complete | 4/4 (100%) |
 | Transcoding in the live server — content negotiation, renditions, 304/Range, errors, purge, eager, drain, `/capabilities`, metrics (0023.TRANSCODING §5/§7.6/§8/§9/§10, step 7; `server_transcode_test`, 689 checks) | [transcode-server.md](transcode-server.md) | complete | 9/9 (100%) |
 | Signed media URLs — `auth::MediaUrlSigner`, `UserStore::credentialTag`, minting, scope, precedence, revocation, expiry buckets, log leakage incl. nginx, metrics (0023.TRANSCODING §6/§9/§10/§16.1, step 9; `auth_media_url_tests` 50 cases, `server_media_url_test` 236 checks) | [transcode-media-urls.md](transcode-media-urls.md) | complete | 14/14 (100%) |
+| Library warm-up — `POST/GET/DELETE /derivatives/warm`, `TranscodeService::enqueueWarm` backpressure, cancel, drain, priority, metrics (0023.TRANSCODING §8.3/§16.4, step 10; `transcode_tests` +43 cases, `server_warm_test` 296 checks) | [transcode-warm.md](transcode-warm.md) | complete | 16/16 (100%) |
 
 Further transcoding coverage is planned in [0027 — Transcoding E2E and Additional Testing](../plan/0027.TRANSCODING_TESTING.md).
 It covers additional negotiation checks and the remaining pixel, codec, cache, live-server,

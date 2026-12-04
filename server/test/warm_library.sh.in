@@ -1,0 +1,206 @@
+# server/test/warm_library.sh.in — daemon A (small mixed library, eager thumbnails off) and daemon OFF of
+# server_warm_test: auth, validation, a full thumb warm-up with exact counts, an idempotent second run, the preview size,
+# metrics after completed runs, restart (state not persisted), and transcoding disabled. Sourced by test_warm.sh.in.
+
+NONIMG=2 # the library below holds a MOV and an AAE; every other item is an image
+
+# ---- the 12-item mixed library of daemon A -----------------------------------------------------------------------
+build_library_a() {
+  gen icc "$G/a.icc" --tag a
+  gen jpeg "$G/exif6.jpg" 1600 1000 --orient 6 --gps --icc "$G/a.icc"
+  gen jpeg "$G/prog.jpg" 800 600 --progressive
+  gen jpeg "$G/big.jpg" 2600 1800
+  gen jpeg "$G/tiny.jpg" 64 48
+  gen png "$G/alpha.png" 1200 800 --alpha
+  up jpg0 "$JPEG_FIXTURE" jpg0.jpg;  up png0 "$PNG_FIXTURE" png0.png;  up heic "$HEIC_FIXTURE" photo.heic
+  up nef "$NEF_FIXTURE" photo.nef;   up mov "$MOV_FIXTURE" clip.mov;   up aae "$AAE_FIXTURE" IMG_0001.aae
+  up exif6 "$G/exif6.jpg" exif6.jpg; up prog "$G/prog.jpg" prog.jpg;   up big "$G/big.jpg" big.jpg
+  up tiny "$G/tiny.jpg" tiny.jpg;    up alpha "$G/alpha.png" alpha.png
+  gen png "$G/plain.png" 500 300
+  up plain "$G/plain.png" plain.png
+}
+IMAGES_A="jpg0 png0 heic nef exif6 prog big tiny alpha plain"
+IMAGES_A_ARR=($IMAGES_A)
+
+# every image of the library has the preset in the cache (jpg, or png for PNG sources); the others have none
+all_images_have() { local k; for k in $IMAGES_A; do has_derivative "${ID[$k]}" "$1" || { echo "  missing $1 of $k" >&2; return 1; }; done; }
+no_image_has() { local k; for k in $IMAGES_A mov aae; do has_derivative "${ID[$k]}" "$1" && { echo "  unexpected $1 of $k" >&2; return 1; }; done; return 0; }
+nonimages_have_none() { local k p; for k in mov aae; do for p in thumb preview full; do has_derivative "${ID[$k]}" "$p" && return 1; done; done; return 0; }
+png_sources_png() { local p; for p in thumb preview; do [ -s "$(cpath "${ID[png0]}" $p png)" ] || return 1; [ -s "$(cpath "${ID[alpha]}" $p png)" ] || return 1; done; }
+mtimes() { find "$CACHE/r1" -type f -printf '%p %T@ %s\n' 2>/dev/null | sort | sha256sum | cut -d' ' -f1; }
+
+section_library() {
+  local total n0 i k p
+  CACHE="$T/cache-a"
+  start_daemon "$T/a.toml" "$P_A" || { echo "FATAL: daemon A not ready"; cat "$T/d-$P_A.err"; exit 1; }
+  TOKEN=$(login alice alicepass1); TOKEN_BOSS=$(login boss bosspass12)
+  AUTH="Authorization: Bearer $TOKEN"; ADMIN_AUTH="Authorization: Bearer $TOKEN_BOSS"
+  check "setup: tokens" nonempty "$TOKEN$TOKEN_BOSS"
+  build_library_a
+  total=$(items_total)
+  check "setup: the library lists 12 items" eq "$total" 12
+  check "setup: eager thumbnails are off, the cache starts cold" eq "$(cache_files)" 0
+
+  # ---- idle state, authentication ------------------------------------------------------------------------------
+  wget_ "$T/w-idle"
+  check "GET before any run → 200 JSON" eq "$(st "$T/w-idle")/$(hdr "$T/w-idle" content-type)" "200/application/json"
+  check "GET before any run: state idle" eq "$(wf "$T/w-idle" state)" idle
+  check "GET idle: the status carries every documented field" sj "$T/w-idle" "all(k in d for k in $STATUS_KEYS)"
+  check "GET idle: nothing scanned or generated" eq "$(counts "$T/w-idle")" "0 0 0 0 0"
+  for verb in POST GET DELETE; do
+    warm_call "$verb" "$T/w-401-$verb" - ""
+    check "$verb without a token → 401" eq "$(st "$T/w-401-$verb")" 401
+    check "$verb without a token: WWW-Authenticate Bearer" eq "$(hdr "$T/w-401-$verb" www-authenticate)" Bearer
+    warm_call "$verb" "$T/w-401b-$verb" "Authorization: Bearer not.a.token" ""
+    check "$verb with an invalid token → 401" eq "$(st "$T/w-401b-$verb")" 401
+    warm_call "$verb" "$T/w-403-$verb" "$AUTH" ""
+    check "$verb as a regular user → 403" eq "$(st "$T/w-403-$verb")" 403
+    check "$verb as a regular user: error code Forbidden" eq "$(errcode "$T/w-403-$verb")" Forbidden
+  done
+  wpost "$T/w-401-full" - "?size=full"
+  check "unauthenticated POST ?size=full → 401 (authentication precedes validation)" eq "$(st "$T/w-401-full")" 401
+  wpost "$T/w-403-bogus" "$AUTH" "?size=bogus"
+  check "regular user POST ?size=bogus → 403 (authorisation precedes validation)" eq "$(st "$T/w-403-bogus")" 403
+  check "rejected requests started nothing: still idle, cache empty" eq "$(status_now state)/$(cache_files)" "idle/0"
+  sleep 0.5
+  check "…and nothing appears afterwards" eq "$(status_now state)/$(cache_files)" "idle/0"
+
+  # ---- size validation -----------------------------------------------------------------------------------------
+  for q in "?size=full" "?size=bogus" "?size=" "?size=thumb,preview" "?size=thumb&size=full" "?size=thumb%00"; do
+    wpost "$T/w-400" "$ADMIN_AUTH" "$q"
+    check "POST $q → 400" eq "$(st "$T/w-400")" 400
+    check "POST $q: error envelope BadRequest" eq "$(errcode "$T/w-400")" BadRequest
+  done
+  check "invalid sizes started nothing" eq "$(status_now state)/$(cache_files)" "idle/0"
+
+  # ---- full thumb warm-up (default size) -----------------------------------------------------------------------
+  wpost "$T/w-start"
+  check "POST (default size) → 202" eq "$(st "$T/w-start")" 202
+  check "202 body is JSON status with every field" sj "$T/w-start" "all(k in d for k in $STATUS_KEYS)"
+  check "202 body: size thumb, running or already done" sj "$T/w-start" "d['size'] == 'thumb' and d['state'] in ('running','done')"
+  check "thumb warm-up reaches done" wait_state 60 done
+  wget_ "$T/w-t1"
+  check "done: scanned equals the number of items" eq "$(wf "$T/w-t1" scanned)" "$total"
+  check "done: nothing failed" eq "$(wf "$T/w-t1" failed)" 0
+  check "done: skipped = the MOV and the AAE" eq "$(wf "$T/w-t1" skipped)" "$NONIMG"
+  check "done: generated = every image" eq "$(wf "$T/w-t1" generated)" "$((total - NONIMG))"
+  check "done: generated + skipped + failed = scanned" sj "$T/w-t1" "d['generated'] + d['skipped'] + d['failed'] == d['scanned']"
+  check "done: queued = the images submitted" eq "$(wf "$T/w-t1" queued)" "$((total - NONIMG))"
+  check "done: size thumb" eq "$(wf "$T/w-t1" size)" thumb
+  check "done: startedAt and finishedAt are set" sj "$T/w-t1" "d['startedAt'] is not None and d['finishedAt'] is not None"
+  check "every image has its thumb in the cache" all_images_have thumb
+  check "PNG sources got PNG thumbs" test -s "$(cpath "${ID[png0]}" thumb png)" -a -s "$(cpath "${ID[alpha]}" thumb png)"
+  check "non-PNG sources (JPEG, HEIC, NEF) got JPEG thumbs" test -s "$(cpath "${ID[heic]}" thumb jpg)" -a -s "$(cpath "${ID[nef]}" thumb jpg)" -a -s "$(cpath "${ID[jpg0]}" thumb jpg)"
+  check "no derivative exists for the MOV or the AAE" nonimages_have_none
+  check "no preview was produced by a thumb warm-up" no_image_has preview
+  check "exactly the 10 thumbs are in the cache (no strays)" eq "$(cache_files)" "$((total - NONIMG))"
+  check "big.jpg thumb is 512 px on the long edge" size_close "$(dims "$(cpath "${ID[big]}" thumb jpg)")" 512 355 2
+  check "tiny.jpg thumb is not upscaled" eq "$(dims "$(cpath "${ID[tiny]}" thumb jpg)")" 64x48
+  check "every cached thumb decodes" bash -c "for f in \$(find '$CACHE/r1' -type f); do '$PROBE' info \"\$f\" >/dev/null || exit 1; done"
+  check "no partial files left in tmp/" eq "$(find "$CACHE/tmp" -type f | wc -l)" 0
+  # the warmed key is a pure cache hit for interactive traffic
+  n0=$(tstat jobs_run)
+  get "$T/w-hit" "/items/${ID[big]}/content?size=thumb"
+  check "warmed thumb is served as a hit with identical bytes" eq "$(st "$T/w-hit")/$(treq thumb hit)/$(treq thumb miss)" "200/1/0"
+  check "…byte-identical to the cache file" cmp -s "$T/w-hit.body" "$(cpath "${ID[big]}" thumb jpg)"
+  check "…and ran no job" eq "$(tstat jobs_run)" "$n0"
+  check "GET after done still reports the finished run (200)" eq "$(status_now state)" done
+
+  # ---- the second run skips everything already cached -----------------------------------------------------------
+  p=$(mtimes)
+  wpost "$T/w-start2"
+  check "second POST after done → 202 (a new run)" eq "$(st "$T/w-start2")" 202
+  check "second warm-up reaches done" wait_state 60 done
+  wget_ "$T/w-t2"
+  check "second run: scanned = items" eq "$(wf "$T/w-t2" scanned)" "$total"
+  check "second run: everything skipped (cached images + non-images)" eq "$(counts "$T/w-t2")" "$total 0 0 $total 0"
+  check "second run: the counters are those of this run, not cumulative" eq "$(wf "$T/w-t2" generated)" 0
+  check "second run: no cache file was rewritten" eq "$(mtimes)" "$p"
+
+  # ---- preview size ---------------------------------------------------------------------------------------------
+  wpost "$T/w-pv" "$ADMIN_AUTH" "?size=preview"
+  check "POST ?size=preview → 202" eq "$(st "$T/w-pv")" 202
+  check "202 body names the size preview" eq "$(wf "$T/w-pv" size)" preview
+  check "preview warm-up reaches done" wait_state 60 done
+  wget_ "$T/w-p1"
+  check "preview run: size preview" eq "$(wf "$T/w-p1" size)" preview
+  check "preview run: exact counts (the thumbs do not count as warm)" eq "$(counts "$T/w-p1")" "$total $((total - NONIMG)) $((total - NONIMG)) $NONIMG 0"
+  check "every image has its preview" all_images_have preview
+  check "PNG sources got PNG previews" png_sources_png
+  check "preview of big.jpg is 2048 px on the long edge or less" size_close "$(dims "$(cpath "${ID[big]}" preview jpg)")" 2048 1418 2
+  check "the thumbs are still there" all_images_have thumb
+  check "20 files in the cache (10 thumbs + 10 previews)" eq "$(cache_files)" "$((2 * (total - NONIMG)))"
+  check "no derivative for the MOV or the AAE after a preview run" nonimages_have_none
+  check "no full-size rendition was produced" no_image_has full
+  wpost "$T/w-pv2" "$ADMIN_AUTH" "?size=preview"
+  check "second preview run → 202" eq "$(st "$T/w-pv2")" 202
+  check "second preview run reaches done" wait_state 60 done
+  wget_ "$T/w-p2"
+  check "second preview run: everything skipped" eq "$(counts "$T/w-p2")" "$total 0 0 $total 0"
+  wpost "$T/w-th" "$ADMIN_AUTH" "?size=thumb"
+  check "explicit ?size=thumb → 202" eq "$(st "$T/w-th")" 202
+  check "explicit thumb run reaches done, all skipped" wait_state 60 done
+  check "…with size thumb and nothing generated" eq "$(status_now size)/$(status_now generated)" "thumb/0"
+
+  # ---- DELETE and GET with no run in flight ---------------------------------------------------------------------
+  wdel "$T/w-del-idle"
+  check "DELETE when nothing runs → 200 with the status" eq "$(st "$T/w-del-idle")/$(jq_py "$T/w-del-idle.body" "d['state'] in ('done','idle')")" "200/True"
+  check "…the finished run is not turned into cancelled" eq "$(status_now state)" done
+  wdel "$T/w-del-idle2"
+  check "DELETE is idempotent (second call → 200)" eq "$(st "$T/w-del-idle2")" 200
+
+  observe_after_runs
+  # ---- restart: the state is not persisted, the cache is -------------------------------------------------------
+  p=$(cache_inventory)
+  stop_daemon TERM 20
+  check "daemon A exits 0 on SIGTERM" eq "$EXIT_RC" 0
+  start_daemon "$T/a.toml" "$P_A" || { echo "FATAL: daemon A restart"; return 1; }
+  wget_ "$T/w-restart"
+  check "after a restart the state is idle" eq "$(wf "$T/w-restart" state)" idle
+  check "after a restart the counters are zero" eq "$(counts "$T/w-restart")" "0 0 0 0 0"
+  check "the cache survived the restart" eq "$(cache_inventory)" "$p"
+  check "the running gauge is 0 after a restart" eq "$(prom phto_transcode_warm_running)" 0
+  stop_daemon TERM 20
+}
+
+# ---- transcoding disabled -----------------------------------------------------------------------------------------
+# disabled_checks <label> <cfg> <port>: the three endpoints on a daemon without a rendition service
+disabled_checks() {
+  local l="$1"
+  start_daemon "$2" "$3" || { echo "FATAL: daemon $l not ready"; return 1; }
+  TOKEN=$(login alice alicepass1); TOKEN_BOSS=$(login boss bosspass12)
+  AUTH="Authorization: Bearer $TOKEN"; ADMIN_AUTH="Authorization: Bearer $TOKEN_BOSS"
+  wpost "$T/o-$l-post"
+  check "disabled ($l): POST → 409" eq "$(st "$T/o-$l-post")" 409
+  check "disabled ($l): POST error envelope Conflict" eq "$(errcode "$T/o-$l-post")" Conflict
+  check "disabled ($l): POST message says transcoding is disabled" jchk "$T/o-$l-post.body" "d['error']['message'] == 'transcoding is disabled'"
+  wpost "$T/o-$l-pv" "$ADMIN_AUTH" "?size=preview"
+  check "disabled ($l): POST ?size=preview → 409 as well" eq "$(st "$T/o-$l-pv")" 409
+  wget_ "$T/o-$l-get"
+  check "disabled ($l): GET → 200" eq "$(st "$T/o-$l-get")" 200
+  check "disabled ($l): GET body is {\"state\":\"disabled\"}" jchk "$T/o-$l-get.body" "d == {'state': 'disabled'}"
+  wdel "$T/o-$l-del"
+  check "disabled ($l): DELETE → 200 with the disabled status" eq "$(st "$T/o-$l-del")/$(wf "$T/o-$l-del" state)" "200/disabled"
+  wpost "$T/o-$l-401" -
+  check "disabled ($l): POST without a token is still 401" eq "$(st "$T/o-$l-401")" 401
+  wget_ "$T/o-$l-401g" -
+  check "disabled ($l): GET without a token is still 401" eq "$(st "$T/o-$l-401g")" 401
+  wpost "$T/o-$l-403" "$AUTH"
+  check "disabled ($l): POST as a regular user is still 403" eq "$(st "$T/o-$l-403")" 403
+  wget_ "$T/o-$l-403g" "$AUTH"
+  check "disabled ($l): GET as a regular user is still 403" eq "$(st "$T/o-$l-403g")" 403
+  wpost "$T/o-$l-400" "$ADMIN_AUTH" "?size=full"
+  check "disabled ($l): POST ?size=full → 400 (validation first) or 409, never 202" test "$(st "$T/o-$l-400")" = 400 -o "$(st "$T/o-$l-400")" = 409
+  fetch_stats
+  check "disabled ($l): /stats transcode.warm is {state: disabled}" jchk "$T/stats.json" "d['transcode']['warm'] == {'state': 'disabled'}"
+  check "disabled ($l): warm_running gauge is 0" eq "$(prom phto_transcode_warm_running)" 0
+  stop_daemon TERM 20
+  check "disabled ($l): daemon exits 0" eq "$EXIT_RC" 0
+}
+section_disabled() {
+  write_cfg "$T/off.toml" "$P_OFF" off 8 $'[transcode]\nenabled = false'
+  disabled_checks explicit "$T/off.toml" "$P_OFF"
+  write_cfg "$T/nosec.toml" "$P_NOSEC" off 8 ""
+  disabled_checks no-section "$T/nosec.toml" "$P_NOSEC"
+  check "disabled: no cache directory was created by either daemon" eq "$(find "$T" -maxdepth 1 -name 'cache-off*' | wc -l)" 0
+}

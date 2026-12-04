@@ -1,0 +1,262 @@
+# server/test/warm_slow.sh.in — the slow-library daemons of server_warm_test: S (max_concurrent=1, max_waiting=1: double
+# start, priority, gauge, cancel, fresh run), P (default limits: priority) and D (SIGTERM during a warm-up), plus daemon X
+# (a damaged stored file among the items). Sourced by test_warm.sh.in.
+#
+# Determinism: no sleeps decide an outcome. The slow library is SLOW_N large interlaced PNGs (a full decode each, no
+# DCT shortcut), and warm jobs run one at a time on the background worker, so a run takes SLOW_N job times. Every
+# scenario first waits until the run is observed in flight (state running AND generated >= 1) and judges the outcome
+# by counters and files, never by "enough time has passed". A scenario that never sees the run in flight FAILS.
+
+SLOW_N=@WARM_SLOW_N@
+SLOW_W=@WARM_SLOW_W@
+SLOW_H=@WARM_SLOW_H@
+
+generated_ge() { [ "$(status_now generated)" -ge "$1" ] 2>/dev/null; }
+# running_with_progress: the run is in flight and has produced at least one file
+in_flight() { state_is running && generated_ge 1; }
+slow_cfg() { # slow_cfg <tag-file> <port> <transcode extra lines...>
+  local f="$1" port="$2"; shift 2
+  write_cfg "$T/$f.toml" "$port" slow 8 "$(transcode_block slow false "$@")" "drain_timeout_s = 20"
+}
+start_slow_daemon() { # start_slow_daemon <cfg-name> <port>
+  start_daemon "$T/$1.toml" "$2" || { echo "FATAL: daemon $1 not ready"; cat "$T/d-$2.err"; return 1; }
+  TOKEN=$(login alice alicepass1); TOKEN_BOSS=$(login boss bosspass12)
+  AUTH="Authorization: Bearer $TOKEN"; ADMIN_AUTH="Authorization: Bearer $TOKEN_BOSS"
+}
+thumb_count() { preset_files thumb; }
+slow_thumbs_complete() { local i; for ((i = 0; i < SLOW_N; i++)); do has_derivative "${ID[slow$i]}" thumb || return 1; done; }
+decodes_all() { local f; for f in $(find "$CACHE/r1" -type f); do "$PROBE" info "$f" >/dev/null || return 1; done; }
+
+# ---- interactive request that must not be starved by the warm-up ----------------------------------------------------
+# interactive <label> <item key> → <prefix>.{status,body}, TIME_<label> in whole milliseconds
+interactive() {
+  local p="$T/ia-$1" ms
+  ms=$(curl --silent --max-time 60 -o "$p.body" -D "$p.hdr" -w '%{http_code} %{time_total}' -H "$AUTH" \
+    "$BASE/items/${ID[$2]}/content?size=preview" 2>/dev/null | python3 -I -c 'import sys; c,t=sys.stdin.read().split(); print(c, int(float(t)*1000))')
+  echo "${ms% *}" > "$p.status"
+  IA_MS=${ms#* }
+}
+
+section_slow() {
+  local i prev_started cancelled_generated n_before t0
+  gen icc "$G/slow.icc" --tag slow >/dev/null
+  # one shared library for S, P and D: the same root and database, three configurations
+  slow_cfg s "$P_S" 'max_concurrent = 1' 'max_waiting = 1'
+  slow_cfg p "$P_P"
+  slow_cfg d "$P_D" 'max_concurrent = 1' 'max_waiting = 1'
+  CACHE="$T/cache-slow"
+  start_slow_daemon s "$P_S" || return 1
+  for ((i = 0; i < SLOW_N; i++)); do
+    gen png "$G/slow$i.png" "$((SLOW_W + i))" "$SLOW_H" --interlace
+    up "slow$i" "$G/slow$i.png" "slow$i.png"
+  done
+  check "slow library: every upload landed, cache cold" eq "$(items_total)/$(cache_files)" "$SLOW_N/0"
+
+  # ---- a running warm-up: status, double start, gauge --------------------------------------------------------------
+  wpost "$T/s-start"
+  check "S: POST → 202" eq "$(st "$T/s-start")" 202
+  check "S: the run is observed in flight (running, first file produced)" wait_for 60 in_flight
+  wget_ "$T/s-run"
+  check "S: running status: scanned is the whole library" eq "$(wf "$T/s-run" scanned)" "$SLOW_N"
+  check "S: running status: finishedAt is not set yet" sj "$T/s-run" "d['finishedAt'] is None and d['startedAt'] is not None"
+  check "S: running: generated < scanned (the run is not over)" sj "$T/s-run" "d['generated'] < d['scanned']"
+  prev_started=$(wf "$T/s-run" startedAt)
+  check "S: gauge phto_transcode_warm_running is 1 while running" eq "$(prom phto_transcode_warm_running)" 1
+  fetch_stats
+  check "S: /stats transcode.warm shows the running run" jchk "$T/stats.json" "d['transcode']['warm']['state'] == 'running'"
+  wpost "$T/s-dup"
+  check "S: second POST while running → 409" eq "$(st "$T/s-dup")" 409
+  check "S: 409 body is the current status (running)" sj "$T/s-dup" "d['state'] == 'running' and d['size'] == 'thumb'"
+  check "S: 409 reports the run that is already going (same startedAt)" eq "$(wf "$T/s-dup" startedAt)" "$prev_started"
+  wpost "$T/s-dup2" "$ADMIN_AUTH" "?size=preview"
+  check "S: POST ?size=preview while a thumb run is going → 409 too" eq "$(st "$T/s-dup2")" 409
+  check "S: …and still reports the thumb run" eq "$(wf "$T/s-dup2" size)" thumb
+  wpost "$T/s-dup3" "$ADMIN_AUTH" "?size=full"
+  check "S: ?size=full while running → 400 (validation precedes the conflict check)" eq "$(st "$T/s-dup3")" 400
+  wget_ "$T/s-run2"
+  check "S: the run kept its start time after the rejected POSTs" eq "$(wf "$T/s-run2" startedAt)" "$prev_started"
+  check "S: generated never goes backwards" sj "$T/s-run2" "d['generated'] >= $(wf "$T/s-run" generated)"
+
+  # ---- priority (daemon S: 1 slot, 1 waiter) -----------------------------------------------------------------------
+  interactive s-prio slow3
+  check "S: interactive ?size=preview during the warm-up → 200 (not starved, no 503)" eq "$(cat "$T/ia-s-prio.status")" 200
+  check "S: …served within 8 s" test "$IA_MS" -lt 8000
+  check "S: …and a real PNG preview (PNG source keeps PNG)" eq "$(pinfo "$T/ia-s-prio.body" format)" png
+  check "S: …while the warm-up was still running (it did not wait for the whole run)" state_is running
+  check "S: no request was counted busy" eq "$(treq preview busy)/$(treq thumb busy)" "0/0"
+  interactive s-prio2 slow4
+  check "S: a second interactive request is served as well" eq "$(cat "$T/ia-s-prio2.status")" 200
+
+  # ---- cancel -------------------------------------------------------------------------------------------------------
+  wdel "$T/s-del"
+  check "S: DELETE during the run → 200 with the status" eq "$(st "$T/s-del")" 200
+  check "S: DELETE body is a status object" sj "$T/s-del" "all(k in d for k in $STATUS_KEYS)"
+  check "S: the state becomes cancelled" wait_state 30 cancelled
+  wget_ "$T/s-can"
+  cancelled_generated=$(wf "$T/s-can" generated)
+  check "S: cancelled: finishedAt is set" sj "$T/s-can" "d['finishedAt'] is not None"
+  check "S: cancelled: stopped before the end (generated < scanned)" sj "$T/s-can" "d['generated'] < d['scanned']"
+  check "S: cancelled: at least one file was produced before the cancel" test "$cancelled_generated" -ge 1
+  check "S: cancelled: every produced file is on disk, nothing else (thumbs = generated)" eq "$(thumb_count)" "$cancelled_generated"
+  check "S: cancelled: the gauge is back to 0" eq "$(prom phto_transcode_warm_running)" 0
+  check "S: cancelled: no job is left in the service" eq "$(tstat running)/$(tstat waiting)" "0/0"
+  n_before=$(cache_files)
+  sleep 1.5 # negative check: a queued warm job that survived the cancel would produce files now
+  check "S: cancelled: no new cache file appears after the in-flight job" eq "$(cache_files)" "$n_before"
+  check "S: cancelled: counters are frozen" eq "$(status_now generated)/$(status_now state)" "$cancelled_generated/cancelled"
+  wdel "$T/s-del2"
+  check "S: second DELETE is idempotent (200)" eq "$(st "$T/s-del2")" 200
+  check "S: …and the state stays cancelled" eq "$(status_now state)" cancelled
+  check "S: no partial file left in tmp/" eq "$(find "$CACHE/tmp" -type f | wc -l)" 0
+  check "S: every file in the cache decodes" decodes_all
+
+  # ---- a later POST starts a fresh run, skipping what the cancelled run already produced -----------------------------
+  wpost "$T/s-fresh"
+  check "S: POST after a cancel → 202 (fresh run)" eq "$(st "$T/s-fresh")" 202
+  check "S: fresh run has its own start time" test "$(wf "$T/s-fresh" startedAt)" != "$prev_started"
+  check "S: fresh run: state running, finishedAt cleared" sj "$T/s-fresh" "d['state'] in ('running','done') and (d['state'] == 'done' or d['finishedAt'] is None)"
+  check "S: fresh run reaches done" wait_state 90 done
+  wget_ "$T/s-done"
+  check "S: fresh run: nothing failed" eq "$(wf "$T/s-done" failed)" 0
+  check "S: fresh run: skipped includes what the cancelled run produced" sj "$T/s-done" "d['skipped'] >= $cancelled_generated"
+  check "S: fresh run: generated + skipped = scanned = the library" sj "$T/s-done" "d['generated'] + d['skipped'] == d['scanned'] == $SLOW_N"
+  check "S: every library image has a thumb now" slow_thumbs_complete
+  check "S: gauge back to 0 after done" eq "$(prom phto_transcode_warm_running)" 0
+  check "S: generated_total = both runs' generated" eq "$(prom phto_transcode_warm_generated_total)" "$SLOW_N"
+  check "S: warm_failed_total is 0" eq "$(prom phto_transcode_warm_failed_total)" 0
+  check "S: cancelled, then done: still no 503/busy counted" eq "$(treq thumb busy)/$(treq preview busy)" "0/0"
+  stop_daemon TERM 20
+  check "S: daemon exits 0" eq "$EXIT_RC" 0
+
+  # ---- priority with default limits (daemon P) ----------------------------------------------------------------------
+  reset_cache
+  start_slow_daemon p "$P_P" || return 1
+  wpost "$T/p-start"
+  check "P: POST → 202" eq "$(st "$T/p-start")" 202
+  check "P: the run is observed in flight" wait_for 60 in_flight
+  interactive p-prio slow5
+  check "P: interactive ?size=preview during a warm-up at default limits → 200" eq "$(cat "$T/ia-p-prio.status")" 200
+  check "P: …within 8 s" test "$IA_MS" -lt 8000
+  check "P: …no 503 anywhere" eq "$(treq preview busy)/$(treq thumb busy)" "0/0"
+  check "P: …and the warm-up carries on (still running or already done)" state_in running done
+  check "P: the interactive preview file is cached" has_derivative "${ID[slow5]}" preview
+  wdel "$T/p-del"
+  check "P: DELETE → 200" eq "$(st "$T/p-del")" 200
+  check "P: ends cancelled (or done if it was already over)" wait_for 30 state_in cancelled done
+  stop_daemon TERM 20
+
+  # ---- drain: SIGTERM during a warm-up (daemon D) ---------------------------------------------------------------------
+  reset_cache
+  start_slow_daemon d "$P_D" || return 1
+  wpost "$T/d-start"
+  check "D: POST → 202" eq "$(st "$T/d-start")" 202
+  check "D: the run is observed in flight" wait_for 60 in_flight
+  t0=$(now_s)
+  stop_daemon TERM 40
+  check "D: SIGTERM during a warm-up → exit 0" eq "$EXIT_RC" 0
+  check "D: …promptly (within 15 s)" test "$(( $(now_s) - t0 ))" -le 15
+  n_before=$(thumb_count)
+  check "D: the drain stopped the warm-up before the library was done" test "$n_before" -lt "$SLOW_N"
+  check "D: at least the first thumb was published" test "$n_before" -ge 1
+  check "D: no partial file left in tmp/" eq "$(find "$CACHE/tmp" -type f | wc -l)" 0
+  check "D: every published file decodes" decodes_all
+  start_slow_daemon d "$P_D" || return 1
+  wget_ "$T/d-restart"
+  check "D: after the restart the state is idle (not persisted)" eq "$(wf "$T/d-restart" state)" idle
+  sleep 1.5
+  check "D: a restart does not resume the warm-up" eq "$(thumb_count)" "$n_before"
+  check "D: the gauge reads 0" eq "$(prom phto_transcode_warm_running)" 0
+  stop_daemon TERM 20
+  check "D: daemon exits 0 again" eq "$EXIT_RC" 0
+}
+
+# ---- a damaged stored file among the items (daemon X) -----------------------------------------------------------------
+section_damaged() {
+  local f
+  write_cfg "$T/x.toml" "$P_X" x 8 "$(transcode_block x false)"
+  CACHE="$T/cache-x"
+  start_daemon "$T/x.toml" "$P_X" || { echo "FATAL: daemon X not ready"; return 1; }
+  TOKEN=$(login alice alicepass1); TOKEN_BOSS=$(login boss bosspass12)
+  AUTH="Authorization: Bearer $TOKEN"; ADMIN_AUTH="Authorization: Bearer $TOKEN_BOSS"
+  gen jpeg "$G/dmg1.jpg" 700 500
+  gen png "$G/dmg2.png" 300 200
+  up xjpg "$JPEG_FIXTURE" ok.jpg; up xpng "$PNG_FIXTURE" ok.png; up xdmg1 "$G/dmg1.jpg" dmg1.jpg
+  up xdmg2 "$G/dmg2.png" dmg2.png; up xmov "$MOV_FIXTURE" clip.mov
+  for spec in xdmg1:jpg:2 xdmg2:png:8; do
+    IFS=: read -r key ext keep <<<"$spec"
+    f="$T/root-x/${ID[$key]:0:2}/${ID[$key]}.$ext"
+    check "$key: stored payload located (setup)" test -f "$f"
+    damage "$f" "$keep"
+  done
+  wpost "$T/x-start"
+  check "X: POST → 202" eq "$(st "$T/x-start")" 202
+  check "X: a library with damaged files still reaches done (not failed)" wait_state 60 done
+  wget_ "$T/x-t1"
+  check "X: counts: 2 generated, 2 failed, 1 skipped (the MOV)" eq "$(counts "$T/x-t1")" "5 4 2 1 2"
+  check "X: good items have their thumbs" has_derivative "${ID[xjpg]}" thumb
+  check "X: good PNG has its thumb" has_derivative "${ID[xpng]}" thumb
+  check "X: damaged items have no derivative" eq "$(has_derivative "${ID[xdmg1]}" thumb && echo y || echo n)$(has_derivative "${ID[xdmg2]}" thumb && echo y || echo n)" nn
+  check "X: warm_failed_total counts the two failures" eq "$(prom phto_transcode_warm_failed_total)" 2
+  check "X: warm_generated_total counts the two generations" eq "$(prom phto_transcode_warm_generated_total)" 2
+  check "X: the running gauge is 0" eq "$(prom phto_transcode_warm_running)" 0
+  n_before=$(tstat jobs_run)
+  get "$T/x-i1" "/items/${ID[xdmg1]}/content?size=thumb"
+  check "X: an interactive request for the damaged item → 500 from the negative cache (no new job)" eq "$(st "$T/x-i1")/$(tstat jobs_run)" "500/$n_before"
+  wpost "$T/x-start2"
+  check "X: second warm-up → 202" eq "$(st "$T/x-start2")" 202
+  check "X: second warm-up reaches done" wait_state 60 done
+  wget_ "$T/x-t2"
+  check "X: second run: negative-cached items are skipped, not retried" eq "$(counts "$T/x-t2")" "5 0 0 5 0"
+  check "X: second run ran no job" eq "$(tstat jobs_run)" "$n_before"
+  check "X: failed_total did not move" eq "$(prom phto_transcode_warm_failed_total)" 2
+  stop_daemon TERM 20
+}
+
+# ---- the library listing itself fails (state failed), then recovers (daemon F) ----------------------------------------
+# A real database error after startup, without a test seam in the daemon: a second SQLite connection renames the `file`
+# table, so the daemon's next listing query fails with "no such table" (its own GET /items answers 500 as well).
+rename_table() { # rename_table <db> <from> <to>
+  python3 -I -c '
+import sqlite3, sys
+c = sqlite3.connect(sys.argv[1], timeout=10)
+c.execute("ALTER TABLE %s RENAME TO %s" % (sys.argv[2], sys.argv[3]))
+c.commit()
+c.close()' "$1" "$2" "$3"
+}
+section_listing_failure() {
+  write_cfg "$T/f.toml" "$P_F" f 8 "$(transcode_block f false)"
+  CACHE="$T/cache-f"
+  start_daemon "$T/f.toml" "$P_F" || { echo "FATAL: daemon F not ready"; return 1; }
+  TOKEN=$(login alice alicepass1); TOKEN_BOSS=$(login boss bosspass12)
+  AUTH="Authorization: Bearer $TOKEN"; ADMIN_AUTH="Authorization: Bearer $TOKEN_BOSS"
+  up fjpg "$JPEG_FIXTURE" f.jpg; up fpng "$PNG_FIXTURE" f.png; up fmov "$MOV_FIXTURE" f.mov
+  check "F: the listing works before the fault" eq "$(items_total)" 3
+  rename_table "$T/imager-f.db" file file_gone
+  get "$T/f-list" "/items"
+  check "F: setup: the daemon's own listing now fails (500)" eq "$(st "$T/f-list")" 500
+  wpost "$T/f-start"
+  check "F: POST → 202 (the failure shows only in the status)" eq "$(st "$T/f-start")" 202
+  check "F: the run ends in state failed (not done)" wait_state 30 failed
+  wget_ "$T/f-t1"
+  check "F: failed: nothing scanned, queued, generated or failed per item" eq "$(counts "$T/f-t1")" "0 0 0 0 0"
+  check "F: failed: finishedAt is set" sj "$T/f-t1" "d['finishedAt'] is not None and d['startedAt'] is not None"
+  check "F: failed: no cache file" eq "$(cache_files)" 0
+  check "F: failed: the gauge is back to 0" eq "$(prom phto_transcode_warm_running)" 0
+  http "$T/f-stats" -H "$ADMIN_AUTH" "$BASE/stats"
+  check "F: (setup) /stats reads the broken table too, so it answers 500 while the fault lasts" eq "$(st "$T/f-stats")" 500
+  check "F: a listing failure is not a per-item failure (failed_total 0)" eq "$(prom phto_transcode_warm_failed_total)" 0
+  wdel "$T/f-del"
+  check "F: DELETE of a failed run is a no-op (200, still failed)" eq "$(st "$T/f-del")/$(wf "$T/f-del" state)" "200/failed"
+  rename_table "$T/imager-f.db" file_gone file
+  wpost "$T/f-again"
+  check "F: after the database recovers, POST starts a fresh run (202)" eq "$(st "$T/f-again")" 202
+  check "F: …which reaches done" wait_state 60 done
+  wget_ "$T/f-t2"
+  check "F: recovered run: 3 scanned, 2 generated, the MOV skipped" eq "$(counts "$T/f-t2")" "3 2 2 1 0"
+  check "F: recovered run: the thumbs exist" has_derivative "${ID[fjpg]}" thumb
+  check "F: recovered run: exactly the two jobs ran" eq "$(tstat jobs_run)" 2
+  fetch_stats
+  check "F: recovered: /stats transcode.warm says done" jchk "$T/stats.json" "d['transcode']['warm']['state'] == 'done'"
+  stop_daemon TERM 20
+  check "F: daemon exits 0" eq "$EXIT_RC" 0
+}

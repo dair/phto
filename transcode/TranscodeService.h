@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
@@ -44,7 +45,7 @@ public:
     uint64_t maxMemoryBytes{uint64_t{1024} << 20}; ///< `max_memory_mb`
     uint64_t maxSourcePixels{100'000'000};         ///< `max_source_megapixels`
     std::chrono::milliseconds jobTimeout{30000};   ///< `job_timeout_ms`
-    bool eagerThumbnails{true};                    ///< `eager_thumbnails` (false: no worker, enqueueEager = false)
+    bool eagerThumbnails{true}; ///< `eager_thumbnails` (false: enqueueEager = false; warm-up still works)
     size_t eagerQueueCapacity{256};
     size_t negativeCapacity{4096};
     std::chrono::milliseconds negativeTtl{std::chrono::minutes{10}};
@@ -84,6 +85,33 @@ public:
   /// and skips keys that are cached or negative-cached.
   bool enqueueEager(std::string_view id, const std::filesystem::path& sourcePath, SourceFormat source);
 
+  enum class WarmResult {
+    Queued,    ///< a job was queued
+    Skipped,   ///< nothing to do: bad id, preset Full, not an image, or the rendition is cached / negative-cached
+    Cancelled, ///< `cancel` was set or the service is shutting down
+  };
+
+  /// Library warm-up (plan 0023 §16.4): queues generation of `preset` (Thumb or Preview; PNG for PNG sources, JPEG
+  /// otherwise) of an existing image. Unlike enqueueEager it never drops: it BLOCKS while the queue holds at least
+  /// max(1, eagerQueueCapacity / 2) entries (the other half stays free for uploads) and returns Cancelled as soon as
+  /// `cancel` is true (call cancelWarm() after setting it, to wake the waiter) or the service shuts down. Warm jobs
+  /// run through the same worker and Admission::tryAcquire as eager ones, so requests keep priority. Works also with
+  /// `eagerThumbnails = false`. `cancel` must outlive the call.
+  WarmResult enqueueWarm(
+    std::string_view id,
+    const std::filesystem::path& sourcePath,
+    SourceFormat source,
+    Preset preset,
+    const std::atomic<bool>& cancel
+  );
+
+  /// Drops the queued warm jobs (upload jobs stay) and wakes blocked enqueueWarm callers. A running warm job
+  /// finishes. Idempotent.
+  void cancelWarm();
+
+  /// Blocks until no warm job is queued or running (also after cancelWarm / beginShutdown, once the running one ends).
+  void waitWarmIdle();
+
   /// Unlinks the cache files of `id` and clears its negative-cache entries. Idempotent.
   void purge(std::string_view id);
 
@@ -93,9 +121,10 @@ public:
   TranscodeMetrics snapshot() const;
 
   /// Starts the drain: new get() calls that would need to generate answer ShuttingDown (cache hits are still
-  /// served), every Admission waiter is woken with ShuttingDown, the eager queue is dropped and a running EAGER job
-  /// is cancelled. Running interactive jobs (a get() that already holds a ticket) are NOT cancelled: they finish and
-  /// publish, so a draining server completes the requests it started. Idempotent; call at the start of the drain.
+  /// served), every Admission waiter is woken with ShuttingDown, the eager and warm queues are dropped, blocked
+  /// enqueueWarm calls return Cancelled and a running EAGER/warm job is cancelled. Running interactive jobs (a get()
+  /// that already holds a ticket) are NOT cancelled: they finish and publish, so a draining server completes the
+  /// requests it started. Idempotent; call at the start of the drain.
   void beginShutdown();
 
   /// beginShutdown(), then the hard backstop: running interactive jobs are cancelled too (their get() returns

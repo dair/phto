@@ -186,6 +186,10 @@ These track memory pressure from in-flight file buffers.
 | `phto_derivative_write_failures_total` | counter | | Publishes that failed (full or unwritable cache disk); the response was served from memory. Alert on a non-zero rate. |
 | `phto_transcode_untagged_wide_gamut_total` | counter | | Wide-gamut sources without an ICC profile, rendered as sRGB. |
 | `phto_transcode_eager_queued_total` / `_dropped_total` | counter | | Eager thumbnails queued / dropped (queue full or shutting down; they are then generated on first view). |
+| `phto_transcode_warm_running` | gauge | | `1` while a [library warm-up](API.md#post-derivativeswarm) is running, else `0`. |
+| `phto_transcode_warm_generated_total` / `_failed_total` | counter | | Renditions generated / failed by library warm-ups since start (worker outcomes; across runs). |
+
+`GET /stats` `transcode` adds `eager_generated`, `eager_failed`, `eager_skipped` (upload-triggered thumbnails) and `warm_queued`, `warm_generated`, `warm_failed`, `warm_skipped`, `warm_dropped` (library warm-up; `warm_dropped` = cancelled or shut down before the job ran), and `warm` (the status body of the current or last run). The route `/derivatives/warm` appears in `phto_http_requests_total` as its own `route` value.
 
 **When `[transcode]` is disabled** every family above is still exposed, with value `0` (the duration histogram has no series, as it only lists series with samples), and `/stats` shows `"transcode": {"enabled": false}`. Dashboards and alerts therefore need no special case.
 

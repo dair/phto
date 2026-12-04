@@ -51,7 +51,8 @@
     "server_tls_test",
     "server_transcode_test",
     "server_transfer_failures_test",
-    "server_users_test"
+    "server_users_test",
+    "server_warm_test"
   ],
   "extended": [
     "server_concurrent_model_test",

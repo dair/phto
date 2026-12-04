@@ -657,3 +657,14 @@ foreach(part lib rejections lifecycle logs)
                    "${CMAKE_CURRENT_BINARY_DIR}/server_media_${part}.sh" @ONLY)
 endforeach()
 phto_followup_test(server_media_url_test test_media_urls.sh.in regression 180)
+
+# Plan 0023 step 10: library warm-up, live (ports 20460-20479). Uses image_make/image_probe from step 7 above.
+# WARM_SLOW_*: the slow library of the cancel/priority/drain scenarios (N large interlaced PNGs, one decode each).
+set(WARM_SLOW_N 24)
+set(WARM_SLOW_W 3000)
+set(WARM_SLOW_H 2000)
+foreach(part lib library slow observe)
+    configure_file("${CMAKE_CURRENT_SOURCE_DIR}/warm_${part}.sh.in"
+                   "${CMAKE_CURRENT_BINARY_DIR}/server_warm_${part}.sh" @ONLY)
+endforeach()
+phto_followup_test(server_warm_test test_warm.sh.in regression 240)

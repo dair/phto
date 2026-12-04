@@ -1,0 +1,26 @@
+# server/test/warm_observe.sh.in — observability of the warm-up on daemon A after its runs: /stats transcode.warm, the
+# Prometheus families and the cumulative counters (2 completed generating runs of 10 files, three all-skipped runs).
+# Sourced by test_warm.sh.in.
+
+observe_after_runs() {
+  local fam gen_files
+  gen_files=$((2 * (${#IMAGES_A_ARR[@]})))
+  fetch_stats; fetch_prom
+  wget_ "$T/ob-get"
+  check "/stats: transcode.warm is an object with every documented field" jchk "$T/stats.json" \
+    "isinstance(d['transcode']['warm'], dict) and all(k in d['transcode']['warm'] for k in $STATUS_KEYS)"
+  check "/stats: transcode.warm agrees with GET /derivatives/warm" jchk "$T/stats.json" \
+    "d['transcode']['warm'] == json.load(open('$T/ob-get.body'))" 
+  check "/stats: warm state is done after the last run" jchk "$T/stats.json" "d['transcode']['warm']['state'] == 'done'"
+  for fam in "phto_transcode_warm_running gauge" "phto_transcode_warm_generated_total counter" \
+    "phto_transcode_warm_failed_total counter"; do
+    check "/metrics: # TYPE ${fam% *} is ${fam#* }" grep -q "^# TYPE ${fam% *} ${fam#* }\$" "$T/prom.txt"
+  done
+  check "/metrics: warm running gauge is 0 when idle" eq "$(prom phto_transcode_warm_running)" 0
+  check "/metrics: warm_generated_total = every file the runs generated (10 thumbs + 10 previews)" eq "$(prom phto_transcode_warm_generated_total)" "$gen_files"
+  check "/metrics: warm_failed_total is 0" eq "$(prom phto_transcode_warm_failed_total)" 0
+  check "/stats: jobs_run counts exactly the generated files" eq "$(tstat jobs_run)" "$gen_files"
+  check "warm jobs are not interactive requests: no miss, only the one hit" eq "$(treq thumb miss)/$(treq preview miss)/$(treq thumb hit)" "0/0/1"
+  get "$T/ob-user-stats" "/stats"
+  check "/stats for a regular user shows no warm data" jchk "$T/ob-user-stats.body" "'transcode' not in d"
+}
