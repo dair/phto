@@ -25,6 +25,7 @@ std::string msg(const std::string& what, const Outcome& got) {
 class NegotiateRequestTest: public CppUnit::TestFixture {
   CPPUNIT_TEST_SUITE(NegotiateRequestTest);
   CPPUNIT_TEST(testDefaultsAreFullAndAuto);
+  CPPUNIT_TEST(testExplicitFullOrAutoNegotiates);
   CPPUNIT_TEST(testAbsentParametersMatchEnumCall);
   CPPUNIT_TEST(testUnknownSizeIs400);
   CPPUNIT_TEST(testUnknownFormatIs400);
@@ -41,22 +42,44 @@ class NegotiateRequestTest: public CppUnit::TestFixture {
 
 public:
   void testDefaultsAreFullAndAuto() {
-    // No parameters, no Accept: JPEG/PNG original; HEIC/NEF -> JPEG derivative at full size.
-    CPPUNIT_ASSERT(sameResult(runRaw(Src::Jpeg, std::nullopt, std::nullopt), expectOriginal()));
-    CPPUNIT_ASSERT(sameResult(runRaw(Src::Png, std::nullopt, std::nullopt), expectOriginal()));
-    CPPUNIT_ASSERT(sameResult(runRaw(Src::Heic, std::nullopt, std::nullopt), expectDerivative(Size::Full, Fmt::Jpeg)));
-    CPPUNIT_ASSERT(sameResult(runRaw(Src::Nef, std::nullopt, std::nullopt), expectDerivative(Size::Full, Fmt::Jpeg)));
-    CPPUNIT_ASSERT(sameResult(runRaw(Src::Mov, std::nullopt, std::nullopt), expectOriginal()));
-    CPPUNIT_ASSERT(sameResult(runRaw(Src::Aae, std::nullopt, std::nullopt), expectOriginal()));
+    // Compatibility ruling (2026-12-04): NO size and NO format = the stored original for every source (the pre-0023
+    // contract of a plain GET), whatever the Accept header says, and Accept is not consulted (no Vary).
+    for (Src s : {Src::Jpeg, Src::Png, Src::Heic, Src::Nef, Src::Mov, Src::Mp4, Src::Aae, Src::Unknown}) {
+      for (const Opt& accept : {Opt{}, Opt{"*/*"}, Opt{"image/png"}, Opt{"text/html"}, Opt{"image/heic"}, Opt{""}}) {
+        const Outcome got = runRaw(s, std::nullopt, std::nullopt, accept);
+        CPPUNIT_ASSERT_MESSAGE(std::string(name(s)) + ": " + describe(got), sameResult(got, expectOriginal()));
+        CPPUNIT_ASSERT_MESSAGE(std::string(name(s)) + ": no Vary", !got.vary);
+      }
+    }
+  }
+
+  void testExplicitFullOrAutoNegotiates() {
+    // One parameter present switches negotiation on: absent size = full, absent format = auto, absent Accept = */*.
+    for (const auto& [size, format] :
+         {std::pair<Opt, Opt>{Opt{"full"}, Opt{}}, {Opt{}, Opt{"auto"}}, {Opt{"full"}, Opt{"auto"}}}) {
+      CPPUNIT_ASSERT(sameResult(runRaw(Src::Jpeg, size, format), expectOriginal()));
+      CPPUNIT_ASSERT(sameResult(runRaw(Src::Png, size, format), expectOriginal()));
+      CPPUNIT_ASSERT(sameResult(runRaw(Src::Heic, size, format), expectDerivative(Size::Full, Fmt::Jpeg)));
+      CPPUNIT_ASSERT(sameResult(runRaw(Src::Nef, size, format), expectDerivative(Size::Full, Fmt::Jpeg)));
+      CPPUNIT_ASSERT(sameResult(runRaw(Src::Heic, size, format, Opt{"*/*"}), expectDerivative(Size::Full, Fmt::Jpeg)));
+      CPPUNIT_ASSERT(sameResult(runRaw(Src::Heic, size, format, Opt{"image/heic"}), expectOriginal()));
+      CPPUNIT_ASSERT(sameResult(runRaw(Src::Mov, size, format), expectOriginal()));
+      CPPUNIT_ASSERT(sameResult(runRaw(Src::Aae, size, format), expectOriginal()));
+      CPPUNIT_ASSERT(runRaw(Src::Jpeg, size, format).vary);
+      CPPUNIT_ASSERT(!runRaw(Src::Mov, size, format).vary);
+      CPPUNIT_ASSERT(sameResult(runRaw(Src::Unknown, size, format), expectError(415)));
+    }
   }
 
   void testAbsentParametersMatchEnumCall() {
+    // With at least one parameter present the raw call equals the enum call with the documented defaults.
     for (Src s : {Src::Jpeg, Src::Png, Src::Heic, Src::Nef, Src::Mov, Src::Mp4, Src::Aae}) {
-      CPPUNIT_ASSERT_MESSAGE(name(s), sameResult(runRaw(s, std::nullopt, std::nullopt), run(s, Size::Full, Fmt::Auto)));
       CPPUNIT_ASSERT_MESSAGE(
         name(s), sameResult(runRaw(s, Opt{"thumb"}, std::nullopt), run(s, Size::Thumb, Fmt::Auto))
       );
       CPPUNIT_ASSERT_MESSAGE(name(s), sameResult(runRaw(s, std::nullopt, Opt{"png"}), run(s, Size::Full, Fmt::Png)));
+      CPPUNIT_ASSERT_MESSAGE(name(s), sameResult(runRaw(s, Opt{"full"}, std::nullopt), run(s, Size::Full, Fmt::Auto)));
+      CPPUNIT_ASSERT_MESSAGE(name(s), sameResult(runRaw(s, std::nullopt, Opt{"auto"}), run(s, Size::Full, Fmt::Auto)));
     }
   }
 
@@ -129,12 +152,15 @@ public:
   }
 
   void testRawAcceptIsOnlyUsedForAuto() {
-    Outcome heicAuto = runRaw(Src::Heic, std::nullopt, std::nullopt, Opt{"image/heic"});
+    Outcome heicAuto = runRaw(Src::Heic, Opt{"full"}, std::nullopt, Opt{"image/heic"});
     CPPUNIT_ASSERT_MESSAGE(msg("auto", heicAuto), sameResult(heicAuto, expectOriginal()));
     Outcome heicJpeg = runRaw(Src::Heic, std::nullopt, Opt{"jpeg"}, Opt{"image/heic"});
     CPPUNIT_ASSERT_MESSAGE(msg("jpeg", heicJpeg), sameResult(heicJpeg, expectDerivative(Size::Full, Fmt::Jpeg)));
-    Outcome nothing = runRaw(Src::Heic, std::nullopt, std::nullopt, Opt{"text/html"});
+    Outcome nothing = runRaw(Src::Heic, Opt{"full"}, std::nullopt, Opt{"text/html"});
     CPPUNIT_ASSERT_MESSAGE(msg("406", nothing), sameResult(nothing, expectError(406)));
+    // ... and with no parameter at all Accept is not read: the original, even for an unsatisfiable Accept.
+    Outcome plain = runRaw(Src::Heic, std::nullopt, std::nullopt, Opt{"text/html"});
+    CPPUNIT_ASSERT_MESSAGE(msg("plain", plain), sameResult(plain, expectOriginal()) && !plain.vary);
   }
 
   void testHostileParametersAre400NotCrashes() {
@@ -161,13 +187,18 @@ public:
         );
       }
     }
-    CPPUNIT_ASSERT(sameResult(runRaw(Src::Unknown, std::nullopt, std::nullopt), expectError(415)));
+    CPPUNIT_ASSERT(sameResult(runRaw(Src::Unknown, Opt{"full"}, std::nullopt), expectError(415)));
+    CPPUNIT_ASSERT(sameResult(runRaw(Src::Unknown, std::nullopt, Opt{"auto"}), expectError(415)));
+    // no parameters at all: the pre-0023 plain GET serves whatever is stored, unknown extension included
+    CPPUNIT_ASSERT(sameResult(runRaw(Src::Unknown, std::nullopt, std::nullopt), expectOriginal()));
     CPPUNIT_ASSERT(sameResult(runRaw(Src::Unknown, Opt{"bogus"}, std::nullopt), expectError(400)));
     CPPUNIT_ASSERT(sameResult(runRaw(Src::Unknown, Opt{"thumb"}, Opt{"original"}), expectError(400)));
   }
 
   void testRawVaryFollowsRuling() {
-    CPPUNIT_ASSERT(runRaw(Src::Jpeg, std::nullopt, std::nullopt).vary);
+    CPPUNIT_ASSERT(!runRaw(Src::Jpeg, std::nullopt, std::nullopt).vary); // Accept is not consulted for a plain GET
+    CPPUNIT_ASSERT(runRaw(Src::Jpeg, Opt{"full"}, std::nullopt).vary);
+    CPPUNIT_ASSERT(runRaw(Src::Jpeg, std::nullopt, Opt{"auto"}).vary);
     CPPUNIT_ASSERT(runRaw(Src::Heic, Opt{"thumb"}, Opt{"auto"}, Opt{"text/html"}).vary); // 406 still varies
     CPPUNIT_ASSERT(!runRaw(Src::Jpeg, std::nullopt, Opt{"jpeg"}).vary);
     CPPUNIT_ASSERT(!runRaw(Src::Jpeg, Opt{"bogus"}, std::nullopt).vary);

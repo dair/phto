@@ -38,7 +38,7 @@ read-only disk (a tiny tmpfs needs root) and are skipped when running as root.
 | `AdmissionShutdownTest` | 8 | shutdown wakes every waiter with ShuttingDown (not at the 30 s deadline), later acquire/tryAcquire refused, held tickets stay valid, idempotent, gauges zero, 900-iteration failure-path leak loop, 8-thread stress with slot/budget invariants, stress with shutdown mid-flight |
 | `ServiceFlightTest` | 13 | one leader for 8 threads on one key (plan and run called once, one file), followers get the leader's path and bytes, failure fan-out (6 threads) then remembered, follower times out while the leader continues (not cancelled, not remembered, later Hit), three keys run in parallel (gauges: running 3, reserved 3000), same id different preset/format = different keys, slots bound parallelism (Busy at once with no waiting room, retry succeeds), a waiter starts when a slot frees, hit never touches admission (slot held, hit served, miss Busy), negative replay answers before admission, no slot leak after failing / throwing / timed-out jobs |
 | `ServiceEagerTest` | 12 | eager generates the thumb, PNG source → PNG else JPEG (HEIC, NEF → JPEG), non-image / invalid ids refused, disabled eager refuses, queue of 4 + 1 in flight: 5 queued, 5 dropped and counted, dropped never run, cached key skipped, negative-cached key skipped, eager result serves the next request as a Hit, eager yields to a waiting interactive request (memory-blocked scenario; start order interactive, interactive, eager), eager waits for a slot and the waiter goes first, eager failure remembered, queue stops accepting after `beginShutdown` and queued jobs are dropped |
-| `ServiceShutdownTest` | 8 | everything in flight (running leader, follower, admission waiter, 2 eager jobs): `shutdown` true and prompt, all ShuttingDown, no extra job ran; shutdown results never negative-cached; running eager job cancelled; requests after shutdown refused; idle shutdown idempotent; `beginShutdown` then `shutdown`; gauges zero; destructor after shutdown |
+| `ServiceShutdownTest` | 10 | everything in flight (running leader, follower, admission waiter, 2 eager jobs): `shutdown` true and prompt, all ShuttingDown, no extra job ran; shutdown results never negative-cached; running eager job cancelled; requests after shutdown refused; idle shutdown idempotent; `beginShutdown` then `shutdown`; gauges zero; destructor after shutdown |
 
 ### TC-U08 — negative cache (15 + 14 cases)
 
@@ -109,6 +109,29 @@ t6-dev restored from backup (final `grep -rn MUTATION transcode config` empty).
 
 Mutant 1 and 7 overlap (1 changes the temp path), so 7 was re-run alone. Lessons: a mutant that makes `publish` open a
 FIFO blocks forever, hence the watchdog in the FIFO case; mutants 11 and 12 slow the suite to the waiters' deadlines.
+
+**2026-12-04 (step 7 ruling):** `beginShutdown()` is now the soft stop (new generation and admission waiters get
+ShuttingDown, eager queue dropped and running eager job cancelled, cache hits still served); a running interactive job
+finishes and publishes; `shutdown(deadline)` adds the hard cancel. `testShutdownResultsAreNeverRemembered` now calls
+`shutdown()` before waiting for the leader; new cases `testBeginShutdownLetsARunningInteractiveJobFinish` and
+`testAfterBeginShutdownNewGenerationIsRefusedButHitsAreServed`.
+
+**2026-12-04 (load sensitivity and the scan accounting fix).** Under six concurrent copies of the suite three cases failed:
+`ServiceNegativeTest::testPurgeRemovesCacheFilesAndNextGetRegenerates` (cache gauges), `CachePublishTest::
+testConcurrentReadersNeverSeePartialFile` (`reads > 0`: reader threads had not run before the 40 publishes ended) and
+`ServiceSanityTest::testSingleFlight` (fixed shared temp directory, clashed between copies); later also
+`CacheEvictTest::testPeriodicWalk...` (the `totalBytes` helper threw when eviction removed a listed file). The first was a
+real defect: a file published while the startup scan was walking was counted twice (publish and scan `fetch_add`).
+t7-dev replaced it with a journal (`reconcile` stores the walked total for untouched paths plus the current `lstat`
+state of every path a publish or purge touched during the walk; the eviction unlink subtracts the size actually removed
+under the same lock) and added two test seams, `DerivativeCache::Options::beforeWalk` (journal armed, nothing read yet)
+and `walked` (after the walk, before reconcile). Tests: `CacheScanRaceTest` (6 cases: scan paused after and before the
+walk, eviction walk paused after and before, over-cap eviction with a concurrent publish, purge and an overwritten
+candidate; oracle = the directory). Mutants: X1 (old `fetch_add` double count) caught only by the `beforeWalk` case;
+X2 (no touched-path reconcile) caught by 4 cases; X3 (eviction subtracts the walked size) caught by the overwritten
+candidate. Other fixes: `SvcEnv::start()` waits for the startup work, the reader test publishes until 30 reads happened,
+sanity directories carry the pid, `totalBytes` tolerates files removed meanwhile. `transcode_tests Suite::case` runs one
+case. Final: 858 cases, 18 of 18 runs green with six concurrent copies.
 
 ## Known Gaps
 

@@ -2,6 +2,9 @@
 
 #include <crow.h>
 #include <metrics/Metrics.h>
+#include <transcode/types/Preset.h>
+#include <transcode/types/SourceFormat.h>
+#include <transcode/types/TranscodeMetrics.h>
 
 #include <array>
 #include <chrono>
@@ -53,9 +56,18 @@ public:
     m_uploadBytes.add(n);
   }
 
+  /// Records the wall time of one generated rendition, `phto_transcode_duration_seconds{source,size}`. Sources
+  /// other than jpeg/png/heic/nef are ignored (only those can be generated).
+  void recordTranscode(transcode::SourceFormat source, transcode::Preset size, std::chrono::nanoseconds d) noexcept;
+
   struct RequestCount {
     std::string_view method, route, statusClass;
     uint64_t count;
+  };
+
+  struct TranscodeDuration {
+    std::string_view source, size;
+    metrics::Histogram::Snapshot histogram;
   };
 
   struct Snapshot {
@@ -67,14 +79,16 @@ public:
     uint64_t rssBytes{0}, peakRssBytes{0};                                          // 0 when /proc is unavailable
     std::vector<RequestCount> requests;                                             // non-zero series only
     std::vector<std::pair<std::string_view, metrics::Histogram::Snapshot>> latency; // routes with samples only
+    std::vector<TranscodeDuration> transcodeDurations;                              // (source,size) with samples only
   };
 
   Snapshot snapshot() const;
 
 private:
   std::chrono::steady_clock::time_point m_start;
-  std::deque<metrics::Counter> m_requests;  // [method][route][class], flattened
-  std::deque<metrics::Histogram> m_latency; // per route
+  std::deque<metrics::Counter> m_requests;    // [method][route][class], flattened
+  std::deque<metrics::Histogram> m_latency;   // per route
+  std::deque<metrics::Histogram> m_transcode; // [source][size], flattened
   metrics::Gauge m_inFlight{"http_requests_in_flight"};
   metrics::Counter m_uploadBytes{"upload_bytes"};
   metrics::Counter m_tooLarge{"rejected_too_large"};
@@ -90,7 +104,14 @@ crow::json::wvalue serverJson(const ServerMetrics::Snapshot& s);
 /// JSON for GET /stats "library" (Imager::metrics() snapshot).
 crow::json::wvalue libraryJson(const metrics::FullSnapshot& s);
 
-/// Prometheus text exposition format 0.0.4 for both snapshots.
-std::string prometheusText(const ServerMetrics::Snapshot& s, const metrics::FullSnapshot& lib);
+/// JSON for GET /stats "transcode": {"enabled":false} when disabled, else the service snapshot plus the generation
+/// durations of `s`.
+crow::json::wvalue transcodeJson(bool enabled, const transcode::TranscodeMetrics& tm, const ServerMetrics::Snapshot& s);
+
+/// Prometheus text exposition format 0.0.4 for the snapshots. The transcode families are always emitted (zero
+/// values when transcoding is disabled: pass a default `tm`); only duration series with samples appear.
+std::string prometheusText(
+  const ServerMetrics::Snapshot& s, const metrics::FullSnapshot& lib, const transcode::TranscodeMetrics& tm
+);
 
 } // namespace server

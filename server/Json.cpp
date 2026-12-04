@@ -98,6 +98,10 @@ crow::response conflict(std::string message) {
   return jsonError(409, "Conflict", std::move(message));
 }
 
+crow::response notAcceptable(std::string message) {
+  return jsonError(406, "NotAcceptable", std::move(message));
+}
+
 crow::response tooLarge(std::string message) {
   return jsonError(413, "TooLarge", std::move(message));
 }

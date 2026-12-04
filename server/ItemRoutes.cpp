@@ -1,20 +1,31 @@
 #include "ItemRoutes.h"
 
 #include <imager/Imager.h>
+#include <transcode/DerivativeCache.h>
+#include <transcode/Mime.h>
+#include <transcode/Negotiation.h>
+#include <transcode/Parse.h>
+#include <transcode/Source.h>
+#include <transcode/TranscodeService.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <cctype>
 #include <charconv>
+#include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include "AuthRoutes.h"
 #include "Json.h"
+#include "ServerMetrics.h"
 #include "Upload.h"
 
 namespace server {
@@ -121,7 +132,26 @@ crow::response listItems(imager::Imager& imager, const crow::request& req) {
   return jsonOk(200, body);
 }
 
-crow::response storeUpload(imager::Imager& imager, const crow::request& req, Spool* spool) {
+/// Queues the eager `thumb` of a newly stored image (plan 0023 §8.3); videos and sidecars are skipped.
+void enqueueEager(const RenditionContext& rc, imager::Imager& imager, const std::string& id) {
+  if (rc.service == nullptr || !rc.config->eagerThumbnails) {
+    return;
+  }
+  try {
+    const auto path = imager.getImagePath(id);
+    if (!path) {
+      return;
+    }
+    const auto source = transcode::sourceFormatFromExtension(path->extension().string());
+    if (transcode::mediaKindOf(source) == transcode::MediaKind::Image) {
+      rc.service->enqueueEager(id, *path, source);
+    }
+  } catch (const std::exception& e) {
+    CROW_LOG_ERROR << "PUT /items: eager thumbnail not queued: " << e.what();
+  }
+}
+
+crow::response storeUpload(const RenditionContext& rc, imager::Imager& imager, const crow::request& req, Spool* spool) {
   // Crow exposes decoded query values as C strings; reject encoded NUL before
   // reading filename so a suffix cannot be silently truncated at the boundary.
   if (const auto q = req.raw_url.find('?'); q != std::string::npos && req.raw_url.find("%00", q) != std::string::npos) {
@@ -173,6 +203,9 @@ crow::response storeUpload(imager::Imager& imager, const crow::request& req, Spo
     case ErrorCode::Ok:
     case ErrorCode::DuplicateFile: {
       const bool dup = r.code == ErrorCode::DuplicateFile;
+      if (!dup) {
+        enqueueEager(rc, imager, r.id);
+      }
       crow::json::wvalue body;
       body["id"] = r.id;
       body["duplicate"] = dup;
@@ -188,7 +221,7 @@ crow::response storeUpload(imager::Imager& imager, const crow::request& req, Spo
   }
 }
 
-crow::response putItem(imager::Imager& imager, const crow::request& req) {
+crow::response putItem(const RenditionContext& rc, imager::Imager& imager, const crow::request& req) {
   // The request policy (server/Upload) streams an authenticated body into a spool file, bounded by max_upload_mb.
   // Remove it before the response is sent, on every path (a bad filename, an empty body, a duplicate, ...).
   Spool* spool = uploadSpool(req);
@@ -203,11 +236,15 @@ crow::response putItem(imager::Imager& imager, const crow::request& req) {
     }
   } cleanup{spool};
 
-  return storeUpload(imager, req, spool);
+  return storeUpload(rc, imager, req, spool);
 }
 
 /// Upper bound on bytes buffered for one 206 response (a shorter range than requested is legal).
 constexpr uint64_t MAX_RANGE_BYTES = 8ULL << 20;
+
+constexpr std::string_view CACHE_CONTROL = "private, max-age=31536000, immutable";
+/// Retry advice of every 503 produced by the rendition path (plan 0023 §8.3).
+constexpr std::string_view RETRY_AFTER_SECONDS = "2";
 
 const char* contentType(const fs::path& p) {
   std::string e = p.extension().string();
@@ -236,8 +273,8 @@ const char* contentType(const fs::path& p) {
   return "application/octet-stream";
 }
 
-/// True if If-None-Match lists `"id"` (weak prefix tolerated) or `*`.
-bool etagMatches(std::string_view header, std::string_view id) {
+/// True if If-None-Match lists `"tag"` (weak prefix tolerated) or `*`; `tag` is the ETag without quotes.
+bool etagMatches(std::string_view header, std::string_view tag) {
   while (!header.empty()) {
     auto comma = header.find(',');
     std::string_view tok = header.substr(0, comma);
@@ -254,7 +291,7 @@ bool etagMatches(std::string_view header, std::string_view id) {
     if (tok == "*") {
       return true;
     }
-    if (tok.size() == id.size() + 2 && tok.front() == '"' && tok.back() == '"' && tok.substr(1, id.size()) == id) {
+    if (tok.size() == tag.size() + 2 && tok.front() == '"' && tok.back() == '"' && tok.substr(1, tag.size()) == tag) {
       return true;
     }
   }
@@ -310,28 +347,52 @@ RangeKind parseRange(std::string_view h, uint64_t size, uint64_t& first, uint64_
   return RangeKind::Ok;
 }
 
-crow::response getContent(imager::Imager& imager, const crow::request& req, const std::string& id) {
-  std::optional<fs::path> path;
-  try {
-    path = imager.getImagePath(id);
-  } catch (const std::exception& e) {
-    CROW_LOG_ERROR << "GET /items/content: getImagePath threw: " << e.what();
-    return errorResponse(imager::ErrorCode::StorageError, "internal error");
+/// The bytes of a response: a file, or (publish failed) the encoded derivative in memory.
+struct Payload {
+  fs::path path;
+  std::shared_ptr<const std::vector<uint8_t>> bytes; ///< set: served from memory, `path` unused
+};
+
+/// Representation headers shared by 200/206/304 of originals and derivatives.
+struct Meta {
+  std::string contentType;
+  std::string etag; ///< quoted
+  bool varyAccept{false};
+};
+
+void applyMeta(crow::response& res, const Meta& m, bool withContentType) {
+  if (withContentType) {
+    res.set_header("Content-Type", m.contentType);
   }
-  if (!path) {
-    return errorResponse(imager::ErrorCode::FileNotFound, "item not found");
+  res.set_header("Accept-Ranges", "bytes");
+  res.set_header("ETag", m.etag);
+  res.set_header("Cache-Control", std::string{CACHE_CONTROL});
+  if (m.varyAccept) {
+    res.set_header("Vary", "Accept");
   }
-  const std::string etag = "\"" + id + "\"";
-  if (etagMatches(req.get_header_value("If-None-Match"), id)) {
-    crow::response res{304};
-    res.set_header("ETag", etag);
-    res.set_header("Cache-Control", "private, immutable");
-    return res;
+}
+
+crow::response notModified(const Meta& m) {
+  crow::response res{304};
+  res.set_header("ETag", m.etag);
+  res.set_header("Cache-Control", std::string{CACHE_CONTROL});
+  if (m.varyAccept) {
+    res.set_header("Vary", "Accept");
   }
-  std::error_code ec;
-  const uint64_t size = fs::file_size(*path, ec);
-  if (ec) {
-    return errorResponse(imager::ErrorCode::FileNotFound, "item file not available");
+  return res;
+}
+
+/// Serves `p` with Range/206/416 semantics, shared by originals, cached derivatives and in-memory derivatives.
+crow::response serveFile(const crow::request& req, const Payload& p, const Meta& meta) {
+  uint64_t size = 0;
+  if (p.bytes) {
+    size = p.bytes->size();
+  } else {
+    std::error_code ec;
+    size = fs::file_size(p.path, ec);
+    if (ec) {
+      return errorResponse(imager::ErrorCode::FileNotFound, "item file not available");
+    }
   }
 
   uint64_t first = 0, last = 0;
@@ -342,43 +403,209 @@ crow::response getContent(imager::Imager& imager, const crow::request& req, cons
     res.set_header("Content-Length", "0");
     res.set_header("Content-Range", "bytes */" + std::to_string(size));
     res.set_header("Accept-Ranges", "bytes");
+    if (meta.varyAccept) {
+      res.set_header("Vary", "Accept");
+    }
     return res;
   }
   if (rk == RangeKind::Ok) {
     last = std::min(last, first + MAX_RANGE_BYTES - 1);
     std::string buf(last - first + 1, '\0');
-    std::ifstream f(*path, std::ios::binary);
-    f.seekg(static_cast<std::streamoff>(first));
-    f.read(buf.data(), static_cast<std::streamsize>(buf.size()));
-    if (static_cast<size_t>(f.gcount()) != buf.size()) {
-      return errorResponse(imager::ErrorCode::StorageError, "internal error");
+    if (p.bytes) {
+      std::memcpy(buf.data(), p.bytes->data() + first, buf.size());
+    } else {
+      std::ifstream f(p.path, std::ios::binary);
+      f.seekg(static_cast<std::streamoff>(first));
+      f.read(buf.data(), static_cast<std::streamsize>(buf.size()));
+      if (static_cast<size_t>(f.gcount()) != buf.size()) {
+        return errorResponse(imager::ErrorCode::StorageError, "internal error");
+      }
     }
     res.code = 206;
     res.body = std::move(buf);
     res.set_header(
       "Content-Range", "bytes " + std::to_string(first) + "-" + std::to_string(last) + "/" + std::to_string(size)
     );
+  } else if (p.bytes) {
+    res.body.assign(reinterpret_cast<const char*>(p.bytes->data()), p.bytes->size());
   } else {
-    res.set_static_file_info_unsafe(path->string()); // streams in 16 KiB chunks
+    res.set_static_file_info_unsafe(p.path.string()); // streams in 16 KiB chunks
     if (res.code != 200) {
       return errorResponse(imager::ErrorCode::FileNotFound, "item file not available");
     }
   }
-  res.set_header("Content-Type", contentType(*path));
-  res.set_header("Accept-Ranges", "bytes");
-  res.set_header("ETag", etag);
-  res.set_header("Cache-Control", "private, immutable");
+  applyMeta(res, meta, true);
   return res;
+}
+
+bool hasEncodedNul(const crow::request& req) {
+  const auto q = req.raw_url.find('?');
+  return q != std::string::npos && req.raw_url.find("%00", q) != std::string::npos;
+}
+
+std::optional<std::string_view> param(const crow::request& req, const char* name) {
+  const char* v = req.url_params.get(name);
+  return v == nullptr ? std::nullopt : std::optional<std::string_view>{v};
+}
+
+crow::response negotiationError(const transcode::Rendition& r, bool varyAccept) {
+  crow::response res;
+  switch (r.error) {
+    case transcode::ErrorKind::BadRequest:
+      res = badRequest(
+        "size must be thumb|preview|full, format auto|jpeg|png|original; format=original requires size=full"
+      );
+      break;
+    case transcode::ErrorKind::NotAcceptable:
+      res = notAcceptable("Accept admits none of the available representations (image/jpeg, image/png)");
+      break;
+    case transcode::ErrorKind::UnsupportedFormat:
+      res = jsonError(415, "UnsupportedFormat", "renditions of this item type are not supported");
+      break;
+  }
+  if (varyAccept) {
+    res.set_header("Vary", "Accept");
+  }
+  return res;
+}
+
+crow::response unavailable(const char* what) {
+  auto res = serviceUnavailable(what);
+  res.set_header("Retry-After", std::string{RETRY_AFTER_SECONDS});
+  return res;
+}
+
+/// Generates (or fetches) the derivative of `rendition` and serves it; the service has counted the request.
+crow::response serveDerivative(
+  const RenditionContext& rc,
+  const crow::request& req,
+  const std::string& id,
+  const fs::path& path,
+  transcode::SourceFormat source,
+  const transcode::Rendition& rendition,
+  const Meta& meta
+) {
+  using transcode::TranscodeStatus;
+  const auto start = transcode::TranscodeService::Clock::now();
+  const auto deadline =
+    start + std::chrono::milliseconds{rc.config->waitTimeoutMs} + std::chrono::milliseconds{rc.config->jobTimeoutMs};
+  transcode::TranscodeResult r;
+  try {
+    r = rc.service->get(id, path, source, rendition, deadline);
+  } catch (const std::exception& e) {
+    CROW_LOG_ERROR << "GET /items/content: rendition threw: " << e.what();
+    return internalError();
+  }
+  switch (r.status) {
+    case TranscodeStatus::Generated:
+      rc.metrics->recordTranscode(
+        source,
+        rendition.preset,
+        std::chrono::duration_cast<std::chrono::nanoseconds>(transcode::TranscodeService::Clock::now() - start)
+      );
+      [[fallthrough]];
+    case TranscodeStatus::Hit:
+      return serveFile(req, Payload{std::move(r.path), std::move(r.bytes)}, meta);
+    case TranscodeStatus::Busy:
+      return unavailable("rendition capacity exhausted, retry shortly");
+    case TranscodeStatus::ShuttingDown:
+      return unavailable("server is shutting down");
+    case TranscodeStatus::TooLarge:
+      return tooLarge("source image exceeds the rendition limits");
+    case TranscodeStatus::Failed:
+      CROW_LOG_ERROR << "GET /items/content: rendition failed for " << id << ": " << r.message;
+      return internalError();
+    case TranscodeStatus::InvalidArgument:
+      CROW_LOG_ERROR << "GET /items/content: rendition rejected for " << id << ": " << r.message;
+      return badRequest("invalid rendition request");
+  }
+  return internalError();
+}
+
+crow::response getContent(
+  const RenditionContext& rc, imager::Imager& imager, const crow::request& req, const std::string& id
+) {
+  using transcode::Rendition;
+  std::optional<fs::path> path;
+  try {
+    path = imager.getImagePath(id);
+  } catch (const std::exception& e) {
+    CROW_LOG_ERROR << "GET /items/content: getImagePath threw: " << e.what();
+    return errorResponse(imager::ErrorCode::StorageError, "internal error");
+  }
+  if (!path) {
+    return errorResponse(imager::ErrorCode::FileNotFound, "item not found");
+  }
+  if (hasEncodedNul(req)) { // Crow decodes query values in place: an encoded NUL would truncate a value
+    return badRequest("query must not contain NUL bytes");
+  }
+  const auto source = transcode::sourceFormatFromExtension(path->extension().string());
+  const auto size = param(req, "size");
+  const auto acceptIt = req.headers.find("Accept");
+  const auto neg = transcode::negotiateRequest(
+    source,
+    size,
+    param(req, "format"),
+    acceptIt == req.headers.end() ? std::nullopt : std::optional<std::string_view>{acceptIt->second}
+  );
+  const Rendition& rendition = neg.rendition;
+  const auto note = [&rc](transcode::Preset p, transcode::RequestResult r) {
+    if (rc.service != nullptr) {
+      rc.service->note(p, r);
+    }
+  };
+
+  if (rendition.isError()) {
+    if (rendition.error == transcode::ErrorKind::UnsupportedFormat) {
+      note(
+        size ? transcode::parsePreset(*size).value_or(transcode::Preset::Full) : transcode::Preset::Full,
+        transcode::RequestResult::Unsupported
+      );
+    }
+    return negotiationError(rendition, neg.varyAccept);
+  }
+
+  if (rendition.isOriginal()) {
+    const Meta meta{contentType(*path), "\"" + id + "\"", neg.varyAccept};
+    if (etagMatches(req.get_header_value("If-None-Match"), id)) {
+      note(transcode::Preset::Full, transcode::RequestResult::NotModified);
+      return notModified(meta);
+    }
+    auto res = serveFile(req, Payload{*path, nullptr}, meta);
+    if (res.code == 200 || res.code == 206) {
+      note(transcode::Preset::Full, transcode::RequestResult::Original);
+    }
+    return res;
+  }
+
+  // Derivative.
+  if (rc.service == nullptr) {
+    auto res = notAcceptable("this server does not generate renditions (transcoding is disabled)");
+    if (neg.varyAccept) {
+      res.set_header("Vary", "Accept");
+    }
+    return res;
+  }
+  const std::string tag = id + "." + std::string{transcode::toString(rendition.preset)} + "." +
+                          std::string{transcode::fileExtension(rendition.format)} + "." +
+                          std::string{transcode::DerivativeCache::PIPELINE_REVISION};
+  const Meta meta{std::string{transcode::mimeType(rendition.format)}, "\"" + tag + "\"", neg.varyAccept};
+  // Revalidation never decodes: decided before the service is called.
+  if (etagMatches(req.get_header_value("If-None-Match"), tag)) {
+    note(rendition.preset, transcode::RequestResult::NotModified);
+    return notModified(meta);
+  }
+  return serveDerivative(rc, req, id, *path, source, rendition, meta);
 }
 
 } // namespace
 
-void registerItemRoutes(crow::App<AuthMiddleware>& app, imager::Imager& imager) {
-  CROW_ROUTE(app, "/items").methods(crow::HTTPMethod::Put)([&app, &imager](const crow::request& req) {
+void registerItemRoutes(crow::App<AuthMiddleware>& app, imager::Imager& imager, const RenditionContext& rc) {
+  CROW_ROUTE(app, "/items").methods(crow::HTTPMethod::Put)([&app, &imager, rc](const crow::request& req) {
     if (!requireAuth(app, req)) {
       return unauthorized("authentication required");
     }
-    return putItem(imager, req);
+    return putItem(rc, imager, req);
   });
 
   CROW_ROUTE(app, "/items").methods(crow::HTTPMethod::Get)([&app, &imager](const crow::request& req) {
@@ -411,35 +638,38 @@ void registerItemRoutes(crow::App<AuthMiddleware>& app, imager::Imager& imager) 
     });
 
   CROW_ROUTE(app, "/items/<string>/content")
-    .methods(crow::HTTPMethod::Get)([&app, &imager](const crow::request& req, const std::string& id) {
+    .methods(crow::HTTPMethod::Get)([&app, &imager, rc](const crow::request& req, const std::string& id) {
       if (!requireAuth(app, req)) {
         return unauthorized("authentication required");
       }
       if (!isLowerHex64(id)) {
         return badRequest("id must be 64 lowercase hex characters");
       }
-      return getContent(imager, req, id);
+      return getContent(rc, imager, req, id);
     });
 
   CROW_ROUTE(app, "/items/<string>")
-    .methods(crow::HTTPMethod::Delete)([&app, &imager](const crow::request& req, const std::string& id) {
+    .methods(crow::HTTPMethod::Delete)([&app, &imager, rc](const crow::request& req, const std::string& id) {
       if (!requireAuth(app, req)) {
         return unauthorized("authentication required");
       }
       if (!isLowerHex64(id)) {
         return badRequest("id must be 64 lowercase hex characters");
       }
-      imager::ErrorCode rc;
+      imager::ErrorCode code;
       try {
-        rc = imager.deleteImage(id);
+        code = imager.deleteImage(id);
       } catch (const std::exception& e) {
         CROW_LOG_ERROR << "DELETE /items: deleteImage threw: " << e.what();
         return errorResponse(imager::ErrorCode::StorageError, "internal error");
       }
-      if (rc == imager::ErrorCode::Ok) {
+      if (code == imager::ErrorCode::Ok) {
+        if (rc.service != nullptr) {
+          rc.service->purge(id);
+        }
         return crow::response{204};
       }
-      return errorResponse(rc, rc == imager::ErrorCode::FileNotFound ? "item not found" : "internal error");
+      return errorResponse(code, code == imager::ErrorCode::FileNotFound ? "item not found" : "internal error");
     });
 }
 

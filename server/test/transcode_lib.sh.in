@@ -1,0 +1,200 @@
+# server/test/transcode_lib.sh.in — shared helpers of server_transcode_test (plan 0023 step 7, plan 0027 §5).
+# Sourced by test_transcode.sh.in; configured by CMake configure_file(@ONLY). Every image property is judged with
+# image_probe/curl/python, never with production code.
+
+PASS=0
+FAIL=0
+PIDS=()
+DPID=""
+BASE=""
+CACHE=""
+
+check() { # check <name> <command...>: runs in a subshell; pass iff exit 0
+  local name="$1"; shift
+  local rc=0
+  ( set -euo pipefail; "$@" ) || rc=$?
+  if [ "$rc" -eq 0 ]; then echo "PASS: $name"; PASS=$((PASS + 1))
+  else echo "FAIL: $name"; FAIL=$((FAIL + 1)); fi
+}
+eq() { [ "$1" = "$2" ] || { echo "  expected [$2] got [$1]" >&2; return 1; }; }
+ge() { [ "$1" -ge "$2" ] || { echo "  expected >= $2, got $1" >&2; return 1; }; }
+nonempty() { [ -n "$1" ]; }
+absent() { [ ! -e "$1" ]; }
+
+now_s() { local t="$EPOCHREALTIME"; echo $(( ${t/./} / 1000000 )); }
+# wait_for <seconds> <command...>: poll every 50 ms until the command succeeds
+wait_for() {
+  local limit=$(( $1 * 20 )) i; shift
+  for i in $(seq 1 "$limit"); do
+    if ( "$@" ) >/dev/null 2>&1; then return 0; fi
+    sleep 0.05
+  done
+  return 1
+}
+
+# ---- HTTP -------------------------------------------------------------------------------------------------------
+st() { cat "$1.status" 2>/dev/null || echo 000; }
+hdr() { grep -i "^$2:" "$1.hdr" 2>/dev/null | tail -1 | cut -d: -f2- | tr -d '\r' | sed 's/^ *//'; }
+has_hdr() { grep -qi "^$2:" "$1.hdr" 2>/dev/null; }
+http() { # http <prefix> <curl args...> → <prefix>.{hdr,body,status}
+  local p="$1"; shift
+  curl --silent --max-time 60 --dump-header "$p.hdr" --output "$p.body" --write-out "%{http_code}" "$@" \
+    >"$p.status" 2>/dev/null || echo 000 >"$p.status"
+}
+get() { local p="$1" path="$2"; shift 2; http "$p" -H "$AUTH" "$@" "$BASE$path"; }
+head_req() { # HEAD; the body file stays empty (curl -I would write the headers into --output)
+  local p="$1" path="$2"; shift 2
+  curl --silent --max-time 60 --head --dump-header "$p.hdr" --output /dev/null --write-out "%{http_code}" -H "$AUTH" "$@" "$BASE$path" >"$p.status" 2>/dev/null || echo 000 >"$p.status"
+  : >"$p.body"
+}
+jq_py() { python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); print(eval(sys.argv[2]))' "$1" "$2"; }
+errcode() { jq_py "$1.body" 'd["error"]["code"]'; }
+sha_of() { sha256sum "$1" | cut -d' ' -f1; }
+fsize() { [ -e "$1" ] && stat -c %s "$1" || echo 0; }
+
+# ---- image checks (image_probe) ----------------------------------------------------------------------------------
+pinfo() { "$PROBE" info "$1" | sed -n "s/^$2=//p"; }
+dims() { echo "$(pinfo "$1" width)x$(pinfo "$1" height)"; }
+near() { # near "<r g b a>" "<r g b a>" tol
+  local -a a=($1) b=($2); local i d
+  for i in 0 1 2 3; do d=$(( a[i] - b[i] )); [ "${d#-}" -le "$3" ] || { echo "  $1 vs $2 (tol $3)" >&2; return 1; }; done
+}
+region() { "$PROBE" region "$1" "$2" "$3" "$4" "$5"; }
+# quad <file> <TL> <TR> <BL> <BR> <tol>: the four quadrant interiors have the given colours
+quad() {
+  near "$(region "$1" 0.10 0.10 0.40 0.40)" "$2" "$6" && near "$(region "$1" 0.60 0.10 0.90 0.40)" "$3" "$6" &&
+  near "$(region "$1" 0.10 0.60 0.40 0.90)" "$4" "$6" && near "$(region "$1" 0.60 0.60 0.90 0.90)" "$5" "$6"
+}
+RED="220 30 30 255"; GREEN="30 200 30 255"; BLUE="30 30 220 255"; YELLOW="230 230 30 255"
+no_metadata() { eq "$(pinfo "$1" metadata)" none; }
+no_marker_strings() { ! grep -aq -e PhtoTestCam -e PhtoXmpMarker -e PhtoComment -e PhtoTextMarker "$1"; }
+# size_close <WxH> <W> <H> [tol]: within `tol` (default 1) pixels
+size_close() {
+  local w="${1%x*}" h="${1#*x}" dw dh
+  dw=$(( w - $2 )); dh=$(( h - $3 ))
+  [ "${dw#-}" -le "${4:-1}" ] && [ "${dh#-}" -le "${4:-1}" ] || { echo "  size $1 vs $2x$3" >&2; return 1; }
+}
+icc_equals() { # icc_equals <image> <profile-file>
+  "$PROBE" icc "$1" "$1.icc" && cmp -s "$1.icc" "$2"
+}
+heic_icc() { # heic_icc <heic> <out>: raw ICC of the first colr/prof box (independent ISO-BMFF scan)
+  python3 -I -c '
+import sys
+d = open(sys.argv[1], "rb").read()
+i = d.find(b"colrprof")
+size = int.from_bytes(d[i - 4:i], "big")
+open(sys.argv[2], "wb").write(d[i + 8:i - 4 + size])
+' "$1" "$2"
+}
+
+# ---- metrics (admin) -------------------------------------------------------------------------------------------
+cat > "$T/prom.py" <<'PYEOF'
+import re, sys
+# prom.py <file> <name> [label=value ...]: sum of the samples of <name> whose labels match
+text = open(sys.argv[1]).read()
+want = dict(a.split("=", 1) for a in sys.argv[3:])
+total = 0.0
+found = False
+for line in text.splitlines():
+    m = re.match(r'^([a-zA-Z_:][a-zA-Z0-9_:]*)(\{(.*)\})?\s+(\S+)$', line)
+    if not m or m.group(1) != sys.argv[2]:
+        continue
+    labels = dict(re.findall(r'(\w+)="((?:[^"\\]|\\.)*)"', m.group(3) or ""))
+    if all(labels.get(k) == v for k, v in want.items()):
+        total += float(m.group(4))
+        found = True
+print(int(total) if found else "missing")
+PYEOF
+fetch_stats() { curl --silent --max-time 15 -H "$ADMIN_AUTH" "$BASE/stats" > "$T/stats.json"; }
+fetch_prom() { curl --silent --max-time 15 -H "$ADMIN_AUTH" "$BASE/metrics" > "$T/prom.txt"; }
+tstat() { fetch_stats; jq_py "$T/stats.json" "d['transcode']['$1']"; }            # tstat jobs_run
+treq() { fetch_stats; jq_py "$T/stats.json" "d['transcode']['requests']['$1']['$2']"; } # treq thumb hit
+prom() { fetch_prom; python3 -I "$T/prom.py" "$T/prom.txt" "$@"; }            # prom <name> [label=value ...]
+
+# ---- config and daemon lifecycle ---------------------------------------------------------------------------------
+# write_cfg <file> <port> <tag> <threads> <transcode-block> [server-extra]: own store/db per <tag>, shared auth db
+write_cfg() {
+  mkdir -p "$T/root-$3"
+  cat > "$1" <<CFGEOF
+[[targets]]
+root = "$T/root-$3"
+database = "$T/imager-$3.db"
+
+[server]
+bind = "127.0.0.1"
+port = $2
+threads = $4
+max_upload_mb = 64
+${6:-}
+
+[auth]
+database = "$T/auth.db"
+jwt_secret = "$SECRET"
+issuer = "phto-test"
+token_ttl_seconds = 3600
+
+$5
+CFGEOF
+}
+transcode_block() { # transcode_block <tag> [eager true|false] [extra [transcode] lines...]
+  local tag="$1" eager="${2:-false}"
+  shift; [ $# -gt 0 ] && shift
+  mkdir -p "$T/cache-$tag"
+  printf '[transcode]\nenabled = true\ncache_dir = "%s"\neager_thumbnails = %s\n' "$T/cache-$tag" "$eager"
+  [ $# -gt 0 ] && printf '%s\n' "$@"
+  return 0
+}
+start_daemon() { # start_daemon <cfg> <port> → DPID, BASE; true once /health answers
+  "$IMAGERD_BIN" "$1" >"$T/d-$2.out" 2>>"$T/d-$2.err" &
+  DPID=$!
+  PIDS+=("$DPID")
+  BASE="http://127.0.0.1:$2"
+  [ "$(curl --silent --output /dev/null --write-out '%{http_code}' --retry 10 --retry-delay 1 \
+    --retry-connrefused --max-time 12 "$BASE/health" 2>/dev/null)" = "200" ]
+}
+stop_daemon() { # stop_daemon [signal] [max-secs] → EXIT_RC (empty if it did not exit)
+  local sig="${1:-TERM}" max=$(( ${2:-20} * 20 )) i
+  EXIT_RC=""
+  kill "-$sig" "$DPID" 2>/dev/null || return 1
+  for i in $(seq 1 "$max"); do
+    if ! kill -0 "$DPID" 2>/dev/null; then wait "$DPID" 2>/dev/null; EXIT_RC=$?; return 0; fi
+    sleep 0.05
+  done
+  return 1
+}
+cleanup() {
+  local p
+  for p in "${PIDS[@]:-}"; do
+    if [ -n "${p:-}" ] && kill -0 "$p" 2>/dev/null; then kill -KILL "$p" 2>/dev/null || true; wait "$p" 2>/dev/null || true; fi
+  done
+  [ -n "${KEEP_TMP:-}" ] && { echo "temp dir kept: $T"; return; }
+  rm -rf "$T"
+}
+login() { # login <user> <password> → token
+  curl --silent --request POST --header "Content-Type: application/json" \
+    --data "{\"login\":\"$1\",\"password\":\"$2\"}" "$BASE/auth/login" |
+    python3 -I -c 'import json,sys; print(json.load(sys.stdin)["token"])'
+}
+upload() { # upload <prefix> <file> <name> → <prefix>.status
+  http "$1" -X PUT -H "$AUTH" -H "X-Filename: $3" --data-binary "@$2" "$BASE/items"
+}
+cpath() { echo "$CACHE/r1/${1:0:2}/$1.$2.$3"; } # cpath <id> <preset> <jpg|png>
+cache_files() { find "$CACHE/r1" -type f 2>/dev/null | wc -l; }
+
+# ---- the negotiation table runner --------------------------------------------------------------------------------
+# neg_case <label> <id> <query> <accept|-> <status> <content-type|-> <etag-suffix|-> <vary:yes|no>
+#   etag-suffix "orig" = "<id>", otherwise the part after "<id>." (e.g. thumb.jpg.r1); "-" = not checked.
+neg_case() {
+  local label="$1" id="$2" query="$3" accept="$4" status="$5" ct="$6" etag="$7" vary="$8"
+  local p="$T/neg-$label" args=()
+  if [ "$accept" = "EMPTY" ]; then args=(-H "Accept;")
+  elif [ "$accept" = "NONE" ]; then args=(-H "Accept:")
+  elif [ "$accept" != "-" ]; then args=(-H "Accept: $accept"); fi
+  get "$p" "/items/$id/content$query" "${args[@]}"
+  check "neg $label: status $status" eq "$(st "$p")" "$status"
+  [ "$ct" = "-" ] || check "neg $label: Content-Type $ct" eq "$(hdr "$p" content-type)" "$ct"
+  if [ "$etag" = "orig" ]; then check "neg $label: ETag is the original's" eq "$(hdr "$p" etag)" "\"$id\""
+  elif [ "$etag" != "-" ]; then check "neg $label: ETag \"<id>.$etag\"" eq "$(hdr "$p" etag)" "\"$id.$etag\""; fi
+  if [ "$vary" = "yes" ]; then check "neg $label: Vary: Accept" eq "$(hdr "$p" vary)" "Accept"
+  else check "neg $label: no Vary" test -z "$(hdr "$p" vary)"; fi
+}

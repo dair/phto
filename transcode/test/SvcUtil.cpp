@@ -174,7 +174,12 @@ bool existsNoFollow(const fs::path& p) {
 std::uintmax_t totalBytes(const fs::path& dir) {
   std::uintmax_t sum = 0;
   for (const auto& f : regularFiles(dir)) {
-    sum += sizeOf(f);
+    // A background eviction may remove a listed file before it is measured; count what is still there.
+    std::error_code ec;
+    const auto size = fs::file_size(f, ec);
+    if (!ec) {
+      sum += size;
+    }
   }
   return sum;
 }

@@ -224,7 +224,10 @@ public:
         }
       });
     }
-    for (int i = 0; i < 40; ++i) {
+    // Keep publishing until the readers have really read (a reader thread may start late on a loaded host): at least
+    // 40 publishes, and at least 30 completed reads, bounded by a generous deadline.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{30};
+    for (int i = 0; i < 40 || (reads.load() < 30 && std::chrono::steady_clock::now() < deadline); ++i) {
       CPPUNIT_ASSERT(cache->publish(id, Preset::Full, OutputFormat::Jpeg, view(i % 2 == 0 ? a : b)));
     }
     stop = true;

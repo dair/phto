@@ -1,0 +1,138 @@
+# server/test/transcode_pixels.sh.in — per-source rendition content checks of server_transcode_test (TC-E01).
+# Sourced by test_transcode.sh.in. Judged by image_probe: dimensions, no upscale, baseline/progressive, 4:2:0, absence
+# of EXIF/XMP/COM/tEXt/eXIf (marker walk AND a byte search for the planted strings), ICC byte equality, and sampled
+# quadrant colours (orientation baked into the pixels, alpha kept or composited on white).
+
+render() { # render <label> <id> <query> <content-type> → RF (body file); runs in the caller's shell
+  get "$T/r-$1" "/items/$2/content$3"
+  check "$1: 200 $4" eq "$(st "$T/r-$1")/$(hdr "$T/r-$1" content-type)" "200/$4"
+  RF="$T/r-$1.body"
+}
+
+# img_checks <label> <file> <w> <h> <format> <progressive|-> <icc-file|none|-> <TL> <TR> <BL> <BR> <tol>
+img_checks() {
+  local l="$1" f="$2"
+  check "$l: format $5" eq "$(pinfo "$f" format)" "$5"
+  check "$l: size ${3}x${4} (±1)" size_close "$(dims "$f")" "$3" "$4" 1
+  [ "$6" = - ] || check "$l: progressive=$6" eq "$(pinfo "$f" progressive)" "$6"
+  check "$l: no EXIF/XMP/COM/tEXt/eXIf marker or chunk" no_metadata "$f"
+  check "$l: planted metadata strings absent from the bytes" no_marker_strings "$f"
+  case "$7" in
+    -) ;;
+    none) check "$l: no ICC profile" eq "$(pinfo "$f" icc_len)" 0 ;;
+    *) check "$l: ICC profile byte-identical" icc_equals "$f" "$7" ;;
+  esac
+  [ "$8" = - ] || check "$l: upright quadrant colours" quad "$f" "$8" "$9" "${10}" "${11}" "${12}"
+}
+
+sig_close() { # sig_close <a> <b> <tol>: the four quadrant means agree (catches a path that rotates twice)
+  near "$(region "$1" 0.10 0.10 0.40 0.40)" "$(region "$2" 0.10 0.10 0.40 0.40)" "$3" &&
+  near "$(region "$1" 0.60 0.10 0.90 0.40)" "$(region "$2" 0.60 0.10 0.90 0.40)" "$3" &&
+  near "$(region "$1" 0.10 0.60 0.40 0.90)" "$(region "$2" 0.10 0.60 0.40 0.90)" "$3" &&
+  near "$(region "$1" 0.60 0.60 0.90 0.90)" "$(region "$2" 0.60 0.60 0.90 0.90)" "$3"
+}
+scaled_ok() { # scaled_ok <full WxH> <actual WxH> <edge>: long edge = min(edge, full long edge), aspect kept (±1 px)
+  python3 -I -c '
+import sys
+fw, fh = map(int, sys.argv[1].split("x")); aw, ah = map(int, sys.argv[2].split("x")); edge = int(sys.argv[3])
+long_, short = max(fw, fh), min(fw, fh)
+want_long = min(edge, long_); want_short = round(short * want_long / long_)
+got_long, got_short = max(aw, ah), min(aw, ah)
+tol = max(1, round(want_short * 0.015))  # embedded previews may differ in aspect by up to 1 % (plan 0023 §4.1)
+ok = abs(got_long - want_long) <= 1 and abs(got_short - want_short) <= tol and (fw >= fh) == (aw >= ah)
+sys.exit(0 if ok else 1)' "$1" "$2" "$3"
+}
+alpha_of() { echo "$1" | cut -d' ' -f4; }
+alpha_region_ok() { # alpha_region_ok <png> <x0 y0 x1 y1> <max-alpha>
+  [ "$(alpha_of "$(region "$1" "$2" "$3" "$4" "$5")")" -le "$6" ]
+}
+
+section_pixels() {
+  local id f
+
+  # --- JPEG with EXIF orientation 6 (stored 1600x1000 → upright 1000x1600), GPS/XMP/COM, ICC in 200-byte chunks ---
+  id=${ID[exif6]}
+  render exif6-thumb "$id" "?size=thumb&format=jpeg" image/jpeg
+  img_checks exif6-thumb "$RF" 320 512 jpeg 0 "$G/a.icc" "$BLUE" "$RED" "$YELLOW" "$GREEN" 30
+  check "exif6-thumb: 4:2:0 sampling" eq "$(pinfo "$RF" sampling)" "2x2,1x1,1x1"
+  render exif6-preview "$id" "?size=preview&format=jpeg" image/jpeg
+  img_checks exif6-preview "$RF" 1000 1600 jpeg 1 "$G/a.icc" "$BLUE" "$RED" "$YELLOW" "$GREEN" 30
+  render exif6-full-png "$id" "?size=full&format=png" image/png
+  img_checks exif6-full-png "$RF" 1000 1600 png - "$G/a.icc" "$BLUE" "$RED" "$YELLOW" "$GREEN" 30
+  check "exif6-full-png: no alpha" eq "$(pinfo "$RF" alpha)" 0
+  check "exif6-full-png: not interlaced" eq "$(pinfo "$RF" interlaced)" 0
+
+  # --- big-endian EXIF orientation 3 on a progressive source with ICC in 100-byte chunks ---
+  id=${ID[exif3]}
+  render exif3-thumb "$id" "?size=thumb&format=jpeg" image/jpeg
+  img_checks exif3-thumb "$RF" 512 384 jpeg 0 "$G/a.icc" "$YELLOW" "$BLUE" "$GREEN" "$RED" 30
+  render exif3-preview "$id" "?size=preview&format=jpeg" image/jpeg
+  img_checks exif3-preview "$RF" 800 600 jpeg 1 "$G/a.icc" "$YELLOW" "$BLUE" "$GREEN" "$RED" 30
+
+  # --- plain 2600x1800 JPEG: downscale to both presets, preset-specific encoder modes ---
+  id=${ID[big]}
+  render big-thumb "$id" "?size=thumb&format=jpeg" image/jpeg
+  img_checks big-thumb "$RF" 512 355 jpeg 0 none "$RED" "$GREEN" "$BLUE" "$YELLOW" 30
+  render big-preview "$id" "?size=preview&format=jpeg" image/jpeg
+  img_checks big-preview "$RF" 2048 1418 jpeg 1 none "$RED" "$GREEN" "$BLUE" "$YELLOW" 30
+
+  # --- committed small JPEG/PNG: never upscaled ---
+  render jpg0-thumb "${ID[jpg0]}" "?size=thumb&format=jpeg" image/jpeg
+  img_checks jpg0-thumb "$RF" 227 149 jpeg 0 none - - - - 0
+  render jpg0-preview "${ID[jpg0]}" "?size=preview&format=jpeg" image/jpeg
+  img_checks jpg0-preview "$RF" 227 149 jpeg 1 none - - - - 0
+  render jpg0-full-png "${ID[jpg0]}" "?size=full&format=png" image/png
+  img_checks jpg0-full-png "$RF" 227 149 png - none - - - - 0
+  render png0-thumb "${ID[png0]}" "?size=thumb" image/png
+  img_checks png0-thumb "$RF" 32 32 png - - - - - - 0
+  render png0-full-jpeg "${ID[png0]}" "?size=full&format=jpeg" image/jpeg
+  img_checks png0-full-jpeg "$RF" 32 32 jpeg 0 - - - - - 0
+
+  # --- RGBA PNG 1200x800 with tEXt, eXIf (orientation 6 + GPS), iCCP and a transparent corner: upright 800x1200 ---
+  # stored TL red, TR green(alpha 128), BL blue, BR yellow(alpha 0) → displayed TL blue, TR red, BL transparent, BR green(128)
+  id=${ID[alpha]}
+  render alpha-thumb "$id" "?size=thumb" image/png
+  f="$RF"
+  img_checks alpha-thumb "$f" 341 512 png - "$G/a.icc" - - - - 0
+  check "alpha-thumb: alpha kept (RGBA)" eq "$(pinfo "$f" color)" rgba
+  check "alpha-thumb: eXIf orientation applied (blue top-left)" near "$(region "$f" 0.1 0.1 0.4 0.4)" "$BLUE" 25
+  check "alpha-thumb: red top-right" near "$(region "$f" 0.6 0.1 0.9 0.4)" "$RED" 25
+  check "alpha-thumb: semi-transparent quadrant keeps alpha 128" near "$(region "$f" 0.6 0.6 0.9 0.9)" "30 200 30 128" 30
+  check "alpha-thumb: transparent quadrant stays transparent" alpha_region_ok "$f" 0.1 0.6 0.4 0.9 5
+  render alpha-preview "$id" "?size=preview" image/png
+  img_checks alpha-preview "$RF" 800 1200 png - "$G/a.icc" - - - - 0
+  render alpha-jpeg "$id" "?size=thumb&format=jpeg" image/jpeg
+  img_checks alpha-jpeg "$RF" 341 512 jpeg 0 "$G/a.icc" "$BLUE" "$RED" "255 255 255 255" "142 227 142 255" 30
+
+  # --- HEIC fixture (primary 4032x3024 with irot=3 → upright 3024x4032, Display P3 ICC in the colr box) ---
+  render heic-full "$H" "?size=full&format=jpeg" image/jpeg
+  HF="$RF"
+  img_checks heic-full "$HF" 3024 4032 jpeg 0 "$G/heic.icc" - - - - 0
+  render heic-preview "$H" "?size=preview&format=jpeg" image/jpeg
+  img_checks heic-preview "$RF" 1536 2048 jpeg 1 "$G/heic.icc" - - - - 0
+  check "heic: preview agrees with full (orientation applied once)" sig_close "$HF" "$RF" 25
+  render heic-thumb "$H" "?size=thumb&format=jpeg" image/jpeg
+  img_checks heic-thumb "$RF" 384 512 jpeg 0 "$G/heic.icc" - - - - 0
+  check "heic: thumb agrees with full (no double rotation)" sig_close "$HF" "$RF" 25
+  render heic-thumb-png "$H" "?size=thumb&format=png" image/png
+  img_checks heic-thumb-png "$RF" 384 512 png - "$G/heic.icc" - - - - 0
+  check "heic: PNG thumb agrees with full" sig_close "$HF" "$RF" 25
+
+  # --- NEF fixture (D-series): embedded preview or LibRaw, whichever the daemon chooses; geometry self-consistent ---
+  render nef-full "$N" "?size=full&format=jpeg" image/jpeg
+  NF="$RF"; local nfd; nfd=$(dims "$NF")
+  check "nef-full: decodes, baseline, no metadata" eq "$(pinfo "$NF" format)/$(pinfo "$NF" progressive)/$(pinfo "$NF" metadata)" "jpeg/0/none"
+  check "nef-full: at least the 6 MP of the raw (or its >=90% preview)" python3 -I -c \
+    'import sys; w,h=map(int,sys.argv[1].split("x")); sys.exit(0 if w*h>=4_500_000 else 1)' "$nfd"
+  render nef-preview "$N" "?size=preview&format=jpeg" image/jpeg
+  check "nef-preview: scaled to <=2048 long edge, aspect kept" scaled_ok "$nfd" "$(dims "$RF")" 2048
+  check "nef-preview: progressive, no metadata" eq "$(pinfo "$RF" progressive)/$(pinfo "$RF" metadata)" "1/none"
+  check "nef-preview: agrees with full" sig_close "$NF" "$RF" 40
+  render nef-thumb "$N" "?size=thumb&format=jpeg" image/jpeg
+  check "nef-thumb: 512 long edge, aspect kept" scaled_ok "$nfd" "$(dims "$RF")" 512
+  check "nef-thumb: baseline 4:2:0, no metadata" eq "$(pinfo "$RF" progressive)/$(pinfo "$RF" sampling)/$(pinfo "$RF" metadata)" "0/2x2,1x1,1x1/none"
+  check "nef-thumb: agrees with full (orientation)" sig_close "$NF" "$RF" 40
+  render nef-thumb-png "$N" "?size=thumb&format=png" image/png
+  check "nef-thumb-png: PNG, 512 long edge" eq "$(pinfo "$RF" format)/$(pinfo "$RF" metadata)" "png/none"
+  check "nef-thumb-png: geometry" scaled_ok "$nfd" "$(dims "$RF")" 512
+}

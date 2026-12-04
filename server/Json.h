@@ -50,6 +50,9 @@ crow::response notFound(std::string message);
 /// 409 Conflict — code "Conflict".
 crow::response conflict(std::string message);
 
+/// 406 Not Acceptable — code "NotAcceptable" (content negotiation found nothing producible).
+crow::response notAcceptable(std::string message);
+
 /// 413 Payload Too Large — code "TooLarge".
 crow::response tooLarge(std::string message);
 

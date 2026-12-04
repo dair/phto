@@ -55,6 +55,14 @@ public:
     WriteFn write{};
     SyncFn sync{};
     RenameFn rename{};
+    /// Test seam: called on the background thread after every tree walk (the startup scan and each eviction walk),
+    /// before the totals are reconciled. Publishes, purges and unlinks that happen while it blocks are accounted
+    /// exactly.
+    std::function<void()> walked{};
+    /// Test seam: called on the background thread at the start of every tree walk (the startup scan and each eviction
+    /// walk), after the journal is armed and before the first directory entry is read. Publishes and purges made while
+    /// it blocks are journaled and the walk then sees their results.
+    std::function<void()> beforeWalk{};
   };
 
   /// Creates the directories and starts the background thread. Throws std::runtime_error if the directories cannot

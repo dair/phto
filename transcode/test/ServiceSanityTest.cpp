@@ -4,6 +4,7 @@
 #include <transcode/DerivativeCache.h>
 #include <transcode/NegativeCache.h>
 #include <transcode/TranscodeService.h>
+#include <unistd.h>
 
 #include <atomic>
 #include <filesystem>
@@ -21,7 +22,8 @@ namespace {
 const std::string ID(64, 'a');
 
 fs::path freshDir(const char* name) {
-  const fs::path d = fs::temp_directory_path() / (std::string("transcode_svc_sanity_") + name);
+  const fs::path d =
+    fs::temp_directory_path() / (std::string("transcode_svc_sanity_") + std::to_string(::getpid()) + "_" + name);
   fs::remove_all(d);
   fs::create_directories(d);
   return d;

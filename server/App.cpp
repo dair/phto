@@ -6,9 +6,12 @@
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 #include <sys/stat.h>
+#include <transcode/DerivativeCache.h>
 
 #include <stdexcept>
+#include <string>
 #include <thread>
+#include <vector>
 
 #include "AuthRoutes.h"
 #include "ItemRoutes.h"
@@ -24,13 +27,15 @@ App::App(
   imager::Imager& imager,
   auth::UserStore& userStore,
   auth::TokenService& tokenService,
-  const config::AuthConfig& authCfg
+  const config::AuthConfig& authCfg,
+  const config::TranscodeConfig& transcodeCfg
 )
   : m_cfg(cfg),
     m_imager(imager),
     m_userStore(userStore),
     m_tokenService(tokenService),
     m_authCfg(authCfg),
+    m_transcodeCfg(transcodeCfg),
     m_proxies(TrustedProxies::parse(cfg.trustedProxies)), // throws std::invalid_argument on a bad entry
     m_log(cfg.accessLog, m_proxies, AccessLog::parseFormat(cfg.accessLogFormat).value_or(AccessLog::Format::Text)) {
   // Wire TokenService into the middleware so it can verify tokens.
@@ -39,6 +44,23 @@ App::App(
   mw.users = &m_userStore;
   mw.accessLog = &m_log;
   mw.metrics = &m_metrics;
+
+  if (transcodeCfg.enabled) {
+    constexpr uint64_t MIB = uint64_t{1} << 20;
+    transcode::TranscodeService::Options o;
+    o.cacheDir = transcodeCfg.cacheDir;
+    o.cacheMaxBytes = uint64_t{transcodeCfg.cacheMaxMb} * MIB;
+    o.maxConcurrent = transcodeCfg.maxConcurrent;
+    o.maxWaiting = transcodeCfg.maxWaiting;
+    o.maxMemoryBytes = uint64_t{transcodeCfg.maxMemoryMb} * MIB;
+    o.maxSourcePixels = uint64_t{transcodeCfg.maxSourceMegapixels} * 1'000'000;
+    o.jobTimeout = std::chrono::milliseconds{transcodeCfg.jobTimeoutMs};
+    o.eagerThumbnails = transcodeCfg.eagerThumbnails;
+    m_transcode.emplace(std::move(o)); // throws std::runtime_error when the cache directory is unusable
+    m_renditions.service = &*m_transcode;
+  }
+  m_renditions.config = &m_transcodeCfg;
+  m_renditions.metrics = &m_metrics;
 }
 
 App::~App() = default;
@@ -68,7 +90,9 @@ void App::registerRoutes() {
       body["imageCount"] = *images;
       body["tagCount"] = *tags;
       if (claims->isAdmin) {
-        body["server"] = serverJson(m_metrics.snapshot());
+        const auto snap = m_metrics.snapshot();
+        body["server"] = serverJson(snap);
+        body["transcode"] = transcodeJson(m_transcode.has_value(), transcodeMetrics(), snap);
         body["library"] = libraryJson(m_imager.metrics().snapshot());
       }
       return jsonOk(200, body);
@@ -85,7 +109,7 @@ void App::registerRoutes() {
       return res;
     }
     try {
-      crow::response ok{200, prometheusText(m_metrics.snapshot(), m_imager.metrics().snapshot())};
+      crow::response ok{200, prometheusText(m_metrics.snapshot(), m_imager.metrics().snapshot(), transcodeMetrics())};
       ok.add_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8");
       return ok;
     } catch (const std::exception& e) {
@@ -94,9 +118,25 @@ void App::registerRoutes() {
     }
   });
 
+  // GET /capabilities — what renditions this server offers (any authenticated user). mediaUrls arrive with step 9.
+  CROW_ROUTE(m_crow, "/capabilities").methods(crow::HTTPMethod::Get)([this](const crow::request& req) {
+    if (!requireAuth(m_crow, req)) {
+      return unauthorized("authentication required");
+    }
+    crow::json::wvalue body;
+    body["image"]["formats"] = std::vector<std::string>{"image/jpeg", "image/png"};
+    body["image"]["sizes"]["thumb"] = 512;
+    body["image"]["sizes"]["preview"] = 2048;
+    body["image"]["revision"] = std::string{transcode::DerivativeCache::PIPELINE_REVISION};
+    body["image"]["enabled"] = m_transcode.has_value();
+    body["video"]["transcode"] = false;
+    body["mediaUrls"]["enabled"] = false;
+    return jsonOk(200, body);
+  });
+
   registerAuthRoutes(m_crow, m_userStore, m_tokenService, m_authCfg, m_proxies);
   registerUserRoutes(m_crow, m_userStore, m_authCfg.pbkdf2Iterations);
-  registerItemRoutes(m_crow, m_imager);
+  registerItemRoutes(m_crow, m_imager, m_renditions);
   registerTagRoutes(m_crow, m_imager);
   installRequestPolicy(m_crow, m_cfg.maxUploadBytes, m_log, m_drain, m_cfg.drainTimeoutSeconds);
 }
@@ -164,7 +204,18 @@ void App::run() {
 
 void App::beginDrain() {
   m_drain.begin(); // before closing the listener: anything that starts from now on gets 503
+  if (m_transcode) {
+    m_transcode->beginShutdown(); // running jobs end as ShuttingDown (503), the eager queue is dropped
+  }
   m_crow.stop_accepting();
+}
+
+bool App::shutdownTranscode(std::chrono::steady_clock::time_point deadline) {
+  return !m_transcode || m_transcode->shutdown(deadline);
+}
+
+transcode::TranscodeMetrics App::transcodeMetrics() const {
+  return m_transcode ? m_transcode->snapshot() : transcode::TranscodeMetrics{};
 }
 
 bool App::waitDrained(std::chrono::steady_clock::time_point deadline) {

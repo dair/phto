@@ -60,3 +60,11 @@ executable: `OK (124 tests)`. `Support.h/.cpp` is the adapter (not tests).
 - Safari `Accept` string is not verbatim from the plan (the plan only describes it); only the explicit-`image/heic`-before-`image/*` property is asserted.
 - `Accept: image/jpeg;q=0.5` style ranking is intentionally not tested (q only gates acceptability).
 - Server-level behaviour (headers, status mapping, 304, caching) belongs to step 7 (`server_transcode_test`).
+
+## Update 2026-12-04 (compatibility contract)
+
+`negotiateRequest` with no `size` and no `format` returns the original for every source (Unknown included) and does not
+read `Accept` (no `Vary`). `NegotiateRequestTest` now pins this for all sources and six Accept values, adds
+`testExplicitFullOrAutoNegotiates` (`size=full` or `format=auto` alone negotiate: HEIC/NEF → JPEG derivative with `*/*`,
+original with `image/heic`, 415 for Unknown, `Vary` for images only), and the raw tests that relied on "absent = auto"
+use `size=full`. `SanityTest` was adjusted the same way.

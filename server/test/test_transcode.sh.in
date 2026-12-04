@@ -1,0 +1,313 @@
+#!/usr/bin/env bash
+# server/test/test_transcode.sh.in — live-server rendition tests (plan 0023 step 7; plan 0027 §3, §5: TC-E01–E05,
+# E08 partly, E13). Registered as "server_transcode_test"; configured by CMake configure_file(@ONLY).
+# Ports 20420–20439 (A 20420, eager 20421, disabled 20422, no section 20423, too-large 20424, budget 20425,
+# busy 20426, drain 20427, startup errors 20429).
+#
+# Independence: every property of a response (type, size, orientation, ICC, absent metadata) is judged by
+# image_probe (libjpeg/libpng only), curl, cmp and python; nothing from transcode/ is used. Fixtures are the committed
+# JPEG/PNG/HEIC/NEF/MOV/AAE files plus synthetic images from image_make (four-colour quadrants, EXIF orientation, ICC,
+# GPS/XMP/COM/tEXt markers that the daemon must strip).
+#
+# Sections (daemon A = transcoding on, eager off, cold misses are deterministic):
+#   originals · negotiation matrix · error matrix (no generation) · auth · ETag/304/HEAD/Range/keep-alive ·
+#   pixels/metadata/ICC/orientation per source · delete purge · decode failure (500) · /capabilities ·
+#   /stats + /metrics · cache inventory · restart sweep · disabled · startup errors
+# Then (transcode_ops): eager thumbnails · 413 (pixel cap, memory budget) · 503 busy · drain with a job in flight.
+
+set -uo pipefail
+
+IMAGERD_BIN="@IMAGERD_BIN@"
+IMAGERADMIN_BIN="@IMAGERADMIN_BIN@"
+PROBE="@PROBE_BIN@"
+MAKE="@MAKE_BIN@"
+LIB_DIR="@LIB_DIR@"
+JPEG_FIXTURE="@JPEG_FIXTURE@"
+PNG_FIXTURE="@PNG_FIXTURE@"
+HEIC_FIXTURE="@HEIC_FIXTURE@"
+NEF_FIXTURE="@NEF_FIXTURE@"
+MOV_FIXTURE="@MOV_FIXTURE@"
+AAE_FIXTURE="@AAE_FIXTURE@"
+
+for tool in curl python3 sha256sum find cmp; do
+  if ! command -v "$tool" >/dev/null 2>&1; then
+    echo "SKIP: $tool not found — server_transcode_test skipped"
+    exit 77
+  fi
+done
+for f in "$PROBE" "$MAKE" "$IMAGERD_BIN" "$IMAGERADMIN_BIN" "$JPEG_FIXTURE" "$PNG_FIXTURE" "$HEIC_FIXTURE" \
+  "$NEF_FIXTURE" "$MOV_FIXTURE" "$AAE_FIXTURE"; do
+  [ -e "$f" ] || { echo "FATAL: $f missing"; exit 1; }
+done
+
+T=$(mktemp -d)
+SECRET="this-is-a-32-byte-test-secret-ok"
+trap cleanup EXIT
+# shellcheck source=/dev/null
+. "$LIB_DIR/server_transcode_lib.sh"
+. "$LIB_DIR/server_transcode_pixels.sh"
+. "$LIB_DIR/server_transcode_ops.sh"
+. "$LIB_DIR/server_transcode_live.sh"
+
+P_A=20420; P_EAGER=20421; P_OFF=20422; P_NOSEC=20423; P_BIG=20424; P_BUDGET=20425; P_BUSY=20426; P_DRAIN=20427
+P_ERR=20429
+
+# ---- fixtures -----------------------------------------------------------------------------------------------------
+G="$T/gen"; mkdir -p "$G"
+gen() { "$MAKE" "$@" || { echo "FATAL: image_make $* failed"; exit 1; }; }
+gen icc "$G/a.icc" --tag a
+gen jpeg "$G/exif6.jpg" 1600 1000 --orient 6 --gps --xmp --com --icc "$G/a.icc" --icc-chunk 200
+gen jpeg "$G/exif3.jpg" 800 600 --orient 3 --big-endian --progressive --gps --icc "$G/a.icc" --icc-chunk 100
+gen jpeg "$G/big.jpg" 2600 1800
+gen jpeg "$G/cache1.jpg" 900 700
+gen jpeg "$G/del1.jpg" 910 710
+gen jpeg "$G/del2.jpg" 920 720
+gen jpeg "$G/dmg1.jpg" 700 500
+gen png "$G/dmg2.png" 300 200
+gen png "$G/alpha.png" 1200 800 --alpha --text --exif --icc "$G/a.icc"
+heic_icc "$HEIC_FIXTURE" "$G/heic.icc" || { echo "FATAL: HEIC fixture has no ICC box"; exit 1; }
+
+# ---- daemon A, users, login -----------------------------------------------------------------------------------------
+write_cfg "$T/a.toml" "$P_A" main 8 "$(transcode_block main)"
+CACHE="$T/cache-main"
+printf '%s' "alicepass1" | "$IMAGERADMIN_BIN" "$T/a.toml" user add alice "Alice" --password-stdin || { echo "FATAL: seed alice"; exit 1; }
+printf '%s' "bosspass12" | "$IMAGERADMIN_BIN" "$T/a.toml" user add boss "Boss" --admin --password-stdin || { echo "FATAL: seed boss"; exit 1; }
+start_daemon "$T/a.toml" "$P_A" || { echo "FATAL: daemon A not ready"; cat "$T/d-$P_A.err"; exit 1; }
+TOKEN=$(login alice alicepass1); TOKEN_BOSS=$(login boss bosspass12)
+AUTH="Authorization: Bearer $TOKEN"; ADMIN_AUTH="Authorization: Bearer $TOKEN_BOSS"
+check "setup: tokens" nonempty "$TOKEN$TOKEN_BOSS"
+
+declare -A ID
+up() { ID[$1]=$(sha_of "$2"); upload "$T/up-$1" "$2" "$3"; check "upload $1 → 201" eq "$(st "$T/up-$1")" 201; }
+up jpg0 "$JPEG_FIXTURE" jpg0.jpg;   up png0 "$PNG_FIXTURE" png0.png;   up heic "$HEIC_FIXTURE" photo.heic
+up nef "$NEF_FIXTURE" photo.nef;    up mov "$MOV_FIXTURE" clip.mov;    up aae "$AAE_FIXTURE" IMG_0001.aae
+up exif6 "$G/exif6.jpg" exif6.jpg;  up exif3 "$G/exif3.jpg" exif3.jpg; up big "$G/big.jpg" big.jpg
+up cache1 "$G/cache1.jpg" cache1.jpg; up del1 "$G/del1.jpg" del1.jpg; up del2 "$G/del2.jpg" del2.jpg
+up dmg1 "$G/dmg1.jpg" dmg1.jpg;     up dmg2 "$G/dmg2.png" dmg2.png;    up alpha "$G/alpha.png" alpha.png
+check "setup: eager thumbnails off, so no derivative exists after upload" eq "$(cache_files)" 0
+
+# ======================================================================================================================
+# 1. Originals: byte-identical, original ETag, the NEW Cache-Control, Vary only when Accept was consulted (§7.6)
+# ======================================================================================================================
+CC="private, max-age=31536000, immutable"
+orig_case() { # orig_case <label> <key> <file> <query> <accept|-> <vary yes|no>
+  local p="$T/orig-$1" args=()
+  if [ "$5" = "NONE" ]; then args=(-H "Accept:"); elif [ "$5" != "-" ]; then args=(-H "Accept: $5"); fi
+  get "$p" "/items/${ID[$2]}/content$4" "${args[@]}"
+  check "original $1: 200" eq "$(st "$p")" 200
+  check "original $1: bytes identical" cmp -s "$p.body" "$3"
+  check "original $1: ETag \"<id>\"" eq "$(hdr "$p" etag)" "\"${ID[$2]}\""
+  check "original $1: Cache-Control with max-age" eq "$(hdr "$p" cache-control)" "$CC"
+  check "original $1: Accept-Ranges" eq "$(hdr "$p" accept-ranges)" bytes
+  if [ "$6" = yes ]; then check "original $1: Vary: Accept" eq "$(hdr "$p" vary)" Accept
+  else check "original $1: no Vary" test -z "$(hdr "$p" vary)"; fi
+}
+# Compatibility contract (2026-12-04): NO size and NO format = the stored original for EVERY source, Accept is not
+# consulted, so no Vary. Negotiation starts only when size or format is present.
+orig_case jpg0 jpg0 "$JPEG_FIXTURE" "" - no
+orig_case png0 png0 "$PNG_FIXTURE" "" - no
+orig_case mov mov "$MOV_FIXTURE" "" - no
+orig_case aae aae "$AAE_FIXTURE" "" - no
+for acc in - NONE "image/png" "text/html" "image/heic" "image/webp"; do
+  tag="${acc//[^A-Za-z0-9]/_}"
+  orig_case "heic-plain-accept-$tag" heic "$HEIC_FIXTURE" "" "$acc" no
+  orig_case "nef-plain-accept-$tag" nef "$NEF_FIXTURE" "" "$acc" no
+  orig_case "jpg0-plain-accept-$tag" jpg0 "$JPEG_FIXTURE" "" "$acc" no
+  orig_case "png0-plain-accept-$tag" png0 "$PNG_FIXTURE" "" "$acc" no
+done
+orig_case heic-size-full-explicit-heic heic "$HEIC_FIXTURE" "?size=full" "image/heic" yes
+orig_case heic-format-original heic "$HEIC_FIXTURE" "?format=original" - no
+orig_case nef-format-original nef "$NEF_FIXTURE" "?format=original" - no
+orig_case jpg0-size-full jpg0 "$JPEG_FIXTURE" "?size=full" - yes
+orig_case jpg0-format-auto jpg0 "$JPEG_FIXTURE" "?format=auto" - yes
+orig_case jpg0-explicit-same-format jpg0 "$JPEG_FIXTURE" "?format=jpeg" - no
+orig_case png0-explicit-same-format png0 "$PNG_FIXTURE" "?size=full&format=png" - no
+orig_case exif6-keeps-its-metadata exif6 "$G/exif6.jpg" "?format=original" - no
+check "original exif6 still carries EXIF/XMP/COM (originals are served unchanged)" \
+  eq "$(pinfo "$T/orig-exif6-keeps-its-metadata.body" metadata)" "APP1:Exif,APP1:XMP,COM"
+get "$T/orig-range" "/items/${ID[jpg0]}/content" -H "Range: bytes=0-99"
+check "original range: 206 and new Cache-Control" eq "$(st "$T/orig-range")/$(hdr "$T/orig-range" cache-control)" "206/$CC"
+check "original range: exact slice" cmp -s "$T/orig-range.body" <(head -c 100 "$JPEG_FIXTURE")
+
+# ======================================================================================================================
+# 2. Negotiation over real HTTP (§5.2 and "Precise rules"): derivative choices
+# ======================================================================================================================
+J=${ID[jpg0]}; H=${ID[heic]}; N=${ID[nef]}; M=${ID[mov]}; A=${ID[aae]}
+neg_case j-default "$J" "" - 200 image/jpeg orig no
+neg_case j-plain-ignores-accept "$J" "" "image/webp" 200 image/jpeg orig no
+neg_case h-plain-ignores-accept "$H" "" "*/*" 200 image/heic orig no
+neg_case j-thumb "$J" "?size=thumb" - 200 image/jpeg thumb.jpg.r1 yes
+neg_case j-thumb-png "$J" "?size=thumb&format=png" - 200 image/png thumb.png.r1 no
+neg_case j-accept-png "$J" "?size=full" "image/png" 200 image/png full.png.r1 yes
+neg_case j-q0-then-wildcard "$J" "?size=full" "image/jpeg;q=0, image/*" 200 image/png full.png.r1 yes
+neg_case j-chrome "$J" "?size=full" "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8" 200 image/jpeg orig yes
+neg_case j-malformed-sibling "$J" "?size=full" "image/png;q=abc, image/jpeg" 200 image/jpeg orig yes
+neg_case j-empty-accept "$J" "?size=full" "EMPTY" 200 image/jpeg orig yes
+neg_case j-thumb-accept-png "$J" "?size=thumb" "image/png" 200 image/png thumb.png.r1 yes
+neg_case j-format-beats-accept "$J" "?format=jpeg" "image/png" 200 image/jpeg orig no
+neg_case j-preview-format-beats-accept "$J" "?size=preview&format=jpeg" "image/webp" 200 image/jpeg preview.jpg.r1 no
+neg_case h-safari-accept "$H" "?size=full" "image/heic,image/*;q=0.8" 200 image/heic orig yes
+neg_case h-explicit-heif "$H" "?size=full" "image/heif" 200 image/heic orig yes
+neg_case h-wildcard-never-heic "$H" "?size=full" "*/*" 200 image/jpeg full.jpg.r1 yes
+neg_case h-heic-q0 "$H" "?size=full" "image/heic;q=0, image/*" 200 image/jpeg full.jpg.r1 yes
+neg_case h-explicit-jpeg "$H" "?size=full" "image/jpeg" 200 image/jpeg full.jpg.r1 yes
+neg_case h-format-original-ignores-accept "$H" "?format=original" "image/jpeg" 200 image/heic orig no
+neg_case h-thumb-png "$H" "?size=thumb&format=png" - 200 image/png thumb.png.r1 no
+neg_case n-wildcard-never-nef "$N" "?size=full" "*/*" 200 image/jpeg full.jpg.r1 yes
+neg_case n-format-original "$N" "?format=original" - 200 - orig no
+
+# Errors never generate: jobs_run must not move (400 before 415 before 406; Vary only when Accept was consulted).
+JOBS0=$(tstat jobs_run)
+neg_case j-406-webp "$J" "?size=full" "image/webp" 406 application/json - yes
+neg_case j-406-html "$J" "?size=full" "text/html" 406 application/json - yes
+neg_case j-406-both-q0 "$J" "?size=full" "image/jpeg;q=0, image/png;q=0" 406 application/json - yes
+neg_case h-406-only-heic-q0 "$H" "?size=full" "image/heic;q=0" 406 application/json - yes
+neg_case n-406-heic-only "$N" "?size=full" "image/heic" 406 application/json - yes
+neg_case j-400-size-upper "$J" "?size=THUMB" - 400 application/json - no
+neg_case j-400-size-title "$J" "?size=Thumb" - 400 application/json - no
+neg_case j-400-size-empty "$J" "?size=" - 400 application/json - no
+neg_case j-400-size-unknown "$J" "?size=huge" - 400 application/json - no
+neg_case j-400-format-jpg "$J" "?format=jpg" - 400 application/json - no
+neg_case j-400-format-upper "$J" "?format=JPEG" - 400 application/json - no
+neg_case j-400-format-empty "$J" "?format=" - 400 application/json - no
+neg_case j-400-format-space "$J" "?format=%20jpeg" - 400 application/json - no
+neg_case j-400-format-Auto "$J" "?format=Auto" - 400 application/json - no
+neg_case j-400-original-thumb "$J" "?format=original&size=thumb" - 400 application/json - no
+neg_case j-400-original-preview "$J" "?format=original&size=preview" - 400 application/json - no
+neg_case j-400-beats-406 "$J" "?size=nope" "image/webp" 400 application/json - no
+neg_case m-default "$M" "" - 200 - orig no
+neg_case m-accept-webp-ignored "$M" "" "image/webp" 200 - orig no
+neg_case m-415-thumb "$M" "?size=thumb" - 415 application/json - no
+neg_case m-415-format-jpeg "$M" "?format=jpeg" - 415 application/json - no
+neg_case m-415-png-full "$M" "?format=png&size=full" - 415 application/json - no
+neg_case m-format-original "$M" "?format=original" - 200 - orig no
+neg_case m-400-original-thumb "$M" "?format=original&size=thumb" - 400 application/json - no
+neg_case m-400-beats-415 "$M" "?size=huge" - 400 application/json - no
+neg_case a-default "$A" "" - 200 - orig no
+neg_case a-415-preview "$A" "?size=preview" - 415 application/json - no
+neg_case a-415-format "$A" "?format=png" - 415 application/json - no
+neg_case a-400-original-thumb "$A" "?format=original&size=thumb" - 400 application/json - no
+check "error matrix generated nothing (jobs_run unchanged)" eq "$(tstat jobs_run)" "$JOBS0"
+check "error envelope codes: 400/406/415" eq \
+  "$(errcode "$T/neg-j-400-size-upper")/$(errcode "$T/neg-j-406-webp")/$(errcode "$T/neg-m-415-thumb")" \
+  "BadRequest/NotAcceptable/UnsupportedFormat"
+check "cache stays empty of error keys: no file for the 406/415 items" absent "$(cpath "$M" thumb jpg)"
+
+# ---- authentication precedes everything and never starts a decode ----------------------------------------------
+JOBS0=$(tstat jobs_run)
+http "$T/noauth" "$BASE/items/${ID[big]}/content?size=preview&format=png"
+http "$T/badtok" -H "Authorization: Bearer not.a.token" "$BASE/items/${ID[big]}/content?size=preview&format=png"
+http "$T/noauth-bad" "$BASE/items/${ID[big]}/content?size=bogus"
+check "no token → 401" eq "$(st "$T/noauth")" 401
+check "invalid token → 401" eq "$(st "$T/badtok")" 401
+check "401 is decided before parameter validation" eq "$(st "$T/noauth-bad")" 401
+check "401s generated nothing" eq "$(tstat jobs_run)" "$JOBS0"
+check "401s left no cache file" absent "$(cpath "${ID[big]}" preview png)"
+get "$T/unknown-id" "/items/$(printf '0%.0s' {1..64})/content?size=thumb"
+check "unknown item → 404 even for a rendition request" eq "$(st "$T/unknown-id")" 404
+get "$T/malformed-id" "/items/not-an-id/content?size=thumb"
+check "malformed id → 400/404, never a decode" test "$(st "$T/malformed-id")" -ge 400
+
+# ======================================================================================================================
+# 3. Cold/warm, ETag, 304 without generation, HEAD, Range, keep-alive framing (TC-E03/E04)
+# ======================================================================================================================
+C1=${ID[cache1]}; CK=$(cpath "$C1" thumb jpg); Q="?size=thumb&format=jpeg"; TAG="$C1.thumb.jpg.r1"
+j0=$(tstat jobs_run); nm0=$(treq thumb not_modified); cf0=$(tstat cache_files)
+get "$T/c-304" "/items/$C1/content$Q" -H "If-None-Match: \"$TAG\""
+check "cold If-None-Match → 304" eq "$(st "$T/c-304")" 304
+check "304 body is empty" eq "$(fsize "$T/c-304.body")" 0
+check "304 carries ETag" eq "$(hdr "$T/c-304" etag)" "\"$TAG\""
+check "304 carries Cache-Control" eq "$(hdr "$T/c-304" cache-control)" "$CC"
+check "304 without generation: jobs_run unchanged" eq "$(tstat jobs_run)" "$j0"
+check "304 counted as not_modified" eq "$(treq thumb not_modified)" "$((nm0 + 1))"
+check "304 without generation: no cache file" absent "$CK"
+check "304 without generation: cache_files unchanged" eq "$(tstat cache_files)" "$cf0"
+get "$T/c-304-auto" "/items/$C1/content?size=thumb" -H "If-None-Match: \"$TAG\""
+check "304 on an auto-format request keeps Vary: Accept" eq "$(st "$T/c-304-auto")/$(hdr "$T/c-304-auto" vary)" "304/Accept"
+mm0=$(treq thumb miss); h0=$(treq thumb hit)
+get "$T/c-1" "/items/$C1/content$Q" -H "If-None-Match: \"$C1\""
+check "original's ETag does not match the derivative → 200" eq "$(st "$T/c-1")" 200
+check "miss generated exactly one job" eq "$(tstat jobs_run)" "$((j0 + 1))"
+check "miss counted" eq "$(treq thumb miss)" "$((mm0 + 1))"
+check "derivative ETag" eq "$(hdr "$T/c-1" etag)" "\"$TAG\""
+check "derivative Content-Type" eq "$(hdr "$T/c-1" content-type)" image/jpeg
+check "derivative Cache-Control" eq "$(hdr "$T/c-1" cache-control)" "$CC"
+check "derivative Accept-Ranges" eq "$(hdr "$T/c-1" accept-ranges)" bytes
+check "explicit format: no Vary" test -z "$(hdr "$T/c-1" vary)"
+check "cache file at <cache_dir>/r1/<id[0:2]>/<id>.thumb.jpg" test -f "$CK"
+check "cache file mode 0640" eq "$(stat -c %a "$CK")" 640
+check "cache file equals the response body" cmp -s "$CK" "$T/c-1.body"
+check "Content-Length equals the cache file size" eq "$(hdr "$T/c-1" content-length)" "$(fsize "$CK")"
+check "tmp/ holds no leftovers" eq "$(find "$CACHE/tmp" -type f | wc -l)" 0
+check "thumb size: 900x700 → 512 long edge, aspect kept" size_close "$(dims "$T/c-1.body")" 512 398
+get "$T/c-2" "/items/$C1/content$Q"
+check "second request: 200 identical bytes" cmp -s "$T/c-1.body" "$T/c-2.body"
+check "second request is a hit: counted" eq "$(treq thumb hit)" "$((h0 + 1))"
+check "second request is a hit: no new job" eq "$(tstat jobs_run)" "$((j0 + 1))"
+nm1=$(treq thumb not_modified)
+get "$T/c-304w" "/items/$C1/content$Q" -H "If-None-Match: \"$TAG\""
+check "warm If-None-Match → 304" eq "$(st "$T/c-304w")" 304
+check "warm 304 counted, no job" eq "$(treq thumb not_modified)/$(tstat jobs_run)" "$((nm1 + 1))/$((j0 + 1))"
+get "$T/c-inm-list" "/items/$C1/content$Q" -H "If-None-Match: \"other\", W/\"$TAG\""
+check "If-None-Match list with a weak match → 304" eq "$(st "$T/c-inm-list")" 304
+get "$T/c-inm-preset" "/items/$C1/content$Q" -H "If-None-Match: \"$C1.preview.jpg.r1\""
+check "other preset's ETag does not match → 200" eq "$(st "$T/c-inm-preset")" 200
+get "$T/c-inm-fmt" "/items/$C1/content$Q" -H "If-None-Match: \"$C1.thumb.png.r1\""
+check "other format's ETag does not match → 200" eq "$(st "$T/c-inm-fmt")" 200
+get "$T/c-inm-orig" "/items/$C1/content?format=original" -H "If-None-Match: \"$TAG\""
+check "derivative ETag does not match the original → 200 with the original's ETag" \
+  eq "$(st "$T/c-inm-orig")/$(hdr "$T/c-inm-orig" etag)" "200/\"$C1\""
+nf0=$(treq full not_modified)
+get "$T/c-inm-orig-ok" "/items/$C1/content?format=original" -H "If-None-Match: \"$C1\""
+check "original 304 is counted as full/not_modified" eq "$(treq full not_modified)" "$((nf0 + 1))"
+get "$T/c-inm-star" "/items/$C1/content$Q" -H "If-None-Match: *"
+check "If-None-Match: * on a derivative → 304" eq "$(st "$T/c-inm-star")" 304
+check "original revalidation → 304 with the new Cache-Control" \
+  eq "$(st "$T/c-inm-orig-ok")/$(hdr "$T/c-inm-orig-ok" cache-control)" "304/$CC"
+
+head_req "$T/c-head" "/items/$C1/content$Q"
+check "HEAD (warm): 200" eq "$(st "$T/c-head")" 200
+check "HEAD headers match GET: ETag/Content-Type/Cache-Control/Accept-Ranges" eq \
+  "$(hdr "$T/c-head" etag)|$(hdr "$T/c-head" content-type)|$(hdr "$T/c-head" cache-control)|$(hdr "$T/c-head" accept-ranges)" \
+  "\"$TAG\"|image/jpeg|$CC|bytes"
+# NOTE: HEAD answers Content-Length: 0 for originals and derivatives alike (pre-existing Crow HEAD handling, see gaps).
+check "HEAD has no body" eq "$(fsize "$T/c-head.body")" 0
+
+S=$(fsize "$CK")
+get "$T/c-r1" "/items/$C1/content$Q" -H "Range: bytes=0-99"
+check "Range 0-99 → 206 + Content-Range" eq "$(st "$T/c-r1")/$(hdr "$T/c-r1" content-range)" "206/bytes 0-99/$S"
+check "Range 0-99 exact slice" cmp -s "$T/c-r1.body" <(head -c 100 "$CK")
+check "Range 206 keeps ETag + Cache-Control" eq "$(hdr "$T/c-r1" etag)|$(hdr "$T/c-r1" cache-control)" "\"$TAG\"|$CC"
+get "$T/c-r2" "/items/$C1/content$Q" -H "Range: bytes=-50"
+check "suffix range exact" cmp -s "$T/c-r2.body" <(tail -c 50 "$CK")
+get "$T/c-r3" "/items/$C1/content$Q" -H "Range: bytes=100-"
+check "open range exact" cmp -s "$T/c-r3.body" <(tail -c +101 "$CK")
+get "$T/c-r4" "/items/$C1/content$Q" -H "Range: bytes=$S-"
+check "unsatisfiable range → 416 + bytes */size" eq "$(st "$T/c-r4")/$(hdr "$T/c-r4" content-range)" "416/bytes */$S"
+# Range on a COLD derivative generates it, and the slice equals the later full body.
+get "$T/c-cold-range" "/items/$C1/content?size=preview&format=jpeg" -H "Range: bytes=0-9"
+check "cold Range → 206 (generated)" eq "$(st "$T/c-cold-range")" 206
+get "$T/c-cold-full" "/items/$C1/content?size=preview&format=jpeg"
+check "cold Range slice equals the full body's prefix" cmp -s "$T/c-cold-range.body" <(head -c 10 "$T/c-cold-full.body")
+# Keep-alive framing across 304 / 206 / 200 on ONE connection.
+KA=$(curl --silent --max-time 30 -o /dev/null -w '%{http_code}:%{size_download} ' -H "$AUTH" -H "If-None-Match: \"$TAG\"" "$BASE/items/$C1/content$Q" \
+  --next --silent -o /dev/null -w '%{http_code}:%{size_download} ' -H "$AUTH" -H "Range: bytes=0-9" "$BASE/items/$C1/content$Q" \
+  --next --silent -o /dev/null -w '%{http_code}:%{size_download}' -H "$AUTH" "$BASE/items/$C1/content$Q")
+check "keep-alive: 304, 206, 200 frame correctly" eq "$KA" "304:0 206:10 200:$S"
+
+# ---- the remaining sections ---------------------------------------------------------------------------------------
+section_pixels
+section_delete_purge
+section_decode_failure
+section_capabilities
+section_stats_metrics
+section_restart_sweep
+section_disabled
+section_startup_errors
+section_eager
+section_too_large
+section_busy
+section_drain
+
+echo "PASS=$PASS FAIL=$FAIL"
+[ "$FAIL" -eq 0 ]

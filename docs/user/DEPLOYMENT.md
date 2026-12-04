@@ -73,9 +73,9 @@ Build output is under `build/` (see `CMakePresets.json`). The relevant executabl
 | `max_ip_failures` | integer | `20` | Failures per client IP before lockout. Range 1..100000. |
 | `media_url_ttl_s` | integer | `86400` | Lifetime of signed media URLs; `0` disables them. Range 0..31536000. Used by the media-URL step of plan 0023 (not wired yet). |
 
-### `[transcode]` (rendition cache; not wired into the server yet)
+### `[transcode]` (rendition cache)
 
-Plan 0023. An absent section means transcoding is disabled. Offline tools (`imagestore`, `imageradmin`) ignore the section.
+Plan 0023. Serves `thumb`/`preview` renditions and format conversion on `GET /items/{id}/content` (see [API](API.md#get-itemsidcontent)). **Transcoding is off until `enabled = true` is set**: an absent section, or a section without `enabled`, leaves it disabled (originals are still served; renditions answer `406`). Offline tools (`imagestore`, `imageradmin`) ignore the section.
 
 | Key | Type | Default | Meaning |
 |-----|------|---------|---------|
@@ -92,7 +92,15 @@ Plan 0023. An absent section means transcoding is disabled. Offline tools (`imag
 
 Startup checks (`imagerd` exit `2` with a `Config [transcode]:` message): a missing/unwritable/non-directory `cache_dir`, a `cache_dir` that overlaps a target root, and the `max_concurrent + max_waiting < threads` rule. The cache is trusted on read: a cache file that is a regular file is served without re-validation, so a truncated or tampered file is served until it is evicted or purged. Only publication is atomic (temporary file, `fdatasync`, `rename`; no directory fsync).
 
-A value outside its range, or of the wrong type, makes `imagerd` exit `2` with an `imagerd:` message naming the key.
+A value outside its range, or of the wrong type, makes `imagerd` exit `2` with an `imagerd:` message naming the key. A cache directory that cannot be prepared at startup exits `2` with `imagerd: transcode error:`.
+
+**Sizing pointers.**
+
+- *Cache disk:* about 35-50 KB per 512 px thumb and 0.4-0.6 MB per preview; thumbs of 400 000 photos are about 20 GB (the `cache_max_mb` default). Put `cache_dir` on a different filesystem from the targets if you can; losing it costs CPU, never data.
+- *Threads:* a rendition runs synchronously on the request's worker thread, so keep `max_concurrent + max_waiting` well below `[server].threads` (enforced at startup); at least one worker always stays free for health checks, listings and cache hits.
+- *Memory:* `max_memory_mb` is shared by running jobs on top of the upload decode budget; see [Rendition memory](#rendition-memory). A 45 MP NEF `full` demosaic needs about 1 GiB, which fits the default budget only when it runs alone.
+- *Eager thumbnails:* with `eager_thumbnails = true` a background worker generates `thumb` after each new image upload when no request is waiting; imports through `imagestore` do not trigger it, so the first view of such images generates lazily.
+- *Shutdown:* a draining server lets renditions that are already running finish (the drain waits for them within `drain_timeout_s`, so keep it at least as long as `job_timeout_ms` if you want slow jobs to complete). Requests still waiting for a slot, and new requests that would need to generate, get `503 Retry-After: 2`; cache hits are still served. Pending eager thumbnails are dropped. After the drain the service cancels anything still running as a backstop and joins its threads; after a forced exit only files in `<cache_dir>/tmp/` can be left, and the next start removes them.
 
 ### Example
 

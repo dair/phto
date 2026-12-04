@@ -12,6 +12,7 @@ target_link_libraries(server_lib
         libimager
         auth_lib
         config_lib
+        transcode_lib
 )
 
 add_executable(imagerd main.cpp)

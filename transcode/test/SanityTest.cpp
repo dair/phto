@@ -49,9 +49,9 @@ public:
   }
 
   void testHeicOriginalOnlyExplicit() {
-    auto n = neg(SourceFormat::Heic, nullptr, nullptr, "image/heic, image/png, image/jpeg");
+    auto n = neg(SourceFormat::Heic, "full", nullptr, "image/heic, image/png, image/jpeg");
     CPPUNIT_ASSERT(n.rendition.isOriginal() && n.varyAccept);
-    n = neg(SourceFormat::Heic, nullptr, nullptr, "image/*, */*;q=0.8");
+    n = neg(SourceFormat::Heic, "full", nullptr, "image/*, */*;q=0.8");
     CPPUNIT_ASSERT(n.rendition == Rendition::derivative(Preset::Full, OutputFormat::Jpeg));
   }
 
@@ -71,7 +71,7 @@ public:
   void testErrors() {
     CPPUNIT_ASSERT_EQUAL(400, neg(SourceFormat::Jpeg, "huge", nullptr, nullptr).rendition.httpStatus());
     CPPUNIT_ASSERT_EQUAL(400, neg(SourceFormat::Jpeg, "thumb", "original", nullptr).rendition.httpStatus());
-    CPPUNIT_ASSERT_EQUAL(406, neg(SourceFormat::Heic, nullptr, nullptr, "text/html").rendition.httpStatus());
+    CPPUNIT_ASSERT_EQUAL(406, neg(SourceFormat::Heic, "full", nullptr, "text/html").rendition.httpStatus());
     CPPUNIT_ASSERT_EQUAL(415, neg(SourceFormat::Mov, "thumb", nullptr, nullptr).rendition.httpStatus());
     CPPUNIT_ASSERT(neg(SourceFormat::Mov, nullptr, nullptr, nullptr).rendition.isOriginal());
   }
@@ -100,11 +100,13 @@ public:
     CPPUNIT_ASSERT_EQUAL(400, neg(SourceFormat::Jpeg, nullptr, " jpeg", nullptr).rendition.httpStatus());
     CPPUNIT_ASSERT_EQUAL(400, neg(SourceFormat::Jpeg, nullptr, "jpg", nullptr).rendition.httpStatus());
     CPPUNIT_ASSERT_EQUAL(400, neg(SourceFormat::Jpeg, nullptr, "Auto", nullptr).rendition.httpStatus());
-    // unknown extension: always 415
-    CPPUNIT_ASSERT_EQUAL(415, neg(SourceFormat::Unknown, nullptr, nullptr, nullptr).rendition.httpStatus());
+    // unknown extension: 415 once a parameter asks for negotiation; a plain GET (no parameters) serves the original
+    CPPUNIT_ASSERT_EQUAL(415, neg(SourceFormat::Unknown, "full", nullptr, nullptr).rendition.httpStatus());
+    CPPUNIT_ASSERT(neg(SourceFormat::Unknown, nullptr, nullptr, nullptr).rendition.isOriginal());
     CPPUNIT_ASSERT_EQUAL(415, neg(SourceFormat::Unknown, "full", "original", nullptr).rendition.httpStatus());
     // Vary: only when Accept was consulted (image source + auto), including 406
-    CPPUNIT_ASSERT(neg(SourceFormat::Jpeg, nullptr, nullptr, nullptr).varyAccept);
+    CPPUNIT_ASSERT(neg(SourceFormat::Jpeg, "full", nullptr, nullptr).varyAccept);
+    CPPUNIT_ASSERT(!neg(SourceFormat::Jpeg, nullptr, nullptr, nullptr).varyAccept);
     CPPUNIT_ASSERT(neg(SourceFormat::Jpeg, "thumb", nullptr, "text/html").varyAccept);
     CPPUNIT_ASSERT(!neg(SourceFormat::Mov, nullptr, nullptr, nullptr).varyAccept);
     CPPUNIT_ASSERT(!neg(SourceFormat::Aae, nullptr, "auto", nullptr).varyAccept);

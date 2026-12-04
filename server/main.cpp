@@ -75,6 +75,9 @@ int main(int argc, char* argv[]) {
   config::AppConfig cfg;
   try {
     cfg = config::loadConfig(argv[1]);
+    if (cfg.transcode.enabled) {
+      config::validateTranscode(cfg, std::thread::hardware_concurrency());
+    }
   } catch (const std::exception& e) {
     std::cerr << "imagerd: config error: " << e.what() << "\n";
     return 2;
@@ -128,7 +131,14 @@ int main(int argc, char* argv[]) {
   }
   // Our access log replaces Crow's per-request INFO lines (which would also echo query strings).
   crow::logger::setLogLevel(crow::LogLevel::Warning);
-  server::App app{cfg.server, *imager, *userStore, *tokenService, cfg.auth};
+  std::optional<server::App> appHolder;
+  try {
+    appHolder.emplace(cfg.server, *imager, *userStore, *tokenService, cfg.auth, cfg.transcode);
+  } catch (const std::exception& e) { // e.g. the derivative cache directory cannot be prepared
+    std::cerr << "imagerd: transcode error: " << e.what() << "\n";
+    return 2;
+  }
+  server::App& app = *appHolder;
   app.registerRoutes();
   try {
     app.enableTls();
@@ -181,6 +191,10 @@ int main(int argc, char* argv[]) {
   }
 
   server::removeAllSpools(); // uploads cut off by shutdown (normally already removed with their connections)
+  // Join the rendition threads within the drain time (on a drain the watcher's forced exit bounds this as well).
+  if (!app.shutdownTranscode(std::chrono::steady_clock::now() + std::chrono::seconds{cfg.server.drainTimeoutSeconds})) {
+    std::cerr << "imagerd: transcode threads did not stop in time\n";
+  }
   {
     std::lock_guard lock(mu);
     stopped = true;

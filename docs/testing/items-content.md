@@ -28,6 +28,6 @@ Alice (non-admin) is used throughout, so DELETE is verified to need no admin rig
 
 ## Known Gaps
 
-- None blocking; contract confirmed by g3-dev (Cache-Control `private, immutable`, 8 MiB 206 cap, malformed Range ignored → 200 are untested).
+- None blocking; contract confirmed by g3-dev (Cache-Control `private, immutable`, since plan 0023 step 7 `private, max-age=31536000, immutable`, 8 MiB 206 cap, malformed Range ignored → 200 are untested).
 - Not covered: multi-range (`bytes=0-1,5-6`), `?format=`/`Accept` transcoding (0023), `Cache-Control: immutable` header, `If-None-Match` with `*`/lists.
 - **2026-10-31**: Executed after handover: server_content_test 52/52 pass; full suite passes.

@@ -170,6 +170,27 @@ The same set of gauges but tracking bytes instead of file counts.
 
 These track memory pressure from in-flight file buffers.
 
+### Rendition metrics (imagerd)
+
+`imagerd` adds the rendition metrics of [plan 0023](../plan/0023.TRANSCODING.md) to `GET /metrics` (Prometheus) and to the admin `GET /stats` section `transcode` (JSON, snake_case without the `phto_` prefix). Label values come from fixed sets, so cardinality is bounded.
+
+| Family | Type | Labels | Meaning |
+|--------|------|--------|---------|
+| `phto_rendition_requests_total` | counter | `size` = `thumb`/`preview`/`full`; `result` = `original`, `hit`, `miss`, `not_modified`, `busy`, `too_large`, `failed`, `unsupported` | One per `GET /items/{id}/content` outcome: `original` served 200/206, `hit` derivative from the cache, `miss` generated (or waited on a generation), `not_modified` 304 (originals and renditions), `busy` 503, `too_large` 413, `failed` 500, `unsupported` 415. 400 and 406 are not counted. |
+| `phto_transcode_duration_seconds` | histogram | `source` = `jpeg`/`png`/`heic`/`nef`; `size` | Wall time of requests that generated a rendition (includes waiting for a slot and for an identical running job). |
+| `phto_transcode_running` / `_waiting` | gauge | | Jobs running / requests waiting for a slot. |
+| `phto_transcode_reserved_bytes` | gauge | | Memory reserved by running jobs (bounded by `max_memory_mb`). |
+| `phto_transcode_jobs_total` | counter | | Jobs actually run, eager thumbnails included. |
+| `phto_derivative_cache_bytes` / `_files` | gauge | | Derivative cache size (compare with `cache_max_mb`). |
+| `phto_derivative_evictions_total` | counter | | Cache files deleted by eviction. |
+| `phto_derivative_write_failures_total` | counter | | Publishes that failed (full or unwritable cache disk); the response was served from memory. Alert on a non-zero rate. |
+| `phto_transcode_untagged_wide_gamut_total` | counter | | Wide-gamut sources without an ICC profile, rendered as sRGB. |
+| `phto_transcode_eager_queued_total` / `_dropped_total` | counter | | Eager thumbnails queued / dropped (queue full or shutting down; they are then generated on first view). |
+
+**When `[transcode]` is disabled** every family above is still exposed, with value `0` (the duration histogram has no series, as it only lists series with samples), and `/stats` shows `"transcode": {"enabled": false}`. Dashboards and alerts therefore need no special case.
+
+Useful signals: a rising `busy` share means `max_concurrent`/`max_waiting` are too small for the burst (or raise eager thumbnails' value); `failed` growth points at corrupt sources (check the log, the key is remembered for 10 minutes); `cache_bytes` near the cap with steady `evictions` means the working set exceeds `cache_max_mb`.
+
 ---
 
 ## Interpreting the Snapshot Format

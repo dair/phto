@@ -107,7 +107,11 @@ struct TranscodeService::Impl {
   Admission admission;
   NegativeCache negative;
 
+  /// beginShutdown(): no new generation, admission waiters and eager jobs are cancelled; running interactive jobs
+  /// are NOT (the drain lets them finish).
   std::atomic<bool> shuttingDown{false};
+  /// shutdown(): the hard backstop that also cancels running interactive jobs.
+  std::atomic<bool> hardCancel{false};
   std::array<std::array<std::atomic<uint64_t>, REQUEST_RESULT_COUNT>, 3> requests{};
   std::atomic<uint64_t> jobs{0};
   std::atomic<uint64_t> wideGamut{0};
@@ -158,12 +162,17 @@ struct TranscodeService::Impl {
     return std::nullopt;
   }
 
+  /// True when a job of the given kind must stop: eager jobs on beginShutdown(), interactive ones only on shutdown().
+  bool stopRequested(bool eager) const noexcept {
+    return (eager ? shuttingDown : hardCancel).load(std::memory_order_acquire);
+  }
+
   /// Runs the rendition under `ticket` (released as soon as the pixels are encoded), publishes, never throws.
-  TranscodeResult runJob(const DerivativeKey& key, const RenditionPlan& plan, Admission::Ticket ticket) {
+  TranscodeResult runJob(const DerivativeKey& key, const RenditionPlan& plan, Admission::Ticket ticket, bool eager) {
     jobs.fetch_add(1, std::memory_order_relaxed);
     const auto start = Clock::now();
-    const auto cancel = [this, start] {
-      return shuttingDown.load(std::memory_order_acquire) || Clock::now() - start >= options.jobTimeout;
+    const auto cancel = [this, start, eager] {
+      return stopRequested(eager) || Clock::now() - start >= options.jobTimeout;
     };
     RenditionResult rendered;
     try {
@@ -173,7 +182,7 @@ struct TranscodeService::Impl {
     }
     ticket.release();
     if (rendered.status == RenditionStatus::Cancelled) {
-      if (shuttingDown.load(std::memory_order_acquire)) {
+      if (stopRequested(eager)) {
         return makeResult(TranscodeStatus::ShuttingDown, "cancelled by shutdown");
       }
       const std::string msg = "transcode job timed out after " + std::to_string(options.jobTimeout.count()) + " ms";
@@ -208,7 +217,7 @@ struct TranscodeService::Impl {
       Admission::Outcome out = admission.acquire(plan.estimateBytes, deadline);
       switch (out.status) {
         case AdmissionStatus::Ok:
-          return runJob(key, plan, std::move(out.ticket));
+          return runJob(key, plan, std::move(out.ticket), false);
         case AdmissionStatus::TooLarge:
           negative.put(key, TranscodeStatus::TooLarge, "estimate exceeds the memory budget");
           return makeResult(TranscodeStatus::TooLarge, "estimate exceeds the memory budget");
@@ -286,7 +295,7 @@ struct TranscodeService::Impl {
         finish(key, flight, *c);
         return;
       }
-      finish(key, flight, runJob(key, plan, std::move(ticket)));
+      finish(key, flight, runJob(key, plan, std::move(ticket), true));
     } catch (const std::exception& e) {
       (void)failure(key, e);
     }
@@ -445,6 +454,7 @@ void TranscodeService::beginShutdown() {
 bool TranscodeService::shutdown(Clock::time_point deadline) {
   Impl& s = *m_impl;
   beginShutdown();
+  s.hardCancel.store(true, std::memory_order_release); // backstop: normally the drain left nothing running
   {
     std::unique_lock lock{s.eagerMutex};
     if (!s.eagerCv.wait_until(lock, deadline, [&] { return s.eagerDone; })) {

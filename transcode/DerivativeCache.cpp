@@ -10,6 +10,7 @@
 #include <stdexcept>
 #include <string>
 #include <system_error>
+#include <unordered_set>
 #include <vector>
 
 #include "CodecException.h"
@@ -95,8 +96,13 @@ struct DerivativeCache::Impl {
   bool evictRequested{false};
   bool threadDone{false};
   int evicting{0};
-  std::mutex evictMutex;          ///< one walk at a time
-  std::mutex commitMutex;         ///< publish commits and purges: the totals follow the directory exactly
+  std::mutex evictMutex;  ///< one walk at a time
+  std::mutex commitMutex; ///< publish commits, purges and eviction unlinks: the totals follow the directory exactly
+  /// Journal of a tree walk in progress (guarded by commitMutex). A walk sees each file at some moment while publishes,
+  /// purges and unlinks keep changing the tree, so every path they touch is recorded here and its current state
+  /// replaces whatever the walk saw when the walk ends (reconcile). True from construction: the startup scan.
+  bool journaling{true};
+  std::unordered_set<std::string> touched;
   std::vector<fs::path> staleTmp; ///< tmp/ entries present at startup, deleted by the thread
   std::thread thread;
 
@@ -131,17 +137,49 @@ struct DerivativeCache::Impl {
     return out;
   }
 
+  void beginWalk() {
+    std::lock_guard commit{commitMutex};
+    journaling = true;
+    touched.clear();
+  }
+
+  /// Ends the journal and sets the totals from `found` (the walk's possibly stale view), except for the paths touched
+  /// since beginWalk(), which are read afresh under the lock. After this the totals are exact.
+  uint64_t reconcile(const std::vector<CachedFile>& found) {
+    if (options.walked) {
+      options.walked(); // test seam: publishes/purges can run between the walk and the reconcile
+    }
+    std::lock_guard commit{commitMutex};
+    uint64_t total = 0;
+    uint64_t count = 0;
+    for (const auto& f : found) {
+      if (!touched.contains(f.path.string())) {
+        total += f.size;
+        ++count;
+      }
+    }
+    for (const auto& path : touched) {
+      struct stat st;
+      if (::lstat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+        total += static_cast<uint64_t>(st.st_size);
+        ++count;
+      }
+    }
+    bytes.store(total, std::memory_order_relaxed);
+    files.store(count, std::memory_order_relaxed);
+    journaling = false;
+    touched.clear();
+    return total;
+  }
+
   void startupWork() {
     for (const auto& p : staleTmp) {
       (void)removeEntry(p);
     }
-    uint64_t total = 0;
-    const auto found = walk();
-    for (const auto& f : found) {
-      total += f.size;
+    if (options.beforeWalk) {
+      options.beforeWalk(); // test seam: the journal is armed, nothing has been read yet
     }
-    bytes.fetch_add(total, std::memory_order_relaxed);
-    files.fetch_add(found.size(), std::memory_order_relaxed);
+    reconcile(walk());
     {
       std::lock_guard lock{mutex};
       scanned = true;
@@ -169,13 +207,12 @@ struct DerivativeCache::Impl {
 
   void evictWalk() {
     std::lock_guard walkLock{evictMutex};
-    auto found = walk();
-    uint64_t total = 0;
-    for (const auto& f : found) {
-      total += f.size;
+    beginWalk();
+    if (options.beforeWalk) {
+      options.beforeWalk();
     }
-    bytes.store(total, std::memory_order_relaxed);
-    files.store(found.size(), std::memory_order_relaxed);
+    auto found = walk();
+    uint64_t total = reconcile(found);
     if (total <= options.maxBytes) {
       return;
     }
@@ -187,13 +224,20 @@ struct DerivativeCache::Impl {
       if (total <= target || isStopping()) {
         break;
       }
-      if (::unlink(f.path.c_str()) == 0) {
-        evictions.fetch_add(1, std::memory_order_relaxed);
-      } else if (errno != ENOENT) {
+      // Under the commit lock the size removed is the file's current one (a publish may have replaced it since
+      // the walk), so the totals stay exact.
+      std::lock_guard commit{commitMutex};
+      struct stat st;
+      if (::lstat(f.path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
+        continue; // already gone (purged, or replaced by a non-file): the totals were adjusted by whoever did it
+      }
+      if (::unlink(f.path.c_str()) != 0) {
         continue;
       }
-      total -= f.size;
-      subSaturating(bytes, f.size);
+      evictions.fetch_add(1, std::memory_order_relaxed);
+      const auto size = static_cast<uint64_t>(st.st_size);
+      total -= std::min(total, size);
+      subSaturating(bytes, size);
       subSaturating(files, 1);
     }
   }
@@ -295,6 +339,9 @@ struct DerivativeCache::Impl {
     ok = (::close(fd) == 0) && ok;
     if (ok) {
       std::lock_guard commit{commitMutex};
+      if (journaling) {
+        touched.insert(dst.string());
+      }
       bool replaced = false;
       uint64_t replacedBytes = 0;
       struct stat st;
@@ -424,6 +471,9 @@ void DerivativeCache::purge(std::string_view id) {
     for (const OutputFormat f : {OutputFormat::Jpeg, OutputFormat::Png}) {
       const fs::path path = s.pathFor(id, p, f);
       std::lock_guard commit{s.commitMutex};
+      if (s.journaling) {
+        s.touched.insert(path.string());
+      }
       struct stat st;
       if (::lstat(path.c_str(), &st) != 0) {
         continue;

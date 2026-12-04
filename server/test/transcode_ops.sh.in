@@ -1,0 +1,264 @@
+# server/test/transcode_ops.sh.in — daemon-A sections of server_transcode_test: delete purge, decode failure (500),
+# /capabilities, /stats + /metrics, restart sweep, transcoding disabled, startup errors (TC-E05, E08, E13).
+# Sourced by test_transcode.sh.in.
+
+jchk() { python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if eval(sys.argv[2]) else 1)' "$1" "$2"; }
+cache_files_is() { [ "$(cache_files)" = "$1" ]; }
+stat_is() { [ "$(tstat "$1")" = "$2" ]; }
+file_ok() { [ -f "$1" ]; }
+
+# ---- DELETE /items/{id} removes that id's derivatives and nothing else ---------------------------------------------
+section_delete_purge() {
+  local d1=${ID[del1]} d2=${ID[del2]} n0 h0 f
+  get "$T/dp-1" "/items/$d1/content?size=thumb&format=jpeg"
+  get "$T/dp-2" "/items/$d1/content?size=thumb&format=png"
+  get "$T/dp-3" "/items/$d1/content?size=preview&format=jpeg"
+  get "$T/dp-4" "/items/$d2/content?size=thumb&format=jpeg"
+  check "purge setup: four derivatives generated" eq "$(st "$T/dp-1")$(st "$T/dp-2")$(st "$T/dp-3")$(st "$T/dp-4")" 200200200200
+  for f in "$(cpath "$d1" thumb jpg)" "$(cpath "$d1" thumb png)" "$(cpath "$d1" preview jpg)" "$(cpath "$d2" thumb jpg)"; do
+    check "purge setup: $(basename "$f") exists" file_ok "$f"
+  done
+  cp "$(cpath "$d2" thumb jpg)" "$T/del2-thumb.before"
+  n0=$(cache_files)
+  http "$T/dp-del" -X DELETE -H "$AUTH" "$BASE/items/$d1"
+  check "DELETE → 204" eq "$(st "$T/dp-del")" 204
+  check "DELETE purged thumb.jpg" absent "$(cpath "$d1" thumb jpg)"
+  check "DELETE purged thumb.png" absent "$(cpath "$d1" thumb png)"
+  check "DELETE purged preview.jpg" absent "$(cpath "$d1" preview jpg)"
+  check "other item's derivative untouched" cmp -s "$(cpath "$d2" thumb jpg)" "$T/del2-thumb.before"
+  check "cache_files dropped by exactly 3 (filesystem)" eq "$(cache_files)" "$((n0 - 3))"
+  check "cache_files dropped by exactly 3 (/stats)" wait_for 5 stat_is cache_files "$((n0 - 3))"
+  get "$T/dp-gone" "/items/$d1/content?size=thumb&format=jpeg"
+  check "deleted item: derivative request → 404" eq "$(st "$T/dp-gone")" 404
+  get "$T/dp-gone-orig" "/items/$d1/content"
+  check "deleted item: original → 404" eq "$(st "$T/dp-gone-orig")" 404
+  http "$T/dp-del2" -X DELETE -H "$AUTH" "$BASE/items/$d1"
+  check "second DELETE → 404" eq "$(st "$T/dp-del2")" 404
+  # purge only follows a successful delete: an unknown id (404) must not touch cache files
+  local ghost; ghost=$(printf 'ab%.0s' {1..32})
+  mkdir -p "$CACHE/r1/ab"; echo x > "$CACHE/r1/ab/$ghost.thumb.jpg"
+  http "$T/dp-ghost" -X DELETE -H "$AUTH" "$BASE/items/$ghost"
+  check "DELETE of an unknown id → 404" eq "$(st "$T/dp-ghost")" 404
+  check "a failed DELETE purges nothing" file_ok "$CACHE/r1/ab/$ghost.thumb.jpg"
+  rm -f "$CACHE/r1/ab/$ghost.thumb.jpg"
+  h0=$(treq thumb hit)
+  get "$T/dp-5" "/items/$d2/content?size=thumb&format=jpeg"
+  check "unrelated item is still a cache hit" eq "$(st "$T/dp-5")/$(treq thumb hit)" "200/$((h0 + 1))"
+}
+
+# ---- 500: ingest a valid owned fixture, then damage the STORED payload of this test store (plan 0027 §3) ---------
+damage() { # damage <file> <keep-bytes>: keep the signature, replace the rest with 0xAA
+  python3 -I -c '
+import os, sys
+p, keep = sys.argv[1], int(sys.argv[2])
+head = open(p, "rb").read()[:keep]
+os.chmod(p, 0o644)
+open(p, "wb").write(head + b"\xaa" * 3000)' "$1" "$2"
+}
+section_decode_failure() {
+  local key ext keep id f j1 j2 c0
+  for spec in dmg1:jpg:2 dmg2:png:8; do
+    IFS=: read -r key ext keep <<<"$spec"
+    id=${ID[$key]}; f="$T/root-main/${id:0:2}/$id.$ext"
+    check "$key: stored payload located (setup)" file_ok "$f"
+    damage "$f" "$keep"
+    c0=$(cache_files)
+    get "$T/df-$key-1" "/items/$id/content?size=thumb"
+    check "$key: damaged source → 500" eq "$(st "$T/df-$key-1")" 500
+    check "$key: error code Internal" eq "$(errcode "$T/df-$key-1")" Internal
+    check "$key: error body is JSON" eq "$(hdr "$T/df-$key-1" content-type)" application/json
+    j1=$(tstat jobs_run)
+    get "$T/df-$key-2" "/items/$id/content?size=thumb"
+    j2=$(tstat jobs_run)
+    check "$key: repeat → 500 again" eq "$(st "$T/df-$key-2")" 500
+    check "$key: negative cache, no second decode attempt" eq "$j2" "$j1"
+    check "$key: failed counted" ge "$(treq thumb failed)" 1
+    check "$key: nothing published" eq "$(cache_files)" "$c0"
+    get "$T/df-$key-orig" "/items/$id/content"
+    check "$key: the (damaged) original is still served byte-for-byte" cmp -s "$T/df-$key-orig.body" "$f"
+    get "$T/df-$key-prev" "/items/$id/content?size=preview&format=png"
+    check "$key: a different rendition of the same source also fails with 500" eq "$(st "$T/df-$key-prev")" 500
+  done
+}
+
+# ---- GET /capabilities ----------------------------------------------------------------------------------------------
+section_capabilities() {
+  http "$T/cap-noauth" "$BASE/capabilities"
+  check "/capabilities without token → 401" eq "$(st "$T/cap-noauth")" 401
+  http "$T/cap-bad" -H "Authorization: Bearer not.a.token" "$BASE/capabilities"
+  check "/capabilities with an invalid token → 401" eq "$(st "$T/cap-bad")" 401
+  get "$T/cap" "/capabilities"
+  check "/capabilities as a regular user → 200 JSON" eq "$(st "$T/cap")/$(hdr "$T/cap" content-type)" "200/application/json"
+  check "capabilities: image.formats" jchk "$T/cap.body" "d['image']['formats'] == ['image/jpeg', 'image/png']"
+  check "capabilities: image.sizes 512/2048" jchk "$T/cap.body" "d['image']['sizes'] == {'thumb': 512, 'preview': 2048}"
+  check "capabilities: image.revision r1" jchk "$T/cap.body" "d['image']['revision'] == 'r1'"
+  check "capabilities: image.enabled true" jchk "$T/cap.body" "d['image']['enabled'] is True"
+  check "capabilities: video.transcode false" jchk "$T/cap.body" "d['video']['transcode'] is False"
+  check "capabilities: mediaUrls object present" jchk "$T/cap.body" "isinstance(d['mediaUrls'], dict)"
+  http "$T/cap-admin" -H "$ADMIN_AUTH" "$BASE/capabilities"
+  check "/capabilities as admin → 200" eq "$(st "$T/cap-admin")" 200
+}
+
+# ---- /stats `transcode` section and /metrics families -------------------------------------------------------------
+section_stats_metrics() {
+  local size result
+  fetch_stats; fetch_prom
+  check "/stats: transcode.enabled" jchk "$T/stats.json" "d['transcode']['enabled'] is True"
+  check "/stats: requests = 3 sizes x 8 results" jchk "$T/stats.json" \
+    "set(d['transcode']['requests']) == {'thumb','preview','full'} and all(set(v) == {'original','hit','miss','not_modified','busy','too_large','failed','unsupported'} for v in d['transcode']['requests'].values())"
+  check "/stats: counters and gauges present" jchk "$T/stats.json" \
+    "all(k in d['transcode'] for k in ('jobs_run','running','waiting','reserved_bytes','cache_bytes','cache_files','evictions','write_failures','untagged_wide_gamut','eager_queued','eager_dropped'))"
+  check "/stats: duration histograms list with bounded labels" jchk "$T/stats.json" \
+    "all(e['source'] in ('jpeg','png','heic','nef') and e['size'] in ('thumb','preview','full') for e in d['transcode']['duration']) and len(d['transcode']['duration']) >= 4"
+  get "$T/st-user" "/stats"
+  check "/stats for a regular user has no transcode section" jchk "$T/st-user.body" "'transcode' not in d"
+  get "$T/pm-user" "/metrics"
+  check "/metrics for a regular user → 403" eq "$(st "$T/pm-user")" 403
+  local fam
+  for fam in "phto_rendition_requests_total counter" "phto_transcode_duration_seconds histogram" \
+    "phto_transcode_running gauge" "phto_transcode_waiting gauge" "phto_transcode_reserved_bytes gauge" \
+    "phto_derivative_cache_bytes gauge" "phto_derivative_cache_files gauge" "phto_derivative_evictions_total counter" \
+    "phto_derivative_write_failures_total counter" "phto_transcode_untagged_wide_gamut_total counter"; do
+    check "/metrics TYPE $fam" grep -qx "# TYPE $fam" "$T/prom.txt"
+  done
+  check "/metrics: rendition counter has exactly 24 samples with labels {size,result}" python3 -I -c '
+import re, sys
+n = 0
+for line in open(sys.argv[1]):
+    m = re.match(r"phto_rendition_requests_total\{(.*)\} ", line)
+    if not m: continue
+    labels = dict(re.findall(r"(\w+)=\"([^\"]*)\"", m.group(1)))
+    assert set(labels) == {"size", "result"}, line
+    assert labels["size"] in ("thumb", "preview", "full") and labels["result"] in (
+        "original", "hit", "miss", "not_modified", "busy", "too_large", "failed", "unsupported"), line
+    n += 1
+sys.exit(0 if n == 24 else 1)' "$T/prom.txt"
+  check "/metrics: duration histogram labels are {source,size} from fixed sets" python3 -I -c '
+import re, sys
+n = 0
+for line in open(sys.argv[1]):
+    m = re.match(r"phto_transcode_duration_seconds_count\{(.*)\} ", line)
+    if not m: continue
+    labels = dict(re.findall(r"(\w+)=\"([^\"]*)\"", m.group(1)))
+    assert set(labels) == {"source", "size"} and labels["source"] in ("jpeg", "png", "heic", "nef") and labels["size"] in ("thumb", "preview", "full"), line
+    n += 1
+sys.exit(0 if n >= 4 else 1)' "$T/prom.txt"
+  check "/metrics + /stats carry no item id, login or token" test "$(grep -Ec '[0-9a-f]{64}|alice|boss|Bearer' "$T/prom.txt" "$T/stats.json" | grep -vc ':0$')" = 0
+  for size in thumb full; do
+    for result in hit miss not_modified; do
+      check "stats == /metrics for $size/$result" eq "$(prom phto_rendition_requests_total size=$size result=$result)" "$(treq $size $result)"
+    done
+  done
+  check "counted: originals >= 12" ge "$(prom phto_rendition_requests_total result=original)" 12
+  check "counted: hits >= 3" ge "$(prom phto_rendition_requests_total result=hit)" 3
+  check "counted: misses >= 20" ge "$(prom phto_rendition_requests_total result=miss)" 20
+  check "counted: not_modified >= 4" ge "$(prom phto_rendition_requests_total result=not_modified)" 4
+  check "counted: unsupported >= 5 (video/AAE renditions)" ge "$(prom phto_rendition_requests_total result=unsupported)" 5
+  check "counted: failed >= 2" ge "$(prom phto_rendition_requests_total result=failed)" 2
+  for src in jpeg png heic nef; do
+    check "duration histogram has samples for $src" ge "$(prom phto_transcode_duration_seconds_count source=$src)" 1
+  done
+  check "idle gauges: running, waiting, reserved_bytes are 0" eq \
+    "$(prom phto_transcode_running)/$(prom phto_transcode_waiting)/$(prom phto_transcode_reserved_bytes)" "0/0/0"
+  check "route label /capabilities exists" grep -q 'route="/capabilities"' "$T/prom.txt"
+  # independent inventory of the cache directory (gauges settle after the last write)
+  check "cache_files == files under r1/" wait_for 10 stat_is cache_files "$(cache_files)"
+  check "cache_bytes == sum of file sizes under r1/" wait_for 10 stat_is cache_bytes \
+    "$(find "$CACHE/r1" -type f -printf '%s\n' | awk '{s+=$1} END {print s+0}')"
+}
+
+# ---- restart: tmp/ and old-revision sweep, cache survives -------------------------------------------------------
+section_restart_sweep() {
+  local d2=${ID[del2]} ck j h
+  ck=$(cpath "$d2" thumb jpg)
+  stop_daemon TERM 20
+  check "restart: SIGTERM of an idle daemon exits 0" eq "$EXIT_RC" 0
+  echo partial > "$CACHE/tmp/crashed-write.partial"
+  mkdir -p "$CACHE/r0/ab"; echo old > "$CACHE/r0/ab/${d2:0:62}.thumb.jpg"
+  start_daemon "$T/a.toml" "$P_A" || { echo "FATAL: restart"; exit 1; }
+  check "restart: leftover tmp/ file removed" wait_for 10 absent "$CACHE/tmp/crashed-write.partial"
+  check "restart: tmp/ directory still exists" test -d "$CACHE/tmp"
+  check "restart: old revision tree r0 removed" wait_for 20 absent "$CACHE/r0"
+  check "restart: current-revision cache file kept" file_ok "$ck"
+  check "restart: scan finds the surviving files" wait_for 10 stat_is cache_files "$(cache_files)"
+  get "$T/rs-1" "/items/$d2/content?size=thumb&format=jpeg"
+  check "restart: warm file served" eq "$(st "$T/rs-1")" 200
+  check "restart: served from disk without decoding" eq "$(tstat jobs_run)/$(treq thumb hit)" "0/1"
+  check "restart: bytes identical to before" cmp -s "$T/rs-1.body" "$T/del2-thumb.before"
+}
+
+# ---- transcoding disabled: originals still work, derivatives are 406, capabilities say so ------------------------
+disabled_checks() { # disabled_checks <label> <cfg> <port>
+  local l="$1"
+  stop_daemon TERM 20
+  start_daemon "$2" "$3" || { echo "FATAL: daemon $l not ready"; return 1; }
+  local d1=${ID[jpg0]}
+  get "$T/off-$l-thumb" "/items/$d1/content?size=thumb"
+  check "$l: thumb → 406" eq "$(st "$T/off-$l-thumb")/$(errcode "$T/off-$l-thumb")" "406/NotAcceptable"
+  check "$l: 406 on auto format carries Vary: Accept" eq "$(hdr "$T/off-$l-thumb" vary)" Accept
+  get "$T/off-$l-orig" "/items/$d1/content"
+  check "$l: original JPEG still served byte-identical" eq "$(st "$T/off-$l-orig")" 200
+  check "$l: original bytes" cmp -s "$T/off-$l-orig.body" "$JPEG_FIXTURE"
+  check "$l: original keeps new Cache-Control" eq "$(hdr "$T/off-$l-orig" cache-control)" "$CC"
+  get "$T/off-$l-png" "/items/$d1/content?size=full&format=png"
+  check "$l: full PNG of a JPEG needs a derivative → 406" eq "$(st "$T/off-$l-png")" 406
+  get "$T/off-$l-heic" "/items/$H/content?size=full"
+  check "$l: HEIC size=full with */* needs a JPEG derivative → 406" eq "$(st "$T/off-$l-heic")" 406
+  get "$T/off-$l-heic-plain" "/items/$H/content"
+  check "$l: plain HEIC GET (no parameters) is the original, byte-identical" cmp -s "$T/off-$l-heic-plain.body" "$HEIC_FIXTURE"
+  get "$T/off-$l-nef-plain" "/items/$N/content" -H "Accept:"
+  check "$l: plain NEF GET without an Accept header is the original" cmp -s "$T/off-$l-nef-plain.body" "$NEF_FIXTURE"
+  check "$l: plain GETs carry no Vary" test -z "$(hdr "$T/off-$l-heic-plain" vary)$(hdr "$T/off-$l-nef-plain" vary)"
+  get "$T/off-$l-heic-acc" "/items/$H/content" -H "Accept: image/heic"
+  check "$l: HEIC with explicit image/heic → original" cmp -s "$T/off-$l-heic-acc.body" "$HEIC_FIXTURE"
+  get "$T/off-$l-heic-orig" "/items/$H/content?format=original"
+  check "$l: HEIC format=original → original" cmp -s "$T/off-$l-heic-orig.body" "$HEIC_FIXTURE"
+  get "$T/off-$l-mov" "/items/$M/content?size=thumb"
+  check "$l: video thumb is still 415 (415 before 406)" eq "$(st "$T/off-$l-mov")" 415
+  get "$T/off-$l-400" "/items/$d1/content?format=original&size=thumb"
+  check "$l: 400 before 406" eq "$(st "$T/off-$l-400")" 400
+  get "$T/off-$l-cap" "/capabilities"
+  check "$l: /capabilities reports enabled=false" jchk "$T/off-$l-cap.body" "d['image']['enabled'] is False"
+  fetch_stats
+  check "$l: /stats transcode.enabled=false" jchk "$T/stats.json" "d['transcode']['enabled'] is False"
+}
+section_disabled() {
+  write_cfg "$T/off.toml" "$P_OFF" main 8 $'[transcode]\nenabled = false'
+  disabled_checks explicit "$T/off.toml" "$P_OFF"
+  write_cfg "$T/nosec.toml" "$P_NOSEC" main 8 ""
+  disabled_checks no-section "$T/nosec.toml" "$P_NOSEC"
+  stop_daemon TERM 20
+}
+
+# ---- startup errors: exit 2 with a diagnostic ----------------------------------------------------------------------
+# expect_exit2 <name> <threads> <transcode-block with __ROOT__ (the config's target root) and __T__> [grep-pattern]
+expect_exit2() {
+  local root="$T/root-err-$1" block="${3//__ROOT__/$T/root-err-$1}"
+  mkdir -p "$root"
+  write_cfg "$T/err-$1.toml" "$P_ERR" "err-$1" "$2" "${block//__T__/$T}"
+  timeout 8 "$IMAGERD_BIN" "$T/err-$1.toml" >"$T/err-$1.out" 2>"$T/err-$1.err"
+  local rc=$?
+  check "startup $1: exit code 2" eq "$rc" 2
+  check "startup $1: diagnostic on stderr" grep -qi "${4:-transcode}" "$T/err-$1.err"
+}
+section_startup_errors() {
+  mkdir -p "$T/root-err-inside-root/cache" "$T/root-err-symlink-into-root/c"
+  expect_exit2 inside-root 8 $'[transcode]\nenabled = true\ncache_dir = "__ROOT__/cache"'
+  ln -s "$T/root-err-symlink-into-root" "$T/linkroot"
+  expect_exit2 symlink-into-root 8 $'[transcode]\nenabled = true\ncache_dir = "__T__/linkroot/c"'
+  expect_exit2 equals-root 8 $'[transcode]\nenabled = true\ncache_dir = "__ROOT__"'
+  expect_exit2 missing-dir 8 $'[transcode]\nenabled = true\ncache_dir = "__T__/does/not/exist"'
+  : > "$T/cache-is-a-file"
+  expect_exit2 not-a-directory 8 $'[transcode]\nenabled = true\ncache_dir = "__T__/cache-is-a-file"'
+  expect_exit2 absent-cache-dir 8 $'[transcode]\nenabled = true'
+  mkdir -p "$T/cache-err-threads" "$T/cache-err-range" "$T/cache-err-ok"
+  expect_exit2 threads-constraint 8 $'[transcode]\nenabled = true\nmax_concurrent = 4\nmax_waiting = 4\ncache_dir = "__T__/cache-err-threads"' "max_concurrent\|threads"
+  expect_exit2 range-max-concurrent 8 $'[transcode]\nenabled = true\nmax_concurrent = 0\ncache_dir = "__T__/cache-err-range"'
+  # boundary: max_concurrent + max_waiting = threads - 1 starts
+  write_cfg "$T/err-ok.toml" "$P_ERR" err-ok 8 $'[transcode]\nenabled = true\nmax_concurrent = 4\nmax_waiting = 3\ncache_dir = "'"$T"'/cache-err-ok"'
+  start_daemon "$T/err-ok.toml" "$P_ERR"
+  check "startup boundary: max_concurrent + max_waiting = threads - 1 starts" eq "$?" 0
+  stop_daemon TERM 20
+  check "startup boundary: clean exit 0" eq "$EXIT_RC" 0
+  check "startup creates r1/ and tmp/ in the cache dir" test -d "$T/cache-err-ok/r1" -a -d "$T/cache-err-ok/tmp"
+}

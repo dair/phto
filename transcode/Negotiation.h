@@ -30,7 +30,9 @@ struct Negotiation {
 ///    format (png for PNG sources, jpeg otherwise), then the other one; else 406.
 Negotiation negotiate(SourceFormat source, Preset size, FormatParam format, const Accept& accept) noexcept;
 
-/// Same, from raw request strings. Absent `size` = full, absent `format` = auto, absent `accept` = `*/*`.
+/// Same, from raw request strings. When BOTH `size` and `format` are absent the result is Original for every source
+/// (Unknown included) and `accept` is not consulted (no Vary): the pre-0023 contract of a plain GET. Otherwise an
+/// absent `size` = full, an absent `format` = auto, an absent `accept` = `*/*`.
 /// Parameter values are exact lowercase tokens; an unknown or empty value is a BadRequest (checked first).
 Negotiation negotiateRequest(
   SourceFormat source,

@@ -17,6 +17,8 @@ class ServiceShutdownTest: public CppUnit::TestFixture {
   CPPUNIT_TEST_SUITE(ServiceShutdownTest);
   CPPUNIT_TEST(testShutdownWithEverythingInFlightReturnsPromptly);
   CPPUNIT_TEST(testShutdownResultsAreNeverRemembered);
+  CPPUNIT_TEST(testBeginShutdownLetsARunningInteractiveJobFinish);
+  CPPUNIT_TEST(testAfterBeginShutdownNewGenerationIsRefusedButHitsAreServed);
   CPPUNIT_TEST(testShutdownCancelsARunningEagerJob);
   CPPUNIT_TEST(testRequestsAfterShutdownAreRefused);
   CPPUNIT_TEST(testShutdownOfAnIdleServiceIsPromptAndIdempotent);
@@ -75,8 +77,39 @@ public:
     AsyncGet waiter{*m_env, makeId(6)};
     CPPUNIT_ASSERT(waitUntil([&] { return m_env->svc->snapshot().waiting == 1; }));
     m_env->svc->beginShutdown();
-    CPPUNIT_ASSERT(leader.wait().status == TranscodeStatus::ShuttingDown);
     CPPUNIT_ASSERT(waiter.wait().status == TranscodeStatus::ShuttingDown);
+    // beginShutdown() is the soft stop: the running interactive leader is not cancelled; shutdown() is the hard stop.
+    CPPUNIT_ASSERT(m_env->svc->shutdown(in(5)));
+    CPPUNIT_ASSERT(leader.wait().status == TranscodeStatus::ShuttingDown);
+    CPPUNIT_ASSERT_EQUAL(std::uint64_t{0}, m_env->svc->snapshot().negativeEntries);
+  }
+
+  // Plan 0023 §8.3 / drain ruling: a request already RUNNING when the drain starts completes and publishes.
+  void testBeginShutdownLetsARunningInteractiveJobFinish() {
+    m_env->start();
+    m_env->jobs.holdAll();
+    AsyncGet leader{*m_env, makeId(14)};
+    CPPUNIT_ASSERT(m_env->jobs.waitStarted(1));
+    m_env->svc->beginShutdown();
+    CPPUNIT_ASSERT_EQUAL(std::uint64_t{1}, m_env->svc->snapshot().running);
+    CPPUNIT_ASSERT_EQUAL(0u, m_env->jobs.cancelSeen.load());
+    m_env->jobs.releaseAll();
+    const auto r = leader.wait();
+    CPPUNIT_ASSERT(r.status == TranscodeStatus::Generated);
+    CPPUNIT_ASSERT_EQUAL(0u, m_env->jobs.cancelSeen.load());
+    CPPUNIT_ASSERT_EQUAL(std::size_t{1}, regularFiles(m_env->cacheDir() / "r1").size());
+    CPPUNIT_ASSERT_EQUAL(std::uint64_t{0}, m_env->svc->snapshot().negativeEntries);
+    CPPUNIT_ASSERT(m_env->svc->shutdown(in(5)));
+  }
+
+  void testAfterBeginShutdownNewGenerationIsRefusedButHitsAreServed() {
+    m_env->start();
+    CPPUNIT_ASSERT(m_env->get(makeId(15)).ok());
+    m_env->svc->beginShutdown();
+    CPPUNIT_ASSERT(m_env->get(makeId(15)).status == TranscodeStatus::Hit);
+    const unsigned plans = m_env->jobs.planCalls.load();
+    CPPUNIT_ASSERT(m_env->get(makeId(16)).status == TranscodeStatus::ShuttingDown);
+    CPPUNIT_ASSERT_EQUAL(plans, m_env->jobs.planCalls.load());
     CPPUNIT_ASSERT_EQUAL(std::uint64_t{0}, m_env->svc->snapshot().negativeEntries);
   }
 

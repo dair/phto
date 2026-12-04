@@ -151,6 +151,7 @@ check "content: Content-Type image/jpeg" test "$(hdr $T/full.hdr Content-Type)" 
 check "content: Content-Length equals fixture size" test "$(hdr $T/full.hdr Content-Length)" = "$SIZE"
 check "content: Accept-Ranges bytes" test "$(hdr $T/full.hdr Accept-Ranges)" = "bytes"
 check "content: ETag is the quoted id" test "$(hdr $T/full.hdr ETag)" = "\"$ID\""
+check "content: Cache-Control has a freshness lifetime" test "$(hdr $T/full.hdr Cache-Control)" = "private, max-age=31536000, immutable"
 
 http "$T/mfull" -H "$AUTH" "$BASE_URL/items/$MID/content"
 check "GET .mov content → 200" test "$(cat $T/mfull.status)" = 200

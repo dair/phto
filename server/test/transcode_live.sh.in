@@ -1,0 +1,218 @@
+# server/test/transcode_live.sh.in — the other-daemon sections of server_transcode_test: eager thumbnails, 413, 503 busy,
+# drain with a transcode in flight (TC-E06, E09, E10 partly). Sourced by test_transcode.sh.in.
+#
+# Determinism of the 503 and drain scenarios (no sleeps, no timing guesses):
+#   * max_concurrent = 1 and max_waiting = 0, [server].threads = 4 (1 + 0 < 4), so exactly one job can run and a second
+#     DIFFERENT key is refused at once.
+#   * The slow job is the real 12 MP HEIC fixture at size=full/format=png (decode + PNG encode, seconds). The test polls
+#     the admin /metrics gauge phto_transcode_running until it reads 1: that proves the slot is held. Only then are
+#     the competing requests sent.
+#   * If the slow job could have finished before the probe (the 503 was not seen), the attempt is discarded and the next
+#     slow key is tried (3 different keys); a test that never holds the slot FAILS instead of passing vacuously.
+#   * Same-key followers (single-flight) are asserted by outcome that is true whether or not the leader has finished:
+#     both responses are 200 with identical bytes and exactly ONE job ran.
+
+running_is_1() { [ "$(prom phto_transcode_running)" = 1 ]; }
+idle_gauges() { [ "$(prom phto_transcode_running)/$(prom phto_transcode_waiting)/$(prom phto_transcode_reserved_bytes)" = "0/0/0" ]; }
+no_cache_files_for() { [ -z "$(find "$CACHE/r1" -name "$1.*" 2>/dev/null)" ]; }
+
+# ---- eager thumbnails (§8.3) ------------------------------------------------------------------------------------
+section_eager() {
+  local ej ep eh q0 j0
+  gen jpeg "$G/eager1.jpg" 640 480
+  gen png "$G/eager2.png" 400 300
+  write_cfg "$T/eager.toml" "$P_EAGER" eager 8 "$(transcode_block eager true)"
+  CACHE="$T/cache-eager"
+  stop_daemon TERM 20
+  start_daemon "$T/eager.toml" "$P_EAGER" || { echo "FATAL: eager daemon not ready"; return 1; }
+  up eager-j "$G/eager1.jpg" eager1.jpg; up eager-p "$G/eager2.png" eager2.png; up eager-h "$HEIC_FIXTURE" eager3.heic
+  up eager-m "$MOV_FIXTURE" eager4.mov;   up eager-a "$AAE_FIXTURE" IMG_0002.aae
+  ej=${ID[eager-j]}; ep=${ID[eager-p]}; eh=${ID[eager-h]}
+  local w=1 # once the first thumb never appears (eager broken) the remaining waits are cut short
+  wait_for 20 file_ok "$(cpath "$ej" thumb jpg)" && w=1 || w=0
+  check "eager: JPEG thumb appears without any GET" test "$w" = 1
+  check "eager: PNG thumb is a PNG" wait_for $((w ? 20 : 1)) file_ok "$(cpath "$ep" thumb png)"
+  check "eager: HEIC thumb is a JPEG" wait_for $((w ? 60 : 1)) file_ok "$(cpath "$eh" thumb jpg)"
+  check "eager: three jobs queued, none for video/AAE" wait_for $((w ? 20 : 1)) stat_is eager_queued 3
+  check "eager: three jobs ran" wait_for $((w ? 60 : 1)) stat_is jobs_run 3
+  check "eager: no request was served, so no hit/miss counted" eq "$(treq thumb hit)/$(treq thumb miss)" "0/0"
+  check "eager: JPEG thumb is 512x384 baseline" eq "$(dims "$(cpath "$ej" thumb jpg)")/$(pinfo "$(cpath "$ej" thumb jpg)" progressive)" "512x384/0"
+  check "eager: PNG thumb keeps its size (400x300, never upscaled)" eq "$(dims "$(cpath "$ep" thumb png)")" "400x300"
+  check "eager: no derivative for the MOV" no_cache_files_for "${ID[eager-m]}"
+  check "eager: no derivative for the AAE" no_cache_files_for "${ID[eager-a]}"
+  q0=$(tstat eager_queued); j0=$(tstat jobs_run)
+  get "$T/eg-1" "/items/$ej/content?size=thumb"
+  check "eager: the first GET is a hit with identical bytes" eq "$(st "$T/eg-1")/$(treq thumb hit)" "200/1"
+  check "eager: GET served the eagerly generated file" cmp -s "$T/eg-1.body" "$(cpath "$ej" thumb jpg)"
+  check "eager: a hit enqueues nothing and runs no job" eq "$(tstat eager_queued)/$(tstat jobs_run)" "$q0/$j0"
+  rm -f "$(cpath "$ej" thumb jpg)"
+  upload "$T/eg-dup" "$G/eager1.jpg" eager1.jpg
+  check "eager: duplicate upload is not a new item (not 201)" test "$(st "$T/eg-dup")" != 201
+  head -c 4096 /dev/urandom > "$T/broken.jpg"
+  upload "$T/eg-bad" "$T/broken.jpg" broken.jpg
+  check "eager: invalid upload is rejected (4xx)" test "$(st "$T/eg-bad")" -ge 400
+  sleep 3 # negative check: give a (wrongly) queued job time to run
+  check "eager: duplicate/invalid uploads enqueued nothing" eq "$(tstat eager_queued)/$(tstat jobs_run)" "$q0/$j0"
+  check "eager: duplicate upload did not regenerate the removed thumb" absent "$(cpath "$ej" thumb jpg)"
+}
+
+# ---- 413: pixel cap and memory budget ---------------------------------------------------------------------------
+tl_case() { # tl_case <label> <key> <query>
+  get "$T/tl-$1" "/items/${ID[$2]}/content$3"
+  check "$1: 413" eq "$(st "$T/tl-$1")" 413
+  check "$1: code TooLarge, JSON" eq "$(errcode "$T/tl-$1")/$(hdr "$T/tl-$1" content-type)" "TooLarge/application/json"
+}
+section_too_large() {
+  write_cfg "$T/big.toml" "$P_BIG" big 8 "$(transcode_block big false 'max_source_megapixels = 1')"
+  CACHE="$T/cache-big"
+  stop_daemon TERM 20
+  start_daemon "$T/big.toml" "$P_BIG" || { echo "FATAL: big daemon not ready"; return 1; }
+  up jpg0 "$JPEG_FIXTURE" jpg0.jpg; up big "$G/big.jpg" big.jpg; up heic "$HEIC_FIXTURE" photo.heic; up nef "$NEF_FIXTURE" photo.nef
+  tl_case jpeg-4.7mp-thumb big "?size=thumb&format=jpeg"
+  tl_case jpeg-4.7mp-thumb-again big "?size=thumb&format=jpeg"
+  tl_case jpeg-4.7mp-preview-png big "?size=preview&format=png"
+  tl_case heic-12mp-preview heic "?size=preview&format=jpeg"
+  tl_case nef-6mp-thumb nef "?size=thumb&format=jpeg"
+  check "413: counted as too_large (5 requests)" eq "$(prom phto_rendition_requests_total result=too_large)" 5
+  check "413: nothing was published" eq "$(cache_files)" 0
+  get "$T/tl-ok" "/items/${ID[jpg0]}/content?size=thumb"
+  check "under the cap: still served" eq "$(st "$T/tl-ok")" 200
+  get "$T/tl-orig-big" "/items/${ID[big]}/content"
+  check "originals are unaffected by the cap" cmp -s "$T/tl-orig-big.body" "$G/big.jpg"
+  get "$T/tl-orig-heic" "/items/${ID[heic]}/content?format=original"
+  check "HEIC original unaffected" cmp -s "$T/tl-orig-heic.body" "$HEIC_FIXTURE"
+
+  write_cfg "$T/budget.toml" "$P_BUDGET" budget 8 "$(transcode_block budget false 'max_memory_mb = 1')"
+  CACHE="$T/cache-budget"
+  stop_daemon TERM 20
+  start_daemon "$T/budget.toml" "$P_BUDGET" || { echo "FATAL: budget daemon not ready"; return 1; }
+  up heic "$HEIC_FIXTURE" photo.heic; up nef "$NEF_FIXTURE" photo.nef
+  tl_case budget-heic-full heic "?size=full&format=jpeg"
+  tl_case budget-heic-thumb heic "?size=thumb&format=jpeg"
+  tl_case budget-nef-preview nef "?size=preview&format=jpeg"
+  check "budget: nothing published" eq "$(cache_files)" 0
+  check "budget: idle gauges stay zero (reservation never taken)" idle_gauges
+}
+
+# ---- 503 busy + single flight (TC-E06) ------------------------------------------------------------------------
+# The slow job is the 12 MP HEIC fixture rendered at size=full/format=png (decode + PNG encode, about 2.5 s on the
+# development host; a flat synthetic image is far too fast). Probes are sent back-to-back with NO assertions in between; whether the slot was held for the whole burst
+# is decided afterwards from the gauge: if it still reads 1, the slot was busy during every probe.
+start_slow() { # start_slow <id> <query> → SLOW_PID; result in $T/slow.*
+  curl --silent --max-time 90 -D "$T/slow.hdr" -o "$T/slow.body" -w '%{http_code}' -H "$AUTH" \
+    "$BASE/items/$1/content$2" >"$T/slow.status" 2>/dev/null &
+  SLOW_PID=$!
+}
+section_busy() {
+  local q sz ok=0 j0 held
+  write_cfg "$T/busy.toml" "$P_BUSY" busy 4 "$(transcode_block busy false 'max_concurrent = 1' 'max_waiting = 0')"
+  CACHE="$T/cache-busy"
+  stop_daemon TERM 20
+  start_daemon "$T/busy.toml" "$P_BUSY" || { echo "FATAL: busy daemon not ready"; return 1; }
+  up jpg0 "$JPEG_FIXTURE" jpg0.jpg; up png0 "$PNG_FIXTURE" png0.png; up heic "$HEIC_FIXTURE" photo.heic
+  up big "$G/big.jpg" big.jpg
+  get "$T/bz-warm" "/items/${ID[jpg0]}/content?size=thumb&format=jpeg"
+  check "busy setup: a warm cache entry exists" eq "$(st "$T/bz-warm")" 200
+  for q in "?size=full&format=png" "?size=preview&format=png" "?size=full&format=jpeg"; do
+    sz=full; [[ "$q" == *preview* ]] && sz=preview
+    j0=$(prom phto_transcode_duration_seconds_count source=heic size=$sz); [ "$j0" = missing ] && j0=0
+    start_slow "${ID[heic]}" "$q"
+    wait_for 30 running_is_1 || { wait "$SLOW_PID" 2>/dev/null; echo "NOTE: $q: job never seen running"; continue; }
+    # --- burst: ONE curl process, ONE keep-alive connection, six requests back to back. A Crow worker blocked by the
+    # slow job also stalls the connections pinned to its io_context (plan 0023 §8.3), so a connection may land on the
+    # blocked context: the burst has a 2 s budget and is repeated on a NEW connection (up to 8 times) while the slow
+    # request is still unanswered. ---
+    local u="$BASE/items" out try
+    for try in 1 2 3 4 5 6 7 8; do
+      mapfile -t out < <(curl --silent --max-time 2 -H "$AUTH" -w '%{http_code}\n' \
+        -D "$T/bz-1.hdr" -o "$T/bz-1.body" "$u/${ID[big]}/content?size=thumb&format=jpeg" --next --silent --max-time 2 -H "$AUTH" -w '%{http_code}\n' \
+        -D "$T/bz-2.hdr" -o "$T/bz-2.body" "$u/${ID[png0]}/content?size=thumb&format=png" --next --silent --max-time 2 -H "$AUTH" -w '%{http_code}\n' \
+        -D "$T/bz-hit.hdr" -o "$T/bz-hit.body" "$u/${ID[jpg0]}/content?size=thumb&format=jpeg" --next --silent --max-time 2 -H "$AUTH" -w '%{http_code}\n' \
+        -D "$T/bz-orig.hdr" -o "$T/bz-orig.body" "$u/${ID[jpg0]}/content" --next --silent --max-time 2 -H "$AUTH" -H "Accept: image/heic" -w '%{http_code}\n' \
+        -D "$T/bz-heic.hdr" -o "$T/bz-heic.body" "$u/${ID[heic]}/content" --next --silent --max-time 2 -w '%{http_code}\n' \
+        -D "$T/bz-health.hdr" -o "$T/bz-health.body" "$BASE/health")
+      echo "${out[0]:-000}" >"$T/bz-1.status"; echo "${out[1]:-000}" >"$T/bz-2.status"; echo "${out[2]:-000}" >"$T/bz-hit.status"
+      echo "${out[3]:-000}" >"$T/bz-orig.status"; echo "${out[4]:-000}" >"$T/bz-heic.status"; echo "${out[5]:-000}" >"$T/bz-health.status"
+      [ "$(cat "$T/bz-1.status")$(cat "$T/bz-2.status")" = 503503 ] && break
+      kill -0 "$SLOW_PID" 2>/dev/null || break
+    done
+    # The attempt counts only if BOTH probes were refused: a 503 is itself proof that the slot was busy when it was
+    # decided (a burst stalled behind the blocked worker would come back 200 after the job). A /metrics poll here
+    # could stall the same way, so the gauge is not used.
+    held=0; [ "$(cat "$T/bz-1.status")$(cat "$T/bz-2.status")" = 503503 ] && held=1
+    # --- end of burst. The same-key follower starts LAST: it blocks a Crow worker for the job's remaining time (plan
+    # 0023 §8.3), which could otherwise stall the probes above. Whether it joins the flight or hits the finished file,
+    # the outcome asserted below is the same: 200, identical bytes, one job.
+    http "$T/bz-follow" -H "$AUTH" "$BASE/items/${ID[heic]}/content$q" & FOLLOW_PID=$!
+    wait "$FOLLOW_PID" 2>/dev/null
+    wait "$SLOW_PID" 2>/dev/null
+    if [ "$held" = 1 ]; then ok=1; break; fi
+    echo "NOTE: $q: the slow job finished before the burst ended; trying the next key"
+  done
+  check "busy: the single slot was held while the probes were decided (attempts exhausted otherwise)" eq "$ok" 1
+  check "busy: a different key → 503" eq "$(st "$T/bz-1")" 503
+  check "busy: Retry-After: 2" eq "$(hdr "$T/bz-1" retry-after)" 2
+  check "busy: code ServiceUnavailable, JSON" eq "$(errcode "$T/bz-1")/$(hdr "$T/bz-1" content-type | head -1)" "ServiceUnavailable/application/json"
+  check "busy: a second different key → 503 + Retry-After: 2" eq "$(st "$T/bz-2")/$(hdr "$T/bz-2" retry-after)" "503/2"
+  check "busy: a cache hit is still served" eq "$(st "$T/bz-hit")" 200
+  check "busy: originals are still served" cmp -s "$T/bz-orig.body" "$JPEG_FIXTURE"
+  check "busy: the HEIC original is still served" cmp -s "$T/bz-heic.body" "$HEIC_FIXTURE"
+  check "busy: /health answers" eq "$(st "$T/bz-health")" 200
+  check "single-flight: leader 200" eq "$(cat "$T/slow.status")" 200
+  check "single-flight: follower of the same key 200 (waited, not 503)" eq "$(st "$T/bz-follow")" 200
+  check "single-flight: identical bytes" cmp -s "$T/slow.body" "$T/bz-follow.body"
+  # keyed by (source=heic, size): probes that stalled behind the blocked worker may run their own jobs later
+  check "single-flight: exactly one HEIC job generated for the key (leader; follower shared or hit)" eq \
+    "$(prom phto_transcode_duration_seconds_count source=heic size=$sz)" "$((j0 + 1))"
+  check "single-flight: result is a decodable upright 3024x4032 image" eq "$(dims "$T/slow.body")" 3024x4032
+  check "busy: gauges return to zero after the job" wait_for 10 idle_gauges
+  check "busy: counted (busy >= 2) and NOT counted as failed" eq \
+    "$([ "$(prom phto_rendition_requests_total result=busy)" -ge 2 ] && echo ok)/$(prom phto_rendition_requests_total result=failed)" "ok/0"
+  get "$T/bz-retry" "/items/${ID[big]}/content?size=thumb&format=jpeg"
+  check "busy is not remembered: the refused key succeeds once capacity is free" eq "$(st "$T/bz-retry")" 200
+  check "busy retry published the file" file_ok "$(cpath "${ID[big]}" thumb jpg)"
+}
+
+# ---- drain with a transcode in flight (TC-E09; team-lead ruling 2026-12-04) -----------------------------------------
+# A request already RUNNING when SIGTERM arrives completes with 200 and a complete image; a request still waiting for
+# admission gets 503 + Retry-After: 2 (ShuttingDown); the daemon exits 0 within the drain timeout.
+section_drain() {
+  local attempt alive=0 walive=0 t0=0 rc="" status q="?size=full&format=png" wpid
+  write_cfg "$T/drain.toml" "$P_DRAIN" drain 8 "$(transcode_block drain false 'max_concurrent = 1' 'max_waiting = 1')" "drain_timeout_s = 20"
+  CACHE="$T/cache-drain"
+  stop_daemon TERM 20
+  start_daemon "$T/drain.toml" "$P_DRAIN" || { echo "FATAL: drain daemon not ready"; return 1; }
+  up heic "$HEIC_FIXTURE" photo.heic; up big "$G/big.jpg" big.jpg
+  # up to two attempts to catch the job in flight (the cache is emptied between them so the key is cold again)
+  for attempt in 1 2; do
+    alive=0; walive=0
+    [ "$attempt" = 1 ] || { rm -rf "$CACHE/r1" "$CACHE/tmp"; mkdir -p "$CACHE/r1" "$CACHE/tmp"; start_daemon "$T/drain.toml" "$P_DRAIN" || return 1; }
+    start_slow "${ID[heic]}" "$q"
+    wait_for 30 running_is_1 || { echo "NOTE: drain attempt $attempt: job never observed running"; wait "$SLOW_PID"; stop_daemon TERM 20; continue; }
+    # a second request for a different key queues for admission (max_waiting = 1)
+    curl --silent --max-time 90 -D "$T/dw.hdr" -o "$T/dw.body" -w '%{http_code}' -H "$AUTH" \
+      "$BASE/items/${ID[big]}/content?size=thumb&format=jpeg" >"$T/dw.status" 2>/dev/null &
+    wpid=$!
+    sleep 0.4 # the waiter has no observable state except "unanswered"; it cannot finish before the leader does
+    kill -0 "$SLOW_PID" 2>/dev/null && alive=1
+    kill -0 "$wpid" 2>/dev/null && walive=1
+    t0=$(now_s)
+    stop_daemon TERM 40
+    rc=$EXIT_RC
+    wait "$SLOW_PID" 2>/dev/null; wait "$wpid" 2>/dev/null
+    [ "$alive$walive" = 11 ] && break
+    echo "NOTE: drain attempt $attempt: job or waiter already answered before SIGTERM; retrying"
+  done
+  status=$(cat "$T/slow.status")
+  check "drain: the transcode was running and a second request was waiting when SIGTERM arrived" eq "$alive$walive" 11
+  check "drain: daemon exits 0" eq "$rc" 0
+  check "drain: exit within the drain timeout" test "$(( $(now_s) - t0 ))" -le 25
+  check "drain: the running transcode completes with 200" eq "$status" 200
+  check "drain: the 200 body is a complete PNG of the full size" eq "$(pinfo "$T/slow.body" format)/$(dims "$T/slow.body")" "png/3024x4032"
+  check "drain: the response equals the published cache file" cmp -s "$T/slow.body" "$(cpath "${ID[heic]}" full png)"
+  check "drain: the waiting request gets 503" eq "$(cat "$T/dw.status")" 503
+  check "drain: the 503 carries Retry-After 2 and the JSON envelope" eq "$(hdr "$T/dw" retry-after)/$(errcode "$T/dw")" "2/ServiceUnavailable"
+  check "drain: no partial file left in tmp/" eq "$(find "$CACHE/tmp" -type f | wc -l)" 0
+  check "drain: every published file is complete (decodes)" bash -c \
+    "for f in \$(find '$CACHE/r1' -type f); do '$PROBE' info \"\$f\" >/dev/null || exit 1; done"
+}

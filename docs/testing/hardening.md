@@ -12,7 +12,7 @@ Contract knobs (body cap 65536, per-IP limit 20, per-login limit 5, code names, 
 
 | Group | Criteria |
 |-------|----------|
-| Headers: nosniff on every route family (health, login, items list/get/upload, content, tags, item tags, users, stats) and on 400/401/403/404/409/413 + unknown route; `no-store` on JSON; content `private, immutable` and not `no-store` | headers |
+| Headers: nosniff on every route family (health, login, items list/get/upload, content, tags, item tags, users, stats) and on 400/401/403/404/409/413 + unknown route; `no-store` on JSON; content `private, max-age=31536000, immutable` and not `no-store` | headers |
 | `/stats`: exact keys, integer counts; correct after uploads, duplicate upload, MOV upload, item delete, tag create/delete; 401 without/invalid token; admin allowed | /stats |
 | Validation: NUL / 0x1F / 0x7F / newline / tab (raw and `\u` escaped), invalid UTF-8 (0xFF, truncated, overlong, surrogate) in JSON bodies for POST /tags, PUT and POST /items/{id}/tags; same via percent-encoding in `DELETE /tags/…`, `DELETE /items/{id}/tags/…`, `GET /items?tags=` (single and in a list). DB1/DB2 row counts unchanged; valid UTF-8 still accepted | validation |
 | Pagination: `limit` 501/0/-1/huge and `offset` -1 → 400 and `limit=500` → 200 on /items, /tags, /users | bounded pagination |

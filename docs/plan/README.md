@@ -60,7 +60,7 @@ Each plan carries its own `Status` line; this table is a summary. Per-plan desig
 | 0019 DELETE, 0020 TIMESTAMPS | Implemented |
 | 0021 REORGANIZATION | Implemented (settings hygiene done 2026-10-31) |
 | 0022 SERVER (Phase 2) | Implemented (incl. JSON access log, request ids); see [API](../user/API.md), [DEPLOYMENT](../user/DEPLOYMENT.md) |
-| [0023 TRANSCODING](0023.TRANSCODING.md) | Steps 1–5 implemented (negotiation, pixels, JPEG/PNG, HEIC/NEF, pipeline with measured memory); steps 6–11 planned; video deferred |
+| [0023 TRANSCODING](0023.TRANSCODING.md) | Steps 1–8 implemented (library, pipeline, cache/service, server wiring with eager thumbnails: renditions live on `/items/{id}/content`); steps 9–11 planned; video deferred |
 | [0024 E2E_TESTING](0024.E2E_TESTING.md) | Local Linux suite implemented; see [coverage and limits](../testing/e2e.md) |
 | [0025 E2E_REMAINING](0025.E2E_REMAINING.md) | Local follow-up coverage implemented; [28-scenario results and limits](../testing/e2e-followup.md) |
 | [0026 E2E_RECOVERY_AND_GAPS](0026.E2E_RECOVERY_AND_GAPS.md) | Local additions validated, including hour soak; [27-family results and remaining limits](../testing/e2e-next.md) |
@@ -68,6 +68,6 @@ Each plan carries its own `Status` line; this table is a summary. Per-plan desig
 
 ## Next work
 
-1. **[0023 TRANSCODING](0023.TRANSCODING.md)** — steps 1–5 implemented (library and pipeline); cache and service (step 6) next. [0027](0027.TRANSCODING_TESTING.md) defines additional testing alongside each step.
+1. **[0023 TRANSCODING](0023.TRANSCODING.md)** — steps 1–8 implemented (renditions and eager thumbnails served by imagerd when `[transcode] enabled = true`); browser media URLs (step 9) next. [0027](0027.TRANSCODING_TESTING.md) defines additional testing alongside each step.
 2. **[0011 ARCHIVES](0011.ARCHIVES.md)** — needs a decision on which archive library to use before implementation (the project allows no new libraries without discussion).
 3. **Measure decoder memory:** rendition decode paths are measured and the estimates calibrated (0023 step 5; [DEPLOYMENT.md "Rendition memory"](../user/DEPLOYMENT.md)). Still open: the ingest validator decoders and 4K HEVC MOV, and a real 45 MP NEF (the large-raw figures are extrapolated from a 6 MP file).

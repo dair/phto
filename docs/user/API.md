@@ -12,7 +12,7 @@ All request and response bodies are JSON (`Content-Type: application/json`) exce
 - [Pagination](#pagination)
 - [Validation rules](#validation-rules)
 - [Common response headers](#common-response-headers)
-- Endpoints: [health](#get-health), [stats](#get-stats), [metrics](#get-metrics), [auth](#post-authlogin), [users](#get-users), [items](#put-items), [item tags](#get-itemsidtags), [global tags](#get-tags)
+- Endpoints: [health](#get-health), [stats](#get-stats), [metrics](#get-metrics), [capabilities](#get-capabilities), [auth](#post-authlogin), [users](#get-users), [items](#put-items), [item tags](#get-itemsidtags), [global tags](#get-tags)
 - [curl walkthrough](#curl-walkthrough)
 - [Differences from plan 0022](#differences-from-plan-0022)
 
@@ -62,13 +62,14 @@ Every error produced by a handler or the auth/size middleware is:
 | 401 | `Unauthorized` | Missing/invalid/expired token, deleted or disabled user, wrong credentials |
 | 403 | `Forbidden` | Admin required; account disabled (login) |
 | 404 | `NotFound` | Item, tag, or user does not exist |
+| 406 | `NotAcceptable` | `GET /items/{id}/content`: `Accept` admits no producible representation, or a rendition was requested while transcoding is disabled |
 | 409 | `Conflict` | Duplicate user or tag; ambiguous AAE sidecar |
 | 409 | `LastAdmin` | Operation would leave no enabled admin |
-| 413 | `TooLarge` | JSON body over 64 KiB; upload over `max_upload_mb`; per-format size limit |
-| 415 | `UnsupportedFormat` | Upload extension/format not supported |
+| 413 | `TooLarge` | JSON body over 64 KiB; upload over `max_upload_mb`; per-format size limit; rendition source over the pixel cap or memory budget |
+| 415 | `UnsupportedFormat` | Upload extension/format not supported; `thumb`/`preview` of a video or AAE item |
 | 429 | `TooManyRequests` | Login / password-change throttle (with `Retry-After`) |
 | 500 | `Internal` | Storage, database, or config error; unexpected exception |
-| 503 | `ServiceUnavailable` | Server is shutting down (draining) and the request started after the signal; sent with `Retry-After: <drain_timeout_s>` and `Connection: close`. Applies to every route including `GET /health` |
+| 503 | `ServiceUnavailable` | Server is shutting down (draining) and the request started after the signal; sent with `Retry-After: <drain_timeout_s>` and `Connection: close`. Applies to every route including `GET /health`. Also `GET /items/{id}/content` when the rendition queue is full or the wait expired (`Retry-After: 2`) |
 
 Facade `ErrorCode` mapping (`server/Json.cpp:19`): `BrokenFile`->400/`BrokenFile`, `DuplicateFile`->409/`Conflict`, `UnsupportedFormat`->415, `FileNotFound`->404/`NotFound`, `StorageError`/`DatabaseError`/`ConfigError`->500/`Internal`, `AmbiguousSidecar`->409/`Conflict`, `TooLarge`->413.
 
@@ -104,7 +105,7 @@ Out-of-range or non-numeric values return `400 BadRequest` (no clamping). Only `
 Added to every response by the middleware (`server/AuthMiddleware.h:60`):
 
 - `X-Content-Type-Options: nosniff`
-- `Cache-Control: no-store`, unless the handler set one (only item content does)
+- `Cache-Control: no-store`, unless the handler set one (only successful item content does)
 - `X-Request-Id`: the request's id. A client-supplied `X-Request-Id` matching `^[A-Za-z0-9._-]{1,64}$` is echoed; otherwise the server generates a 32-character hex id. Also present on early rejects (`413`, `401` on `PUT /items`). For paths that match no route (`404` from Crow), a client-supplied value is ignored and a generated id is always returned. The id is recorded in the [JSON access log](DEPLOYMENT.md#request-ids).
 
 ## Endpoints
@@ -127,7 +128,7 @@ Auth: Bearer. The response grows for admins.
 {"imageCount":1234,"tagCount":17}
 ```
 
-For an admin, the same two fields plus a `server` and a `library` section (all values below are illustrative; field names and structure come from `server/ServerMetrics.cpp`):
+For an admin, the same two fields plus a `server`, a `library` and a `transcode` section (all values below are illustrative; field names and structure come from `server/ServerMetrics.cpp`):
 
 ```json
 {
@@ -165,6 +166,7 @@ For an admin, the same two fields plus a `server` and a `library` section (all v
 - `rejected_total` counts every `401`, `413` and `429` response. `logins_total` counts `POST /auth/login` answered `200` (success) or `401`/`403` (failure). `upload_bytes_total` counts bytes accepted into the upload spool, including uploads later rejected by validation.
 - Histogram `buckets` are cumulative, `le` is in seconds, and the last bucket is `"+Inf"`. Early `413` rejections are counted in `requests` but not in `request_duration` or `in_flight_requests`.
 - `library` mirrors `Imager::metrics()` with its snake_case names (`images_added`, `validate`, `hash`, ...); see [Metrics and Monitoring](metrics.md) for the list. Library histograms use the same bucket layout (100 ns to 30 s, then `+Inf`).
+- `transcode` is `{"enabled":false}` when `[transcode]` is disabled. When enabled it holds `enabled: true`, `requests` (`thumb`/`preview`/`full` x `original`, `hit`, `miss`, `not_modified`, `busy`, `too_large`, `failed`, `unsupported`), `jobs_run`, the gauges `running`, `waiting`, `reserved_bytes`, `cache_bytes`, `cache_files`, `negative_entries`, the counters `evictions`, `write_failures`, `untagged_wide_gamut`, `eager_queued`, `eager_dropped`, and `duration` (a histogram per `source` x `size` that has samples, same bucket layout as `request_duration`). See [Metrics](metrics.md#rendition-metrics-imagerd).
 - Nothing user-identifying is recorded (no logins, item ids, IPs or concrete paths).
 
 Errors: `401 Unauthorized`, `500 Internal`.
@@ -205,6 +207,11 @@ Metric families:
 | `phto_uptime_seconds` | gauge | |
 | `phto_process_resident_memory_bytes` | gauge | (VmRSS from `/proc/self/status`; 0 where unavailable) |
 | `phto_process_resident_memory_peak_bytes` | gauge | (VmHWM) |
+| `phto_rendition_requests_total` | counter | `size` = `thumb`, `preview`, `full`; `result` = `original`, `hit`, `miss`, `not_modified`, `busy`, `too_large`, `failed`, `unsupported` |
+| `phto_transcode_duration_seconds` | histogram | `source` = `jpeg`, `png`, `heic`, `nef`; `size`; `le` (generated renditions only) |
+| `phto_transcode_running`, `phto_transcode_waiting`, `phto_transcode_reserved_bytes` | gauge | rendition jobs running / waiting for admission / memory reserved |
+| `phto_derivative_cache_bytes`, `phto_derivative_cache_files` | gauge | derivative cache size |
+| `phto_derivative_evictions_total`, `phto_derivative_write_failures_total`, `phto_transcode_untagged_wide_gamut_total`, `phto_transcode_jobs_total`, `phto_transcode_eager_queued_total`, `phto_transcode_eager_dropped_total` | counter | |
 | `phto_library_<name>_total` | counter | one per library counter |
 | `phto_library_<name>` | gauge | one per library gauge |
 | `phto_library_<name>_seconds` | histogram | one per library histogram |
@@ -332,27 +339,83 @@ Auth: Bearer. `200` single item object as above. Errors: `400` (id format), `401
 
 ### GET /items/{id}/content
 
-Auth: Bearer. Returns the file bytes.
+Auth: Bearer. Returns the stored file or, when asked (or when the client cannot display the stored format), a **rendition**: a resized, re-encoded JPEG or PNG ([plan 0023](../plan/0023.TRANSCODING.md)). `HEAD` takes the same path as `GET` (and may therefore generate a rendition).
+
+Query parameters (exact lowercase tokens; anything else, including an empty value, is `400`):
+
+| Parameter | Values | Default |
+|-----------|--------|---------|
+| `size` | `thumb` (long edge 512 px), `preview` (2048 px), `full` (source size, never upscaled) | `full` |
+| `format` | `auto`, `jpeg`, `png`, `original` | `auto` |
+
+**Backward compatible:** a request with neither `size` nor `format` returns the original bytes of every item, exactly as before renditions existed, whether or not transcoding is enabled; `Accept` is not consulted and there is no `Vary`. Negotiation applies as soon as either parameter is present, so browsers and apps that want a displayable image should pass `?size=` (or `?format=auto`); `?size=full` alone consults `Accept` for the format.
+
+`format=original` requires `size=full` (else `400`). Precedence: `?format` > `Accept` > server default. `Accept` is consulted only for an image with `format=auto`; an absent or unusable `Accept` means `*/*`, and wildcards admit only `image/jpeg` and `image/png` (never HEIC or NEF).
+
+The table applies when at least one of the two parameters is present (for `size=full` with `format=auto`, i.e. `?size=full` or `?format=auto`):
+
+| Source | `size=full`, `format=auto` | `thumb` / `preview` |
+|--------|----------------------------|---------------------|
+| JPEG, PNG | the original | JPEG derivative of a JPEG, PNG of a PNG |
+| HEIC/HEIF | the original if `Accept` lists `image/heic` (or `image/heif`) explicitly, else a JPEG derivative | JPEG |
+| NEF | JPEG derivative (the raw file is served only with `format=original`) | JPEG |
+| MOV, MP4, AAE | the original | `415` |
+
+`format=jpeg|png` gives the original if `size=full` and the stored file already has that format, otherwise a derivative. A derivative is switched to the other of JPEG/PNG by `?format=` or `Accept` (alpha is composited on white for JPEG).
 
 Request headers:
 
 | Header | Behaviour |
 |--------|-----------|
-| `Range: bytes=a-b`, `bytes=a-`, `bytes=-n` | Single range only. Malformed or multi-range headers are ignored and the full file is returned with 200. |
-| `If-None-Match` | Matches `"<id>"` (weak `W/` prefix tolerated), lists, or `*`; gives 304. |
+| `Range: bytes=a-b`, `bytes=a-`, `bytes=-n` | Single range only, for originals and renditions alike. Malformed or multi-range headers are ignored and the full body is returned with 200. |
+| `If-None-Match` | Matches the response's `ETag` (weak `W/` prefix tolerated), lists, or `*`; gives 304. For a rendition it is evaluated before generation, so a revalidation never decodes. |
+| `Accept` | See above. |
 
 | Status | Meaning | Headers |
 |--------|---------|---------|
-| 200 | Full file, streamed | `Content-Type`, `Accept-Ranges: bytes`, `ETag: "<id>"`, `Cache-Control: private, immutable` |
+| 200 | Full body (file streamed) | `Content-Type`, `Accept-Ranges: bytes`, `ETag`, `Cache-Control: private, max-age=31536000, immutable`, `Vary: Accept` when `Accept` was consulted |
 | 206 | Partial content | as 200 plus `Content-Range: bytes first-last/size` |
-| 304 | `If-None-Match` matched | `ETag`, `Cache-Control: private, immutable` |
+| 304 | `If-None-Match` matched | `ETag`, `Cache-Control`, `Vary` as for 200 |
 | 416 | Range start beyond end of file, or zero-length suffix | `Content-Range: bytes */size`, `Accept-Ranges: bytes` |
 
-Each 206 is capped at 8 MiB (8388608 bytes): a longer request is truncated and `Content-Range` reports the bytes actually sent, so clients must continue from `last+1`. The conditional check precedes the file-size check.
+- `ETag` of an original is `"<id>"`; of a rendition `"<id>.<size>.<jpg|png>.r1"` (`r1` is the pipeline revision, also reported by [`/capabilities`](#get-capabilities)). A derivative never goes stale: the id is the SHA-256 of the source bytes.
+- `Cache-Control` changed from `private, immutable` to `private, max-age=31536000, immutable`, so browsers no longer revalidate on every view. A deleted item can stay visible from the same user's private cache.
+- `Vary: Accept` is sent exactly when `Accept` was consulted (an image with `format=auto`), including on `406`. Videos, AAE, explicit `format` and `400` responses carry no `Vary`.
+- Each 206 is capped at 8 MiB (8388608 bytes): a longer request is truncated and `Content-Range` reports the bytes actually sent, so clients must continue from `last+1`. The conditional check precedes the file-size check.
+- **Metadata:** renditions contain no EXIF (GPS, serial numbers, maker notes), XMP, IPTC or comments; orientation is baked into the pixels and an ICC profile is kept. **Originals are byte-identical to what was uploaded**, including GPS, for any authenticated user.
+- Renditions are generated on first request and cached on disk; later requests are served from the cache. Plain-HTTP clients should lazy-load thumbnails and retry an image that fails with `503`.
 
-`Content-Type` by extension: jpg/jpeg `image/jpeg`, png `image/png`, heic/heif `image/heic`, nef `image/x-nikon-nef`, mov `video/quicktime`, mp4 `video/mp4`, aae `application/xml`, otherwise `application/octet-stream`.
+`Content-Type` of originals by extension: jpg/jpeg `image/jpeg`, png `image/png`, heic/heif `image/heic`, nef `image/x-nikon-nef`, mov `video/quicktime`, mp4 `video/mp4`, aae `application/xml`, otherwise `application/octet-stream`. Renditions are `image/jpeg` or `image/png`.
 
-Errors: `400` (id format), `401`, `404 NotFound` (unknown item, or file missing on disk), `500 Internal`.
+Errors (envelope):
+
+| Status | `code` | When |
+|--------|--------|------|
+| 400 | `BadRequest` | Bad id, bad `size`/`format`, or `format=original` with `size` other than `full` |
+| 401 | `Unauthorized` | |
+| 404 | `NotFound` | Unknown item, or file missing on disk |
+| 406 | `NotAcceptable` | `Accept` admits neither JPEG nor PNG, or a rendition is needed but `[transcode]` is disabled |
+| 413 | `TooLarge` | Source over `max_source_megapixels` or the memory budget |
+| 415 | `UnsupportedFormat` | `thumb`/`preview` of a video or AAE item |
+| 500 | `Internal` | Decode or encode failure (logged; remembered for 10 minutes) |
+| 503 | `ServiceUnavailable` | Rendition queue full, wait expired, or the server is shutting down; `Retry-After: 2` |
+
+**503 handling:** retry after `Retry-After` seconds (2), preferably with a small backoff and jitter. A `503` means "capacity, not failure": the work was not started or was cancelled. Eager thumbnails after upload make it rare for grids.
+
+Errors from negotiation and generation use the JSON envelope; `Vary: Accept` is added to them when `Accept` was consulted.
+
+### GET /capabilities
+
+Auth: Bearer (any user). Describes the renditions the server offers:
+
+```json
+{"image":{"formats":["image/jpeg","image/png"],"sizes":{"thumb":512,"preview":2048},"revision":"r1","enabled":true},
+ "video":{"transcode":false},"mediaUrls":{"enabled":false}}
+```
+
+`image.enabled` is `false` when `[transcode]` is disabled: originals are still served, but `thumb`/`preview` and format conversion answer `406`. `mediaUrls` is reserved for signed media URLs (not available yet; always `false`).
+
+Errors: `401 Unauthorized`.
 
 ### DELETE /items/{id}
 

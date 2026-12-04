@@ -2,15 +2,18 @@
 
 #include <config/Config.h>
 #include <crow.h>
+#include <transcode/TranscodeService.h>
 
 #include <atomic>
 #include <chrono>
+#include <optional>
 #include <thread>
 
 #include "AccessLog.h"
 #include "AuthMiddleware.h"
 #include "ClientIp.h"
 #include "Drain.h"
+#include "RenditionContext.h"
 #include "ServerMetrics.h"
 
 namespace auth {
@@ -35,7 +38,8 @@ public:
     imager::Imager& imager,
     auth::UserStore& userStore,
     auth::TokenService& tokenService,
-    const config::AuthConfig& authCfg
+    const config::AuthConfig& authCfg,
+    const config::TranscodeConfig& transcodeCfg
   );
   ~App();
 
@@ -59,6 +63,10 @@ public:
   /// carry `Connection: close`); requests that start later get 503 + Retry-After (including /health).
   void beginDrain();
 
+  /// Graceful shutdown, step 3 (after run() returned): TranscodeService::shutdown(deadline). True when there is no
+  /// service or every service thread was joined by `deadline`.
+  bool shutdownTranscode(std::chrono::steady_clock::time_point deadline);
+
   /// Graceful shutdown, step 2: waits until no request is in flight (from headers complete to response written or
   /// client gone) or `deadline` passes; true if idle. Idle keep-alive connections do not count. Follow with stop().
   bool waitDrained(std::chrono::steady_clock::time_point deadline);
@@ -72,16 +80,21 @@ public:
   }
 
 private:
+  transcode::TranscodeMetrics transcodeMetrics() const;
+
   const config::ServerConfig& m_cfg;
   imager::Imager& m_imager;
   auth::UserStore& m_userStore;
   auth::TokenService& m_tokenService;
   const config::AuthConfig& m_authCfg;
+  const config::TranscodeConfig& m_transcodeCfg;
 
   TrustedProxies m_proxies; // before m_log / routes: both hold references to it
   AccessLog m_log;
   ServerMetrics m_metrics;
   DrainGate m_drain;
+  std::optional<transcode::TranscodeService> m_transcode; // null when [transcode] is disabled; outlives m_crow
+  RenditionContext m_renditions;
   crow::App<AuthMiddleware> m_crow;
 };
 

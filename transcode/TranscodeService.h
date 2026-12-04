@@ -92,11 +92,15 @@ public:
 
   TranscodeMetrics snapshot() const;
 
-  /// Stops accepting: sets the cancel flag (running jobs end as ShuttingDown), wakes every Admission waiter with
-  /// ShuttingDown, drops the eager queue. Idempotent; call at the start of the drain.
+  /// Starts the drain: new get() calls that would need to generate answer ShuttingDown (cache hits are still
+  /// served), every Admission waiter is woken with ShuttingDown, the eager queue is dropped and a running EAGER job
+  /// is cancelled. Running interactive jobs (a get() that already holds a ticket) are NOT cancelled: they finish and
+  /// publish, so a draining server completes the requests it started. Idempotent; call at the start of the drain.
   void beginShutdown();
 
-  /// beginShutdown(), then joins the eager and cache threads. True when all were joined by `deadline`.
+  /// beginShutdown(), then the hard backstop: running interactive jobs are cancelled too (their get() returns
+  /// ShuttingDown), then joins the eager and cache threads. True when all were joined by `deadline`. Callers have
+  /// normally drained their requests before this.
   bool shutdown(Clock::time_point deadline);
 
   /// Test synchronisation: waits until the cache's startup work/eviction and the eager queue are idle.

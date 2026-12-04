@@ -1,5 +1,7 @@
 #include "ServerMetrics.h"
 
+#include <transcode/Parse.h>
+
 #include <charconv>
 #include <cstdio>
 #include <fstream>
@@ -25,6 +27,7 @@ constexpr std::string_view ROUTES[] = {
   "/items/{id}/tags/{tag}",
   "/tags",
   "/tags/{name}",
+  "/capabilities",
   "other",
 };
 constexpr size_t NUM_ROUTES = std::size(ROUTES);
@@ -36,6 +39,42 @@ constexpr std::string_view METHODS[ServerMetrics::NUM_METHODS] = {
   "GET", "PUT", "POST", "DELETE", "PATCH", "HEAD", "OPTIONS", "other"
 };
 constexpr std::string_view CLASSES[NUM_STATUS_CLASSES] = {"2xx", "3xx", "4xx", "5xx"};
+
+constexpr size_t NUM_TRANSCODE_SOURCES = 4;
+constexpr size_t NUM_PRESETS = 3;
+constexpr std::string_view TRANSCODE_SOURCES[NUM_TRANSCODE_SOURCES] = {"jpeg", "png", "heic", "nef"};
+constexpr transcode::RequestResult RESULTS[transcode::REQUEST_RESULT_COUNT] = {
+  transcode::RequestResult::Original,
+  transcode::RequestResult::Hit,
+  transcode::RequestResult::Miss,
+  transcode::RequestResult::NotModified,
+  transcode::RequestResult::Busy,
+  transcode::RequestResult::TooLarge,
+  transcode::RequestResult::Failed,
+  transcode::RequestResult::Unsupported,
+};
+constexpr std::string_view RESULT_NAMES[transcode::REQUEST_RESULT_COUNT] = {
+  "original", "hit", "miss", "not_modified", "busy", "too_large", "failed", "unsupported"
+};
+constexpr transcode::Preset PRESETS[NUM_PRESETS] = {
+  transcode::Preset::Thumb, transcode::Preset::Preview, transcode::Preset::Full
+};
+
+/// Index into TRANSCODE_SOURCES, or NUM_TRANSCODE_SOURCES for formats that cannot be generated.
+size_t transcodeSourceIndex(transcode::SourceFormat f) noexcept {
+  switch (f) {
+    case transcode::SourceFormat::Jpeg:
+      return 0;
+    case transcode::SourceFormat::Png:
+      return 1;
+    case transcode::SourceFormat::Heic:
+      return 2;
+    case transcode::SourceFormat::Nef:
+      return 3;
+    default:
+      return NUM_TRANSCODE_SOURCES;
+  }
+}
 
 size_t methodIndex(crow::HTTPMethod m) noexcept {
   switch (m) {
@@ -240,6 +279,9 @@ ServerMetrics::ServerMetrics()
   for (size_t r = 0; r < NUM_ROUTES; ++r) {
     m_latency.emplace_back("request_duration");
   }
+  for (size_t i = 0; i < NUM_TRANSCODE_SOURCES * NUM_PRESETS; ++i) {
+    m_transcode.emplace_back("transcode_duration");
+  }
 }
 
 size_t ServerMetrics::routeCount() noexcept {
@@ -265,6 +307,14 @@ size_t ServerMetrics::classify(std::string_view path) noexcept {
     }
   }
   return OTHER;
+}
+
+void ServerMetrics::recordTranscode(
+  transcode::SourceFormat source, transcode::Preset size, std::chrono::nanoseconds d
+) noexcept {
+  if (const size_t src = transcodeSourceIndex(source); src < NUM_TRANSCODE_SOURCES) {
+    m_transcode[src * NUM_PRESETS + static_cast<size_t>(size)].record(d);
+  }
 }
 
 void ServerMetrics::record(crow::HTTPMethod method, std::string_view path, int status, int64_t latencyNs) noexcept {
@@ -326,6 +376,14 @@ ServerMetrics::Snapshot ServerMetrics::snapshot() const {
       s.latency.emplace_back(ROUTES[r], std::move(h));
     }
   }
+  for (size_t src = 0; src < NUM_TRANSCODE_SOURCES; ++src) {
+    for (size_t p = 0; p < NUM_PRESETS; ++p) {
+      auto h = m_transcode[src * NUM_PRESETS + p].snapshot();
+      if (h.count != 0) {
+        s.transcodeDurations.push_back({TRANSCODE_SOURCES[src], transcode::toString(PRESETS[p]), std::move(h)});
+      }
+    }
+  }
   return s;
 }
 
@@ -378,7 +436,46 @@ crow::json::wvalue libraryJson(const metrics::FullSnapshot& s) {
   return v;
 }
 
-std::string prometheusText(const ServerMetrics::Snapshot& s, const metrics::FullSnapshot& lib) {
+crow::json::wvalue transcodeJson(
+  bool enabled, const transcode::TranscodeMetrics& tm, const ServerMetrics::Snapshot& s
+) {
+  crow::json::wvalue v;
+  v["enabled"] = enabled;
+  if (!enabled) {
+    return v;
+  }
+  for (size_t p = 0; p < NUM_PRESETS; ++p) {
+    for (size_t r = 0; r < transcode::REQUEST_RESULT_COUNT; ++r) {
+      v["requests"][std::string{transcode::toString(PRESETS[p])}][std::string{RESULT_NAMES[r]}] =
+        tm.requests[p][static_cast<size_t>(RESULTS[r])];
+    }
+  }
+  v["jobs_run"] = tm.jobsRun;
+  v["running"] = tm.running;
+  v["waiting"] = tm.waiting;
+  v["reserved_bytes"] = tm.reservedBytes;
+  v["cache_bytes"] = tm.cacheBytes;
+  v["cache_files"] = tm.cacheFiles;
+  v["evictions"] = tm.evictions;
+  v["write_failures"] = tm.writeFailures;
+  v["untagged_wide_gamut"] = tm.untaggedWideGamut;
+  v["eager_queued"] = tm.eagerQueued;
+  v["eager_dropped"] = tm.eagerDropped;
+  v["negative_entries"] = tm.negativeEntries;
+  auto dur = crow::json::wvalue::list();
+  for (const auto& d : s.transcodeDurations) {
+    auto e = histogramJson(d.histogram);
+    e["source"] = std::string{d.source};
+    e["size"] = std::string{d.size};
+    dur.emplace_back(std::move(e));
+  }
+  v["duration"] = std::move(dur);
+  return v;
+}
+
+std::string prometheusText(
+  const ServerMetrics::Snapshot& s, const metrics::FullSnapshot& lib, const transcode::TranscodeMetrics& tm
+) {
   std::string out;
   out.reserve(16 * 1024);
 
@@ -412,6 +509,49 @@ std::string prometheusText(const ServerMetrics::Snapshot& s, const metrics::Full
   sample(out, "phto_process_resident_memory_bytes", "", std::to_string(s.rssBytes));
   family(out, "phto_process_resident_memory_peak_bytes", "gauge", "Peak resident set size (VmHWM).");
   sample(out, "phto_process_resident_memory_peak_bytes", "", std::to_string(s.peakRssBytes));
+
+  family(out, "phto_rendition_requests_total", "counter", "Content requests by rendition size and result.");
+  for (size_t p = 0; p < NUM_PRESETS; ++p) {
+    for (size_t r = 0; r < transcode::REQUEST_RESULT_COUNT; ++r) {
+      sample(
+        out,
+        "phto_rendition_requests_total",
+        label("size", transcode::toString(PRESETS[p])) + "," + label("result", RESULT_NAMES[r]),
+        std::to_string(tm.requests[p][static_cast<size_t>(RESULTS[r])])
+      );
+    }
+  }
+  family(out, "phto_transcode_duration_seconds", "histogram", "Rendition generation time by source format and size.");
+  for (const auto& d : s.transcodeDurations) {
+    histogramSamples(
+      out, "phto_transcode_duration_seconds", label("source", d.source) + "," + label("size", d.size), d.histogram
+    );
+  }
+  const auto scalar = [&out](std::string_view name, std::string_view type, std::string_view help, uint64_t v) {
+    family(out, name, type, help);
+    sample(out, name, "", std::to_string(v));
+  };
+  scalar("phto_transcode_running", "gauge", "Rendition jobs running.", tm.running);
+  scalar("phto_transcode_waiting", "gauge", "Rendition jobs waiting for admission.", tm.waiting);
+  scalar("phto_transcode_reserved_bytes", "gauge", "Memory reserved by running rendition jobs.", tm.reservedBytes);
+  scalar("phto_transcode_jobs_total", "counter", "Rendition jobs run (eager included).", tm.jobsRun);
+  scalar("phto_derivative_cache_bytes", "gauge", "Bytes in the derivative cache.", tm.cacheBytes);
+  scalar("phto_derivative_cache_files", "gauge", "Files in the derivative cache.", tm.cacheFiles);
+  scalar("phto_derivative_evictions_total", "counter", "Derivative files evicted.", tm.evictions);
+  scalar(
+    "phto_derivative_write_failures_total",
+    "counter",
+    "Derivative publishes that failed (served from memory).",
+    tm.writeFailures
+  );
+  scalar(
+    "phto_transcode_untagged_wide_gamut_total",
+    "counter",
+    "Wide-gamut sources without a colour profile (rendered as sRGB).",
+    tm.untaggedWideGamut
+  );
+  scalar("phto_transcode_eager_queued_total", "counter", "Eager thumbnails queued.", tm.eagerQueued);
+  scalar("phto_transcode_eager_dropped_total", "counter", "Eager thumbnails dropped.", tm.eagerDropped);
 
   for (const auto& c : lib.counters) {
     const std::string n = "phto_library_" + c.name + "_total";

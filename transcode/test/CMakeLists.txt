@@ -112,6 +112,7 @@ add_executable(transcode_tests
     CacheSweepTest.cpp
     CacheEvictTest.cpp
     CacheEntryTest.cpp
+    CacheScanRaceTest.cpp
     AdmissionBasicTest.cpp
     AdmissionQueueTest.cpp
     AdmissionShutdownTest.cpp

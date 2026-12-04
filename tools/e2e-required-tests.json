@@ -48,6 +48,7 @@
     "server_streaming_mem_test",
     "server_tags_test",
     "server_tls_test",
+    "server_transcode_test",
     "server_transfer_failures_test",
     "server_users_test"
   ],
@@ -142,6 +143,7 @@
     "server_streaming_mem_test",
     "server_tags_test",
     "server_tls_test",
+    "server_transcode_test",
     "server_transfer_extended_test",
     "server_transfer_failures_test",
     "server_users_test"

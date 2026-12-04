@@ -1,5 +1,7 @@
 #include "SvcEnv.h"
 
+#include <cppunit/extensions/HelperMacros.h>
+
 namespace svc_test {
 
 using std::chrono::milliseconds;
@@ -32,6 +34,10 @@ TranscodeService::Options SvcEnv::realOptions() {
 
 void SvcEnv::start(const TranscodeService::Options& o) {
   svc = std::make_unique<TranscodeService>(o);
+  // Startup scan/sweep run on a cache thread; a request that overlaps the scan makes the byte/file gauges depend on
+  // thread scheduling (the scan adds what it finds to what the publish already counted). Tests that are not about the
+  // scan begin from the settled state, so they hold under any CPU load.
+  CPPUNIT_ASSERT(svc->waitIdle(std::chrono::steady_clock::now() + std::chrono::seconds{30}));
 }
 
 fs::path SvcEnv::src(const std::string& id, const char* ext) const {

@@ -27,12 +27,14 @@ private:
 
 } // namespace
 
-int main() {
+// Optional argument: a test path (suite or Suite::case) to run alone, e.g. `transcode_tests
+// ServiceSanityTest::testSingleFlight`.
+int main(int argc, char** argv) {
   CppUnit::TextUi::TestRunner runner;
   runner.addTest(CppUnit::TestFactoryRegistry::getRegistry().makeTest());
   TimingListener timing;
   if (std::getenv("TRANSCODE_TEST_TIMING") != nullptr) {
     runner.eventManager().addListener(&timing);
   }
-  return runner.run() ? 0 : 1;
+  return runner.run(argc > 1 ? argv[1] : "") ? 0 : 1;
 }

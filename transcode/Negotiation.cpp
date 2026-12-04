@@ -69,6 +69,9 @@ Negotiation negotiateRequest(
   std::optional<std::string_view> format,
   std::optional<std::string_view> accept
 ) noexcept {
+  if (!size && !format) {
+    return {Rendition::original(), false}; // pre-0023 contract: no parameters means the stored bytes, Accept ignored
+  }
   const auto preset = size ? parsePreset(*size) : std::optional{Preset::Full};
   const auto param = format ? parseFormatParam(*format) : std::optional{FormatParam::Auto};
   if (!preset || !param) {

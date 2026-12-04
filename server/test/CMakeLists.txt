@@ -635,3 +635,18 @@ if(E2E_PYTHON)
     set_tests_properties(server_crow_patch_delivery_test PROPERTIES
         TIMEOUT 60 LABELS "e2e;regression")
 endif()
+
+# Plan 0023 step 7: live rendition tests (ports 20420-20439). image_probe judges the daemon's output and image_make
+# creates the synthetic fixtures; both link libjpeg/libpng only and share no code with transcode/.
+add_executable(image_probe image_probe.cpp)
+target_link_libraries(image_probe PRIVATE JPEG::JPEG PNG::PNG)
+add_executable(image_make image_make.cpp)
+target_link_libraries(image_make PRIVATE JPEG::JPEG PNG::PNG)
+set(PROBE_BIN "${CMAKE_CURRENT_BINARY_DIR}/image_probe")
+set(MAKE_BIN "${CMAKE_CURRENT_BINARY_DIR}/image_make")
+set(LIB_DIR "${CMAKE_CURRENT_BINARY_DIR}")
+foreach(part lib pixels ops live)
+    configure_file("${CMAKE_CURRENT_SOURCE_DIR}/transcode_${part}.sh.in"
+                   "${CMAKE_CURRENT_BINARY_DIR}/server_transcode_${part}.sh" @ONLY)
+endforeach()
+phto_followup_test(server_transcode_test test_transcode.sh.in regression 240)

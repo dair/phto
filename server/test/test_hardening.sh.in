@@ -226,7 +226,7 @@ B=$(json_get $T/h_up.body "d['id']")
 req "$T/h_content" GET "/items/$A/content"
 check "GET /items/{id}/content → 200" test "$(cat $T/h_content.status)" = 200
 check "content: nosniff" hashdr "$T/h_content" "X-Content-Type-Options" '^nosniff$'
-check "content: Cache-Control private, immutable" hashdr "$T/h_content" "Cache-Control" 'private.*immutable|immutable.*private'
+check "content: Cache-Control private, max-age, immutable" hashdr "$T/h_content" "Cache-Control" '^private, max-age=31536000, immutable$'
 check "content: Cache-Control is NOT no-store" bash -c "! grep -qi '^cache-control:.*no-store' '$T/h_content.hdr'"
 
 req "$T/h_tags" GET "/tags"
