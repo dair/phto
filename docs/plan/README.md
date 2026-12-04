@@ -68,12 +68,6 @@ Each plan carries its own `Status` line; this table is a summary. Per-plan desig
 
 ## Next work
 
-1. **Fix: PNG ingest validator ignores Adam7 interlacing** (found during 0023 step 11, pre-existing). Both
-   `validations/png/validate_png.cpp` and `imager/PngStreamValidatorImpl.cpp` call `png_read_row` `height` times
-   without `png_set_interlace_handling`, so an interlaced PNG is only partly decoded at ingest (libpng then warns
-   `IDAT: Too much image data`). Damage in later Adam7 passes can therefore pass validation and only fail at
-   rendition time (500, negative-cached). Fix: enable interlace handling and read every pass in both validators;
-   add blob/stream equivalence cases with late-pass damage.
-2. **Video renditions** ([0023 §13](0023.TRANSCODING.md)) — transcoding v1 (images) is done; enable it with `[transcode] enabled = true`. Next stages, in order of cost: video poster frames (one decoded frame through the existing resize/encode path, so `thumb`/`preview` of MOV/MP4 stop returning 415), then video transcoding with an out-of-process `ffmpeg` and an asynchronous `202` job contract, then WebP/AVIF output after a dependency decision. Open test items from [0027](0027.TRANSCODING_TESTING.md) are listed in [transcoding.md](../testing/transcoding.md#mapping-to-plan-0027).
-3. **[0011 ARCHIVES](0011.ARCHIVES.md)** — needs a decision on which archive library to use before implementation (the project allows no new libraries without discussion).
-4. **Measure decoder memory:** rendition decode paths are measured and the estimates calibrated (0023 step 5; [DEPLOYMENT.md "Rendition memory"](../user/DEPLOYMENT.md)). Still open: the ingest validator decoders and 4K HEVC MOV, and a real 45 MP NEF (the large-raw figures are extrapolated from a 6 MP file).
+1. **Video renditions** ([0023 §13](0023.TRANSCODING.md)) — transcoding v1 (images) is done; enable it with `[transcode] enabled = true`. Next stages, in order of cost: video poster frames (one decoded frame through the existing resize/encode path, so `thumb`/`preview` of MOV/MP4 stop returning 415), then video transcoding with an out-of-process `ffmpeg` and an asynchronous `202` job contract, then WebP/AVIF output after a dependency decision. Open test items from [0027](0027.TRANSCODING_TESTING.md) are listed in [transcoding.md](../testing/transcoding.md#mapping-to-plan-0027).
+2. **[0011 ARCHIVES](0011.ARCHIVES.md)** — needs a decision on which archive library to use before implementation (the project allows no new libraries without discussion).
+3. **Measure decoder memory:** rendition decode paths are measured and the estimates calibrated (0023 step 5; [DEPLOYMENT.md "Rendition memory"](../user/DEPLOYMENT.md)). Still open: the ingest validator decoders and 4K HEVC MOV, and a real 45 MP NEF (the large-raw figures are extrapolated from a 6 MP file).

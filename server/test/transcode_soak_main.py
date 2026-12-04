@@ -227,7 +227,6 @@ KNOWN_LOG = [
     (re.compile(r'^imagerd: serving HTTP on '), 'startup banner'),
     (re.compile(r'\[ERROR   \] An uncaught exception occurred: write: Broken pipe$'), 'client went away mid-response'),
     (re.compile(r'\[ERROR   \] asio\.system:32 - happened while sending buffers$'), 'client went away mid-response'),
-    (re.compile(r'^libpng warning: IDAT: Too much image data$'), 'PNG validator on an Adam7 upload'),
     (re.compile(r'^unknown file: data corrupted at \d+$'), 'LibRaw on a damaged NEF'),
     (re.compile(r'^imagerd: signal 15, draining \(up to \d+s\)$'), 'drain at the end of the test'),
     (re.compile(r'^imagerd: shutdown complete$'), 'drain at the end of the test'),

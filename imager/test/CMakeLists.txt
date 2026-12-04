@@ -92,3 +92,25 @@ target_link_libraries(imager_memory_tests
 
 add_test(NAME ImagerMemoryTests COMMAND imager_memory_tests)
 set_tests_properties(ImagerMemoryTests PROPERTIES TIMEOUT 300)
+
+# Interlaced (Adam7) PNG regression: blob and stream validators on generated fixtures shared
+# with validations/png/test (Adam7Fixtures.cpp, StderrCapture.cpp). Own binary: runs in seconds.
+add_executable(png_adam7_tests
+    PngAdam7Test.cpp
+    ../../validations/png/test/Adam7Fixtures.cpp
+    ../../validations/png/test/Adam7Cases.cpp
+    ../../validations/png/test/StderrCapture.cpp)
+
+target_include_directories(png_adam7_tests
+    PRIVATE ${CPPUNIT_INCLUDE_DIRS} "${CMAKE_CURRENT_SOURCE_DIR}/../.."
+)
+
+target_link_libraries(png_adam7_tests
+    PRIVATE
+        libimager
+        PNG::PNG
+        ${CPPUNIT_LIBRARIES}
+)
+
+add_test(NAME PngAdam7Tests COMMAND png_adam7_tests)
+set_tests_properties(PngAdam7Tests PROPERTIES TIMEOUT 120)

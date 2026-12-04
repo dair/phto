@@ -88,16 +88,24 @@ public:
       return {false, "PNG data is corrupted or incomplete"};
     }
 
+    // libpng warnings are deliberately not fatal (unlike JPEG, where pixel-data damage only warns): pixel-data damage
+    // here (truncation, bad IDAT CRC, zlib errors) is already png_error, and the remaining warnings are ancillary-chunk
+    // problems (bad iCCP, tIME, ...) that libpng recovers from and common valid files trigger.
     PngFileState state{f.get()};
     png_set_read_fn(guard.png_ptr, &state, pngFileReadCallback);
     png_read_info(guard.png_ptr, guard.info_ptr);
 
-    uint32_t height = png_get_image_height(guard.png_ptr, guard.info_ptr);
-    size_t rowbytes = png_get_rowbytes(guard.png_ptr, guard.info_ptr);
+    // Adam7 images are stored as 7 passes; libpng needs one png_read_row per row per pass (1 pass if not
+    // interlaced). Rows are processed one at a time, so the stream stays row-streaming.
+    const int passes = png_set_interlace_handling(guard.png_ptr);
+    const uint32_t height = png_get_image_height(guard.png_ptr, guard.info_ptr);
+    const size_t rowbytes = png_get_rowbytes(guard.png_ptr, guard.info_ptr);
 
     row.resize(rowbytes);
-    for (uint32_t y = 0; y < height; ++y) {
-      png_read_row(guard.png_ptr, row.data(), nullptr);
+    for (int pass = 0; pass < passes; ++pass) {
+      for (uint32_t y = 0; y < height; ++y) {
+        png_read_row(guard.png_ptr, row.data(), nullptr);
+      }
     }
 
     png_read_end(guard.png_ptr, guard.info_ptr);

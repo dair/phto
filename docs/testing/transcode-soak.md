@@ -38,7 +38,7 @@ After phase 2: **drain with work in flight** (8 fresh HEIC/NEF sources, 6 cold `
 | Response judge self-check | accepts a complete JPEG/PNG; rejects truncation, wrong type, wrong long edge | all |
 | Per phase (x2) | every response is a valid image of the expected type and size, `304`, `503` with `Retry-After: 2`, and never `500`; all 72 uploads `201` with the right id; all 72 deletes `204`; renditions served >= 1.5 per load second; `304` >= 5; byte-identical repeats >= 5; sampled decodes by `image_probe`; aborted requests exercised; warm-up ended `done` or `cancelled`; no derivative write failure; delete purges every derivative (0 files left); `tmp/` empty; idle after the load | C1–C5, C7 |
 | Resource series | `VmHWM` bound; `reserved_bytes`, `running`, `waiting` limits; every sample succeeded; FDs and threads back to baseline after each phase; thread peak bounded; FDs/threads do not grow between phases; settled RSS and `VmHWM` plateau | C1, C2, C3 |
-| Daemon log | only known lines (startup banner, client-went-away write errors, the libpng Adam7 validator warning, drain lines); anything else fails | C4 |
+| Daemon log | only known lines (startup banner, client-went-away write errors, drain lines; the former libpng Adam7 validator warning was removed once the validators were fixed, so its return now fails the soak); anything else fails | C4 |
 | Drain | in-flight requests end 200/503/closed; exit code 0 | C6 |
 
 Acceptance criteria: C1 peak RSS bounded; C2 FDs and threads return to baseline; C3 RSS does not keep growing across phases; C4 no 500 and every answer valid (and no unexpected daemon log line); C5 mixed thumb/preview/full with distinct keys, 304 and cache-hit traffic, a warm-up, eviction and aborted clients; C6 drain with work in flight exits 0; C7 NEF LibRaw paths (damaged preview) really taken; C8 the thread peak of grid HEIC is measured and recorded.
@@ -68,7 +68,7 @@ Latency under the 6-client load, mean seconds of the cold requests that were ans
 
 1. **`POST /auth/login` and `GET /auth/me` sent `Content-Type` twice** (`add_header` after a `wvalue` body that already set it). Found by the new assertion in `server_transcode_test` ("exactly one Content-Type" on 401/404/400/406/415 errors and on JSON 200s, counted with `curl -D -`); fixed with `set_header` in `server/AuthRoutes.cpp`.
 2. The soak daemon logs `[ERROR] An uncaught exception occurred: write: Broken pipe` (or `asio.system:32 - happened while sending buffers`) for every client that disconnects before the response is written (22–27 per run). Crow's own noise: no leak, no thread or FD growth.
-3. The PNG validator prints `libpng warning: IDAT: Too much image data` for every Adam7 upload (12 per run, the uploads still succeed; `transcode_measure` decodes the same files without a warning, so only the validator reads interlaced files differently). Pre-existing; the log scan lists it as a known line.
+3. The PNG validator prints `libpng warning: IDAT: Too much image data` for every Adam7 upload (12 per run, the uploads still succeed; `transcode_measure` decodes the same files without a warning, so only the validator reads interlaced files differently). Pre-existing; the log scan lists it as a known line. **Fixed 2026-12-04:** both PNG validators now use interlace handling and read every pass; see [png-adam7.md](png-adam7.md).
 4. No leak, no unbounded growth, no `500` on a valid or damaged-preview source.
 
 ## Known gaps
