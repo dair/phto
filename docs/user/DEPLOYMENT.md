@@ -71,6 +71,26 @@ Build output is under `build/` (see `CMakePresets.json`). The relevant executabl
 | `lockout_seconds` | integer | `900` | Login throttle window and lockout duration; also the `Retry-After` value on `429`. Range 1..86400. |
 | `max_login_failures` | integer | `5` | Failures per login name before lockout. Range 1..1000. |
 | `max_ip_failures` | integer | `20` | Failures per client IP before lockout. Range 1..100000. |
+| `media_url_ttl_s` | integer | `86400` | Lifetime of signed media URLs; `0` disables them. Range 0..31536000. Used by the media-URL step of plan 0023 (not wired yet). |
+
+### `[transcode]` (rendition cache; not wired into the server yet)
+
+Plan 0023. An absent section means transcoding is disabled. Offline tools (`imagestore`, `imageradmin`) ignore the section.
+
+| Key | Type | Default | Meaning |
+|-----|------|---------|---------|
+| `enabled` | boolean | `false` | Master switch. When `true`, `cache_dir` is required. |
+| `cache_dir` | string (path) | empty | Derivative cache. Must exist, be a writable directory, and must not lie inside (or contain) any target root; the comparison uses canonical paths with symlinks resolved. Layout `<cache_dir>/r1/<id[0:2]>/<id>.<preset>.<jpg\|png>` and `<cache_dir>/tmp/`. |
+| `cache_max_mb` | integer | `20480` | Cache size cap. Above it, and every 10 minutes, the oldest files (by mtime) are deleted down to 90 % of the cap. Range 1..16777216. |
+| `max_concurrent` | integer | `2` | Concurrent transcode jobs. Range 1..64. |
+| `max_waiting` | integer | `4` | Requests allowed to queue for a slot; a full queue answers `503`. Range 0..256. `max_concurrent + max_waiting` must be less than the effective `[server].threads` (0 = number of CPUs). |
+| `wait_timeout_ms` | integer | `10000` | How long a request waits for a slot or for a running identical job. Range 1..600000. |
+| `job_timeout_ms` | integer | `30000` | A job running longer is cancelled and counted `Failed` (remembered for 10 minutes). Range 1..3600000. |
+| `max_memory_mb` | integer | `1024` | Memory budget shared by running jobs. Range 1..1048576. |
+| `max_source_megapixels` | integer | `100` | Larger sources are `413`. Range 1..10000. |
+| `eager_thumbnails` | boolean | `true` | Generate the `thumb` preset in the background after an upload. |
+
+Startup checks (`imagerd` exit `2` with a `Config [transcode]:` message): a missing/unwritable/non-directory `cache_dir`, a `cache_dir` that overlaps a target root, and the `max_concurrent + max_waiting < threads` rule. The cache is trusted on read: a cache file that is a regular file is served without re-validation, so a truncated or tampered file is served until it is evicted or purged. Only publication is atomic (temporary file, `fdatasync`, `rename`; no directory fsync).
 
 A value outside its range, or of the wrong type, makes `imagerd` exit `2` with an `imagerd:` message naming the key.
 

@@ -41,6 +41,7 @@ Cross-cutting test structure, build/run commands, and conventions live in
 | Transcode JPEG/PNG codecs — probe, memory estimate, DCT-scaled/streaming decode, encoders with presets, ICC/EXIF handling (0023.TRANSCODING §3/§4.1/§4.3-§4.5/§8, step 3; `transcode_tests`) | [transcode-codecs.md](transcode-codecs.md) | complete | 14/14 (100%) |
 | Transcode HEIC/NEF decoders — probe, thumbnail/preview selection, libheif/LibRaw decode paths, limits, cancellation (0023.TRANSCODING §4.1/§4.4/§4.5/§8, step 4; `transcode_tests`) | [transcode-heic-nef.md](transcode-heic-nef.md) | complete | 16/16 (100%) |
 | Transcode rendition pipeline — plan/run, limits, estimates, orientation, metadata, ICC, fallback, cancellation (0023.TRANSCODING §3/§4/§8, step 5; `transcode_tests`) | [transcode-pipeline.md](transcode-pipeline.md) | complete | 14/14 (100%) |
+| Transcode cache, admission, service, negative cache, `[transcode]` config (0023.TRANSCODING §7/§8/§10, step 6; `transcode_tests` +185, `config_tests` +32) | [transcode-service.md](transcode-service.md) | complete | 4/4 (100%) |
 
 Further transcoding coverage is planned in [0027 — Transcoding E2E and Additional Testing](../plan/0027.TRANSCODING_TESTING.md).
 It covers additional negotiation checks and the remaining pixel, codec, cache, live-server,

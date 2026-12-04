@@ -28,7 +28,7 @@ if(NOT CPPUNIT_FOUND)
     return()
 endif()
 
-add_executable(config_tests ConfigTest.cpp)
+add_executable(config_tests ConfigTest.cpp TranscodeConfigParseTest.cpp TranscodeConfigValidateTest.cpp)
 
 target_include_directories(config_tests
     PRIVATE ${CPPUNIT_INCLUDE_DIRS}

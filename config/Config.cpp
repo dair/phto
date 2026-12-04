@@ -1,8 +1,11 @@
 #include "Config.h"
 
+#include <unistd.h>
+
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <toml++/toml.hpp>
 #include <unordered_set>
 
@@ -74,10 +77,12 @@ void readRanged(const toml::table& tbl, const char* section, const char* key, in
   if (!node) {
     return;
   }
-  const auto v = node.value<int64_t>();
-  if (!v) {
+  // value<int64_t>() would also accept a TOML boolean (true -> 1); only a real integer is valid.
+  const auto* integer = node.as_integer();
+  if (integer == nullptr) {
     throw std::runtime_error(std::string("Config [") + section + "]: '" + key + "' must be an integer");
   }
+  const int64_t* v = &integer->get();
   if (*v < lo || *v > hi) {
     throw std::runtime_error(
       std::string("Config [") + section + "]: '" + key + "' must be in range " + std::to_string(lo) + ".." +
@@ -85,6 +90,26 @@ void readRanged(const toml::table& tbl, const char* section, const char* key, in
     );
   }
   out = static_cast<uint32_t>(*v);
+}
+
+/// Reads an optional boolean key; throws a "Config [section]: ..." error when it has another type.
+void readBool(const toml::table& tbl, const char* section, const char* key, bool& out) {
+  const auto node = tbl[key];
+  if (!node) {
+    return;
+  }
+  // value<bool>() would also accept the integers 0 and 1; only a real TOML boolean is valid.
+  const auto* flag = node.as_boolean();
+  if (flag == nullptr) {
+    throw std::runtime_error(std::string("Config [") + section + "]: '" + key + "' must be a boolean");
+  }
+  out = flag->get();
+}
+
+/// True when `inner` equals or lies below `outer` (both already canonical).
+bool isWithin(const std::filesystem::path& inner, const std::filesystem::path& outer) {
+  const auto rel = inner.lexically_relative(outer);
+  return !rel.empty() && *rel.begin() != "..";
 }
 
 } // namespace
@@ -303,9 +328,77 @@ AppConfig loadConfig(const std::filesystem::path& configPath) {
     readRanged(*authTbl, "auth", "lockout_seconds", 1, 86400, cfg.auth.lockoutSeconds);
     readRanged(*authTbl, "auth", "max_login_failures", 1, 1000, cfg.auth.maxLoginFailures);
     readRanged(*authTbl, "auth", "max_ip_failures", 1, 100000, cfg.auth.maxIpFailures);
+    readRanged(*authTbl, "auth", "media_url_ttl_s", 0, 31536000, cfg.auth.mediaUrlTtlSeconds);
+  }
+
+  // Parse optional [transcode] section (types and ranges only; see validateTranscode).
+  if (auto* tcTbl = tbl["transcode"].as_table()) {
+    auto& tc = cfg.transcode;
+    readBool(*tcTbl, "transcode", "enabled", tc.enabled);
+    if (auto v = (*tcTbl)["cache_dir"].value<std::string>()) {
+      tc.cacheDir = *v;
+    } else if ((*tcTbl)["cache_dir"]) {
+      throw std::runtime_error("Config [transcode]: 'cache_dir' must be a string");
+    }
+    readRanged(*tcTbl, "transcode", "cache_max_mb", 1, 16777216, tc.cacheMaxMb);
+    readRanged(*tcTbl, "transcode", "max_concurrent", 1, 64, tc.maxConcurrent);
+    readRanged(*tcTbl, "transcode", "max_waiting", 0, 256, tc.maxWaiting);
+    readRanged(*tcTbl, "transcode", "wait_timeout_ms", 1, 600000, tc.waitTimeoutMs);
+    readRanged(*tcTbl, "transcode", "job_timeout_ms", 1, 3600000, tc.jobTimeoutMs);
+    readRanged(*tcTbl, "transcode", "max_memory_mb", 1, 1048576, tc.maxMemoryMb);
+    readRanged(*tcTbl, "transcode", "max_source_megapixels", 1, 10000, tc.maxSourceMegapixels);
+    readBool(*tcTbl, "transcode", "eager_thumbnails", tc.eagerThumbnails);
   }
 
   return cfg;
+}
+
+void validateTranscode(const AppConfig& cfg, unsigned hardwareThreads) {
+  const auto& tc = cfg.transcode;
+  if (!tc.enabled) {
+    return;
+  }
+  namespace fs = std::filesystem;
+  if (tc.cacheDir.empty()) {
+    throw std::runtime_error("Config [transcode]: 'cache_dir' is required when enabled = true");
+  }
+  std::error_code ec;
+  if (!fs::is_directory(tc.cacheDir, ec)) {
+    throw std::runtime_error(
+      "Config [transcode]: cache_dir '" + tc.cacheDir.string() + "' must be an existing directory"
+    );
+  }
+  if (::access(tc.cacheDir.c_str(), W_OK | X_OK) != 0) {
+    throw std::runtime_error("Config [transcode]: cache_dir '" + tc.cacheDir.string() + "' is not writable");
+  }
+  const auto cache = fs::canonical(tc.cacheDir, ec);
+  if (ec) {
+    throw std::runtime_error(
+      "Config [transcode]: cannot resolve cache_dir '" + tc.cacheDir.string() + "': " + ec.message()
+    );
+  }
+  for (const auto& target : cfg.targets) {
+    const auto root = fs::weakly_canonical(fs::absolute(target.root), ec);
+    if (!ec && (isWithin(cache, root) || isWithin(root, cache))) {
+      throw std::runtime_error(
+        "Config [transcode]: cache_dir '" + tc.cacheDir.string() + "' must not lie inside or contain target root '" +
+        target.root.string() + "'"
+      );
+    }
+  }
+  unsigned threads = cfg.server.threads != 0 ? cfg.server.threads : hardwareThreads;
+  if (threads == 0) {
+    threads = std::thread::hardware_concurrency();
+  }
+  if (threads == 0) {
+    threads = 1;
+  }
+  if (tc.maxConcurrent + tc.maxWaiting >= threads) {
+    throw std::runtime_error(
+      "Config [transcode]: max_concurrent + max_waiting (" + std::to_string(tc.maxConcurrent + tc.maxWaiting) +
+      ") must be less than the effective [server].threads (" + std::to_string(threads) + ")"
+    );
+  }
 }
 
 } // namespace config

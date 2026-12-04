@@ -37,6 +37,22 @@ struct AuthConfig {
   uint32_t lockoutSeconds = 900;       ///< [auth].lockout_seconds (1..86400)
   uint32_t maxLoginFailures = 5;       ///< [auth].max_login_failures (1..1000), per login
   uint32_t maxIpFailures = 20;         ///< [auth].max_ip_failures (1..100000), per client IP
+  uint32_t mediaUrlTtlSeconds = 86400; ///< [auth].media_url_ttl_s (0..31536000; 0 disables media URLs)
+};
+
+/// [transcode] section (plan 0023 §10). Types and ranges are checked by loadConfig; the semantic and filesystem
+/// checks (cache_dir, thread budget) by validateTranscode, which only the daemon calls.
+struct TranscodeConfig {
+  bool enabled = false;               ///< [transcode].enabled (an absent section is disabled: no cache_dir needed)
+  std::filesystem::path cacheDir;     ///< [transcode].cache_dir (required when enabled)
+  uint32_t cacheMaxMb = 20480;        ///< [transcode].cache_max_mb (1..16777216)
+  uint32_t maxConcurrent = 2;         ///< [transcode].max_concurrent (1..64)
+  uint32_t maxWaiting = 4;            ///< [transcode].max_waiting (0..256)
+  uint32_t waitTimeoutMs = 10000;     ///< [transcode].wait_timeout_ms (1..600000)
+  uint32_t jobTimeoutMs = 30000;      ///< [transcode].job_timeout_ms (1..3600000)
+  uint32_t maxMemoryMb = 1024;        ///< [transcode].max_memory_mb (1..1048576)
+  uint32_t maxSourceMegapixels = 100; ///< [transcode].max_source_megapixels (1..10000)
+  bool eagerThumbnails = true;        ///< [transcode].eager_thumbnails
 };
 
 struct AppConfig {
@@ -49,11 +65,20 @@ struct AppConfig {
   /// any user overrides from the [file_size_limits] config section.
   std::unordered_map<std::string, uint64_t> fileSizeLimits;
 
-  ServerConfig server; ///< [server] section (optional; offline tools ignore it)
-  AuthConfig auth;     ///< [auth] section (optional; offline tools ignore it)
+  ServerConfig server;       ///< [server] section (optional; offline tools ignore it)
+  AuthConfig auth;           ///< [auth] section (optional; offline tools ignore it)
+  TranscodeConfig transcode; ///< [transcode] section (optional; offline tools ignore it)
 };
 
 /// Parse config from a TOML file. Throws std::runtime_error on missing/invalid fields.
 AppConfig loadConfig(const std::filesystem::path& configPath);
+
+/// Daemon-only startup check of an enabled [transcode] section; no-op when disabled. Throws std::runtime_error
+/// ("Config [transcode]: ...", handled like any config error: exit 2) when
+///  - cache_dir is empty, does not exist, is not a directory, or is not writable (access W_OK|X_OK);
+///  - the canonical cache_dir (symlinks resolved) equals, lies inside, or contains any target root;
+///  - max_concurrent + max_waiting >= the effective worker count ([server].threads, 0 = `hardwareThreads`).
+/// Offline tools (imagestore, imageradmin) never call it, so a cache_dir owned by another user does not matter to them.
+void validateTranscode(const AppConfig& cfg, unsigned hardwareThreads = 0);
 
 } // namespace config

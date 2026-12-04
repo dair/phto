@@ -27,7 +27,9 @@ endif()
 
 add_library(transcode_lib
     Accept.cpp
+    Admission.cpp
     CodecException.cpp
+    DerivativeCache.cpp
     Exif.cpp
     Geometry.cpp
     HeicDecoder.cpp
@@ -36,6 +38,7 @@ add_library(transcode_lib
     MemoryEstimate.cpp
     Mime.cpp
     NefDecoder.cpp
+    NegativeCache.cpp
     Pipeline.cpp
     Negotiation.cpp
     Orient.cpp
@@ -44,13 +47,15 @@ add_library(transcode_lib
     PixelException.cpp
     Resampler.cpp
     Source.cpp
+    TranscodeService.cpp
 )
 
 target_include_directories(transcode_lib
     PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/.."
 )
 
-target_link_libraries(transcode_lib PRIVATE JPEG::JPEG PNG::PNG heif ${LIBRAW_TARGET})
+find_package(Threads REQUIRED)
+target_link_libraries(transcode_lib PRIVATE JPEG::JPEG PNG::PNG heif ${LIBRAW_TARGET} Threads::Threads)
 
 add_subdirectory(tools)
 add_subdirectory(test)

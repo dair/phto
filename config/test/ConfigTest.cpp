@@ -463,6 +463,92 @@ public:
 CPPUNIT_TEST_SUITE_REGISTRATION(ServerAuthValidationTest);
 
 // ============================================================================
+// [transcode] / [auth].media_url_ttl_s — sanity (plan 0023 step 6)
+// ============================================================================
+class TranscodeConfigSanityTest: public CppUnit::TestFixture {
+  CPPUNIT_TEST_SUITE(TranscodeConfigSanityTest);
+  CPPUNIT_TEST(testDefaults);
+  CPPUNIT_TEST(testRangesAndTypes);
+  CPPUNIT_TEST(testValidate);
+  CPPUNIT_TEST_SUITE_END();
+
+  fs::path m_path;
+  fs::path m_dir;
+
+  config::AppConfig load(const std::string& body) {
+    std::ofstream(m_path) << "[[targets]]\nroot = \"" << (m_dir / "root").string() << "\"\ndatabase = \""
+                          << (m_dir / "db").string() << "\"\n"
+                          << body;
+    return loadConfig(m_path);
+  }
+
+public:
+  void setUp() override {
+    m_path = tempTomlPath("transcode_sanity");
+    m_dir = fs::temp_directory_path() / "config_test_transcode_sanity_dir";
+    fs::remove_all(m_dir);
+    fs::create_directories(m_dir / "root");
+    fs::create_directories(m_dir / "cache");
+  }
+
+  void tearDown() override {
+    fs::remove(m_path);
+    fs::remove_all(m_dir);
+  }
+
+  void testDefaults() {
+    const auto cfg = load("");
+    CPPUNIT_ASSERT(!cfg.transcode.enabled);
+    CPPUNIT_ASSERT_EQUAL(uint32_t{20480}, cfg.transcode.cacheMaxMb);
+    CPPUNIT_ASSERT_EQUAL(uint32_t{2}, cfg.transcode.maxConcurrent);
+    CPPUNIT_ASSERT_EQUAL(uint32_t{4}, cfg.transcode.maxWaiting);
+    CPPUNIT_ASSERT_EQUAL(uint32_t{10000}, cfg.transcode.waitTimeoutMs);
+    CPPUNIT_ASSERT_EQUAL(uint32_t{30000}, cfg.transcode.jobTimeoutMs);
+    CPPUNIT_ASSERT_EQUAL(uint32_t{1024}, cfg.transcode.maxMemoryMb);
+    CPPUNIT_ASSERT_EQUAL(uint32_t{100}, cfg.transcode.maxSourceMegapixels);
+    CPPUNIT_ASSERT(cfg.transcode.eagerThumbnails);
+    CPPUNIT_ASSERT_EQUAL(uint32_t{86400}, cfg.auth.mediaUrlTtlSeconds);
+    config::validateTranscode(cfg); // disabled: no cache_dir needed
+  }
+
+  void testRangesAndTypes() {
+    CPPUNIT_ASSERT_EQUAL(uint32_t{0}, load("[auth]\nmedia_url_ttl_s = 0\n").auth.mediaUrlTtlSeconds);
+    CPPUNIT_ASSERT_EQUAL(uint32_t{0}, load("[transcode]\nmax_waiting = 0\n").transcode.maxWaiting);
+    CPPUNIT_ASSERT_THROW(load("[transcode]\nmax_concurrent = 0\n"), std::runtime_error);
+    CPPUNIT_ASSERT_THROW(load("[transcode]\nmax_concurrent = 65\n"), std::runtime_error);
+    CPPUNIT_ASSERT_THROW(load("[transcode]\nmax_waiting = 257\n"), std::runtime_error);
+    CPPUNIT_ASSERT_THROW(load("[transcode]\nenabled = \"yes\"\n"), std::runtime_error);
+    CPPUNIT_ASSERT_THROW(load("[transcode]\ncache_dir = 5\n"), std::runtime_error);
+    CPPUNIT_ASSERT_THROW(load("[auth]\nmedia_url_ttl_s = -1\n"), std::runtime_error);
+  }
+
+  void testValidate() {
+    const std::string cache = (m_dir / "cache").string();
+    auto cfg = load("[server]\nthreads = 16\n[transcode]\nenabled = true\ncache_dir = \"" + cache + "\"\n");
+    config::validateTranscode(cfg);
+    cfg.server.threads = 6; // 2 + 4 >= 6
+    CPPUNIT_ASSERT_THROW(config::validateTranscode(cfg), std::runtime_error);
+    cfg.server.threads = 0;
+    config::validateTranscode(cfg, 7);
+    CPPUNIT_ASSERT_THROW(config::validateTranscode(cfg, 6), std::runtime_error);
+    cfg.server.threads = 16;
+    cfg.transcode.cacheDir = m_dir / "root" / "sub"; // missing
+    CPPUNIT_ASSERT_THROW(config::validateTranscode(cfg), std::runtime_error);
+    fs::create_directories(m_dir / "root" / "sub");
+    CPPUNIT_ASSERT_THROW(config::validateTranscode(cfg), std::runtime_error); // inside a root
+    cfg.transcode.cacheDir = m_dir;                                           // contains a root
+    CPPUNIT_ASSERT_THROW(config::validateTranscode(cfg), std::runtime_error);
+    fs::create_directory_symlink(m_dir / "root", m_dir / "alias");
+    cfg.transcode.cacheDir = m_dir / "alias"; // symlink to a root
+    CPPUNIT_ASSERT_THROW(config::validateTranscode(cfg), std::runtime_error);
+    cfg.transcode.cacheDir.clear();
+    CPPUNIT_ASSERT_THROW(config::validateTranscode(cfg), std::runtime_error);
+  }
+};
+
+CPPUNIT_TEST_SUITE_REGISTRATION(TranscodeConfigSanityTest);
+
+// ============================================================================
 // main
 // ============================================================================
 int main() {

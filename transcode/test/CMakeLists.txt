@@ -106,6 +106,26 @@ add_executable(transcode_tests
     PipelineErrorTest.cpp
     PipelineLeakTest.cpp
     PipelinePlanTest.cpp
+    CachePathTest.cpp
+    CachePublishTest.cpp
+    CacheFaultTest.cpp
+    CacheSweepTest.cpp
+    CacheEvictTest.cpp
+    CacheEntryTest.cpp
+    AdmissionBasicTest.cpp
+    AdmissionQueueTest.cpp
+    AdmissionShutdownTest.cpp
+    NegativeCacheTest.cpp
+    SvcUtil.cpp
+    FakeJobs.cpp
+    SvcEnv.cpp
+    ServiceFlightTest.cpp
+    ServiceNegativeTest.cpp
+    ServiceEagerTest.cpp
+    ServiceShutdownTest.cpp
+    ServiceMetricsTest.cpp
+    ServiceRealTest.cpp
+    ServiceSanityTest.cpp
 )
 
 # HEIC/NEF tests build HEIC fixtures with libheif and read NEF references with LibRaw directly (same rule).
