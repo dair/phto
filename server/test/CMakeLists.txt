@@ -650,3 +650,10 @@ foreach(part lib pixels ops live)
                    "${CMAKE_CURRENT_BINARY_DIR}/server_transcode_${part}.sh" @ONLY)
 endforeach()
 phto_followup_test(server_transcode_test test_transcode.sh.in regression 240)
+
+# Plan 0023 step 9: signed media URLs, live (ports 20440-20459). Uses image_make/image_probe from step 7 above.
+foreach(part lib rejections lifecycle logs)
+    configure_file("${CMAKE_CURRENT_SOURCE_DIR}/media_urls_${part}.sh.in"
+                   "${CMAKE_CURRENT_BINARY_DIR}/server_media_${part}.sh" @ONLY)
+endforeach()
+phto_followup_test(server_media_url_test test_media_urls.sh.in regression 180)

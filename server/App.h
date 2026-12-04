@@ -1,5 +1,6 @@
 #pragma once
 
+#include <auth/MediaUrlSigner.h>
 #include <config/Config.h>
 #include <crow.h>
 #include <transcode/TranscodeService.h>
@@ -38,6 +39,7 @@ public:
     imager::Imager& imager,
     auth::UserStore& userStore,
     auth::TokenService& tokenService,
+    const auth::MediaUrlSigner& mediaSigner,
     const config::AuthConfig& authCfg,
     const config::TranscodeConfig& transcodeCfg
   );
@@ -86,6 +88,7 @@ private:
   imager::Imager& m_imager;
   auth::UserStore& m_userStore;
   auth::TokenService& m_tokenService;
+  const auth::MediaUrlSigner& m_mediaSigner;
   const config::AuthConfig& m_authCfg;
   const config::TranscodeConfig& m_transcodeCfg;
 

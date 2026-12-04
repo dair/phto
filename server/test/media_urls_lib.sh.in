@@ -1,0 +1,196 @@
+# server/test/media_urls_lib.sh.in — helpers sourced by test_media_urls.sh.in (ports, check, HTTP, URL tampering, daemon
+# lifecycle, rejection oracle); configured by configure_file(@ONLY).
+
+P_A=20440; P_OFF=20441; P_SHORT=20442; P_LONG=20443; P_JSON=20444; P_SEC=20445; P_NGX=20446
+
+check() { # check <name> <command...>: runs in a subshell; pass iff exit 0
+  local name="$1"; shift
+  local rc=0
+  ( set -euo pipefail; "$@" ) || rc=$?
+  if [ "$rc" -eq 0 ]; then echo "PASS: $name"; PASS=$((PASS + 1))
+  else echo "FAIL: $name"; FAIL=$((FAIL + 1)); fi
+}
+eq() { [ "$1" = "$2" ] || { echo "  expected [$2] got [$1]" >&2; return 1; }; }
+nonempty() { [ -n "$1" ]; }
+cleanup() {
+  local p
+  for p in "${PIDS[@]:-}"; do
+    if [ -n "${p:-}" ] && kill -0 "$p" 2>/dev/null; then kill -KILL "$p" 2>/dev/null || true; wait "$p" 2>/dev/null || true; fi
+  done
+  [ -n "${KEEP_TMP:-}" ] && { echo "temp dir kept: $T"; return; }
+  rm -rf "$T"
+}
+now_ms() { local t="$EPOCHREALTIME"; echo $(( ${t/./} / 1000 )); }
+now_s() { echo $(( $(now_ms) / 1000 )); }
+
+# ---- HTTP -------------------------------------------------------------------------------------------------------
+st() { cat "$1.status" 2>/dev/null || echo 000; }
+hdr() { grep -i "^$2:" "$1.hdr" 2>/dev/null | tail -1 | cut -d: -f2- | tr -d '\r' | sed 's/^ *//'; }
+fsz() { [ -e "$1" ] && stat -c %s "$1" || echo 0; }
+nhdr() { grep -ic "^$2:" "$1.hdr" 2>/dev/null || true; }
+http() { # http <prefix> <curl args...> → <prefix>.{hdr,body,status}
+  local p="$1"; shift
+  curl --silent --max-time 60 --dump-header "$p.hdr" --output "$p.body" --write-out "%{http_code}" "$@" \
+    >"$p.status" 2>/dev/null || echo 000 >"$p.status"
+}
+httph() { # HEAD: the body file stays empty
+  local p="$1"; shift
+  curl --silent --max-time 60 --head --dump-header "$p.hdr" --output /dev/null --write-out "%{http_code}" "$@" \
+    >"$p.status" 2>/dev/null || echo 000 >"$p.status"
+  : >"$p.body"
+}
+jq_py() { python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); print(eval(sys.argv[2]))' "$1" "$2"; }
+
+# ---- URL helpers (python, independent of production code) -----------------------------------------------------------
+cat > "$T/murl.py" <<'PYEOF'
+import sys
+# murl.py <url> <op> [args]: rewrite a contentUrl; ops
+#   get K | set K V | del K | dup K V (append a second K) | dupfirst K V (prepend a K) | flip K POS | trunc K N
+#   append K S | path <new-id> | query (print "?..." only) | qlist (print each pair)
+url, op, a = sys.argv[1], sys.argv[2], sys.argv[3:]
+path, _, q = url.partition("?")
+pairs = q.split("&") if q else []
+key = lambda p: p.split("=", 1)[0]
+val = lambda p: p.split("=", 1)[1] if "=" in p else ""
+B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+def edit(k, fn):
+    done = False
+    out = []
+    for p in pairs:
+        if key(p) == k and not done:
+            out.append(k + "=" + fn(val(p)))
+            done = True
+        else:
+            out.append(p)
+    return out
+if op == "get":
+    print(val(next(p for p in pairs if key(p) == a[0])))
+    sys.exit(0)
+if op == "query":
+    print("?" + q)
+    sys.exit(0)
+if op == "qlist":
+    print("\n".join(pairs))
+    sys.exit(0)
+if op == "set":
+    pairs = edit(a[0], lambda v: a[1])
+elif op == "del":
+    pairs = [p for p in pairs if key(p) != a[0]]
+elif op == "dup":
+    pairs.append(a[0] + "=" + a[1])
+elif op == "dupfirst":
+    pairs.insert(0, a[0] + "=" + a[1])
+elif op == "flip":
+    def flip(v):
+        i = int(a[1]) % len(v)
+        c = v[i]
+        n = B64[B64.index(c) ^ 0x20] if c in B64 else "A"
+        return v[:i] + n + v[i + 1:]
+    pairs = edit(a[0], flip)
+elif op == "trunc":
+    pairs = edit(a[0], lambda v: v[:-int(a[1])])
+elif op == "append":
+    pairs = edit(a[0], lambda v: v + a[1])
+elif op == "path":
+    path = "/items/" + a[0] + "/content"
+else:
+    sys.exit("bad op")
+print(path + ("?" + "&".join(pairs) if pairs else ""))
+PYEOF
+murl() { python3 -I "$T/murl.py" "$@"; }
+
+# ---- config and daemon lifecycle ---------------------------------------------------------------------------------
+# write_cfg <file> <port> <tag> <ttl|-> <secret> [server-extra] [transcode yes|no]: own store/db per <tag>, shared auth db
+write_cfg() {
+  mkdir -p "$T/root-$3" "$T/cache-$3"
+  {
+    cat <<CFGEOF
+[[targets]]
+root = "$T/root-$3"
+database = "$T/imager-$3.db"
+
+[server]
+bind = "127.0.0.1"
+port = $2
+threads = 12
+max_upload_mb = 64
+${6:-}
+
+[auth]
+database = "$AUTH_DB"
+jwt_secret = "$5"
+issuer = "phto-test"
+token_ttl_seconds = 3600
+CFGEOF
+    [ "$4" = "-" ] || echo "media_url_ttl_s = $4"
+    if [ "${7:-yes}" = yes ]; then
+      printf '\n[transcode]\nenabled = true\ncache_dir = "%s"\neager_thumbnails = false\n' "$T/cache-$3"
+    fi
+  } > "$1"
+}
+start_daemon() { # start_daemon <cfg> <port> <tag> → DPID, BASE; true once /health answers
+  "$IMAGERD_BIN" "$1" >"$T/d-$3.out" 2>>"$T/d-$3.err" &
+  DPID=$!
+  PIDS+=("$DPID")
+  BASE="http://127.0.0.1:$2"
+  [ "$(curl --silent --output /dev/null --write-out '%{http_code}' --retry 10 --retry-delay 1 \
+    --retry-connrefused --max-time 12 "$BASE/health" 2>/dev/null)" = "200" ]
+}
+stop_daemon() { # stop_daemon <pid>
+  kill -TERM "$1" 2>/dev/null || return 0
+  local i
+  for i in $(seq 1 200); do kill -0 "$1" 2>/dev/null || break; sleep 0.05; done
+  wait "$1" 2>/dev/null || true
+}
+admin() { "$IMAGERADMIN_BIN" "$T/a.toml" "$@"; }
+add_user() { # add_user <login> <password> [--admin]
+  local login="$1" pw="$2"; shift 2
+  printf '%s' "$pw" | admin user add "$login" "User $login" "$@" --password-stdin >/dev/null
+}
+login() { # login <login> <password> → token (uses $BASE)
+  curl --silent --request POST --header "Content-Type: application/json" \
+    --data "{\"login\":\"$1\",\"password\":\"$2\"}" "$BASE/auth/login" |
+    python3 -I -c 'import json,sys; print(json.load(sys.stdin)["token"])'
+}
+bearer() { echo "Authorization: Bearer $1"; }
+upload() { # upload <prefix> <token> <file> <name>
+  http "$1" -X PUT -H "$(bearer "$2")" -H "X-Filename: $4" --data-binary "@$3" "$BASE/items"
+}
+
+# mint <token> <id> → contentUrl (also records every signature handed out for the leakage greps)
+mint() {
+  local url
+  url=$(curl --silent --max-time 15 -H "$(bearer "$1")" "$BASE/items/$2?mediaUrls=true" |
+    python3 -I -c 'import json,sys; print(json.load(sys.stdin).get("contentUrl",""))' 2>/dev/null) || url=""
+  if [ -n "$url" ]; then
+    murl "$url" get sig >> "$T/sigs.txt" 2>/dev/null || true
+  fi
+  echo "$url"
+}
+
+# media_get <prefix> <url> [curl args...]: the URL on its own, NO Authorization header
+media_get() { local p="$1" u="$2"; shift 2; http "$p" "$@" "$BASE$u"; }
+media_head() { local p="$1" u="$2"; shift 2; httph "$p" "$@" "$BASE$u"; }
+
+# ---- rejection oracle ----------------------------------------------------------------------------------------------
+# One body for every media-URL failure ("no detail"): the baseline is a bare unauthenticated request.
+assert_rej() { # assert_rej <prefix>
+  [ "$(st "$1")" = 401 ] || { echo "  status $(st "$1"), expected 401" >&2; return 1; }
+  [ "$(hdr "$1" www-authenticate)" = Bearer ] || { echo "  WWW-Authenticate=[$(hdr "$1" www-authenticate)]" >&2; return 1; }
+  cmp -s "$1.body" "$T/baseline.body" || { echo "  body differs from the bare-401 baseline: $(head -c 200 "$1.body")" >&2; return 1; }
+}
+# rej <label> <url> [curl args]: the request must be a plain 401 without detail (no Authorization)
+rej() {
+  local label="$1" u="$2"; shift 2
+  local p="$T/rej-${label//[^A-Za-z0-9]/_}"
+  media_get "$p" "$u" "$@"
+  check "reject $label" assert_rej "$p"
+}
+assert_served() { # assert_served <prefix> <file>: 200 + exact bytes
+  [ "$(st "$1")" = 200 ] || { echo "  status $(st "$1")" >&2; return 1; }
+  cmp -s "$1.body" "$2"
+}
+assert_gone() { # no 2xx and no file bytes
+  case "$(st "$1")" in 2*) echo "  got $(st "$1")" >&2; return 1 ;; esac
+}
+

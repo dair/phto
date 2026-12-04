@@ -12,6 +12,7 @@ All request and response bodies are JSON (`Content-Type: application/json`) exce
 - [Pagination](#pagination)
 - [Validation rules](#validation-rules)
 - [Common response headers](#common-response-headers)
+- [Signed media URLs](#signed-media-urls)
 - Endpoints: [health](#get-health), [stats](#get-stats), [metrics](#get-metrics), [capabilities](#get-capabilities), [auth](#post-authlogin), [users](#get-users), [items](#put-items), [item tags](#get-itemsidtags), [global tags](#get-tags)
 - [curl walkthrough](#curl-walkthrough)
 - [Differences from plan 0022](#differences-from-plan-0022)
@@ -140,6 +141,7 @@ For an admin, the same two fields plus a `server`, a `library` and a `transcode`
     "upload_bytes_total": 52428800,
     "rejected_total": {"too_large": 0, "unauthorized": 3, "throttled": 0},
     "logins_total": {"success": 12, "failure": 3},
+    "media_url_auth_total": {"ok": 40, "expired": 1, "invalid": 0, "disabled_user": 0},
     "process": {"resident_memory_bytes": 98304000, "peak_resident_memory_bytes": 167772160},
     "requests": [
       {"method": "GET", "route": "/items", "status_class": "2xx", "count": 40},
@@ -163,7 +165,7 @@ For an admin, the same two fields plus a `server`, a `library` and a `transcode`
 
 - `server.requests` lists only non-zero (method, route, status class) combinations. `server.request_duration` lists only routes with at least one sample.
 - `route` is a fixed template (`/items/{id}`, `/tags/{name}`, ...), never the concrete path; anything not matching a registered route is `other`. `method` is one of `GET PUT POST DELETE PATCH HEAD OPTIONS other`; `status_class` is `2xx`, `3xx`, `4xx` or `5xx`.
-- `rejected_total` counts every `401`, `413` and `429` response. `logins_total` counts `POST /auth/login` answered `200` (success) or `401`/`403` (failure). `upload_bytes_total` counts bytes accepted into the upload spool, including uploads later rejected by validation.
+- `rejected_total` counts every `401`, `413` and `429` response. `logins_total` counts `POST /auth/login` answered `200` (success) or `401`/`403` (failure). `upload_bytes_total` counts bytes accepted into the upload spool, including uploads later rejected by validation. `media_url_auth_total` counts [signed media URL](#signed-media-urls) attempts (a content `GET`/`HEAD` without `Authorization` that carries at least one of `u`, `exp`, `sig`) by outcome: `ok`; `expired` (authentic signature outside its validity window); `invalid` (missing/repeated/malformed parameter, bad signature including after a password change or user recreation, or media URLs disabled); `disabled_user` (user deleted or disabled). Failed attempts also count in `rejected_total.unauthorized`.
 - Histogram `buckets` are cumulative, `le` is in seconds, and the last bucket is `"+Inf"`. Early `413` rejections are counted in `requests` but not in `request_duration` or `in_flight_requests`.
 - `library` mirrors `Imager::metrics()` with its snake_case names (`images_added`, `validate`, `hash`, ...); see [Metrics and Monitoring](metrics.md) for the list. Library histograms use the same bucket layout (100 ns to 30 s, then `+Inf`).
 - `transcode` is `{"enabled":false}` when `[transcode]` is disabled. When enabled it holds `enabled: true`, `requests` (`thumb`/`preview`/`full` x `original`, `hit`, `miss`, `not_modified`, `busy`, `too_large`, `failed`, `unsupported`), `jobs_run`, the gauges `running`, `waiting`, `reserved_bytes`, `cache_bytes`, `cache_files`, `negative_entries`, the counters `evictions`, `write_failures`, `untagged_wide_gamut`, `eager_queued`, `eager_dropped`, and `duration` (a histogram per `source` x `size` that has samples, same bucket layout as `request_duration`). See [Metrics](metrics.md#rendition-metrics-imagerd).
@@ -204,6 +206,7 @@ Metric families:
 | `phto_http_rejected_total` | counter | `reason` = `too_large`, `unauthorized`, `throttled` |
 | `phto_upload_bytes_total` | counter | |
 | `phto_logins_total` | counter | `result` = `success`, `failure` |
+| `phto_media_url_auth_total` | counter | `result` = `ok`, `expired`, `invalid`, `disabled_user` |
 | `phto_uptime_seconds` | gauge | |
 | `phto_process_resident_memory_bytes` | gauge | (VmRSS from `/proc/self/status`; 0 where unavailable) |
 | `phto_process_resident_memory_peak_bytes` | gauge | (VmHWM) |
@@ -322,6 +325,7 @@ Auth: Bearer. Lists items in database order (no sort parameter).
 | `tags` | string | Comma-separated tag names; item must have all (AND). May be repeated; duplicates ignored. Each name follows the tag rule; empty elements give 400. |
 | `untagged` | `true`/`false` | Only items with no tags. Cannot be combined with `tags` (400). |
 | `offset`, `limit` | integer | [Pagination](#pagination) |
+| `mediaUrls` | `true`/`false` | `true` adds a `contentUrl` to every item (see [Signed media URLs](#signed-media-urls)). Any other value, or a repeated `mediaUrls`, gives 400. |
 
 Tag names containing commas cannot be filtered with this parameter. A `%00` anywhere in the query returns 400.
 
@@ -331,15 +335,17 @@ Tag names containing commas cannot be filtered with this parameter. A `%00` anyw
 {"items":[{"id":"<64 hex>","name":"IMG_0001.jpg","size":2481920,"ext":"jpg","tags":["holiday","2026"]}],"offset":0,"limit":50}
 ```
 
+With `mediaUrls=true` each item also carries `"contentUrl":"/items/<id>/content?u=alice&exp=1796400000&sig=<22 chars>"`. No `contentUrl` is returned when media URLs are disabled (`media_url_ttl_s = 0`).
+
 Errors: `400 BadRequest`, `401`, `500 Internal`.
 
 ### GET /items/{id}
 
-Auth: Bearer. `200` single item object as above. Errors: `400` (id format), `401`, `404 NotFound`, `500`.
+Auth: Bearer. `200` single item object as above. Query: `mediaUrls=true|false` as for [GET /items](#get-items) (adds `contentUrl`). Errors: `400` (id format, bad `mediaUrls`), `401`, `404 NotFound`, `500`.
 
 ### GET /items/{id}/content
 
-Auth: Bearer. Returns the stored file or, when asked (or when the client cannot display the stored format), a **rendition**: a resized, re-encoded JPEG or PNG ([plan 0023](../plan/0023.TRANSCODING.md)). `HEAD` takes the same path as `GET` (and may therefore generate a rendition).
+Auth: Bearer, or a [signed media URL](#signed-media-urls) (`u`, `exp`, `sig`) when the request has no `Authorization` header. Returns the stored file or, when asked (or when the client cannot display the stored format), a **rendition**: a resized, re-encoded JPEG or PNG ([plan 0023](../plan/0023.TRANSCODING.md)). `HEAD` takes the same path as `GET` (and may therefore generate a rendition).
 
 Query parameters (exact lowercase tokens; anything else, including an empty value, is `400`):
 
@@ -404,16 +410,59 @@ Errors (envelope):
 
 Errors from negotiation and generation use the JSON envelope; `Vary: Accept` is added to them when `Accept` was consulted.
 
+### Signed media URLs
+
+`<img>`, `srcset`, `<video>` and AVPlayer cannot send an `Authorization` header. A Bearer client can instead ask for **signed media URLs** and hand those to the browser.
+
+**Flow.**
+
+1. `GET /items?mediaUrls=true` (or `GET /items/{id}?mediaUrls=true`) with the Bearer token. Each item gets `contentUrl`, a path relative to the server origin:
+   `/items/<id>/content?u=<login, percent-encoded>&exp=<unix seconds>&sig=<22 characters base64url>`
+2. Use it as an image source, appending rendition parameters (they are **not** signed, so one URL serves every size and format):
+   ```html
+   <img src="https://imager.example.lan/items/ab12…/content?u=alice&exp=1796400000&sig=Zk3…&size=thumb"
+        srcset="https://imager.example.lan/items/ab12…/content?u=alice&exp=1796400000&sig=Zk3…&size=thumb 512w,
+                https://imager.example.lan/items/ab12…/content?u=alice&exp=1796400000&sig=Zk3…&size=preview 2048w"
+        sizes="(max-width: 600px) 100vw, 512px">
+   ```
+   ```
+   curl -o thumb.jpg 'https://imager.example.lan/items/<id>/content?u=alice&exp=1796400000&sig=<sig>&size=thumb'
+   ```
+   Always take the whole `contentUrl` from the server and add `&size=…&format=…`; do not rebuild it.
+
+**What a URL grants.** Read access to the *content* of that one item as that one user: `GET` and `HEAD` of `/items/<id>/content`, with `Range`, `If-None-Match` and every `size`/`format`. It is not accepted on any other route or method (such a request is an ordinary unauthenticated request: `401`), cannot mint further URLs, and cannot list, upload, delete or read statistics. Changing the item id, the login, `exp` or `sig` invalidates it.
+
+**Lifetime.** With `ttl = [auth].media_url_ttl_s` (default 86400, `0` disables) and `bucket = min(21600, ttl / 4)` (at least 1 s), `exp = floor(now / bucket) * bucket + ttl`. A URL is therefore identical for the length of one bucket (browser caches keep hitting the same URL) and stays valid for more than `ttl - bucket` seconds (at least 18 h with the defaults). A URL is valid iff `now < exp` and `exp <= now + ttl + bucket` (a far-future `exp` is rejected even if it is signed, e.g. after `ttl` was lowered), and the signature, user and credentials below check out. Refresh the URLs (re-list) at least once per `ttl - bucket`; a new bucket gives new URLs, so cached images are refetched once per bucket.
+
+**Revocation.** The signature key is derived from the JWT secret and the signature also covers the user's creation time and a digest of the stored password record. A URL stops working when:
+
+- it expires;
+- the user is deleted (also if recreated with the same login: the new account has a new creation time), or disabled (it works again if the user is re-enabled before `exp`);
+- the user's **password is changed** (this differs from Bearer tokens, which survive a password change);
+- the JWT secret is rotated (all URLs and all tokens);
+- `media_url_ttl_s` is set to `0` and the server restarted.
+
+Demoting or promoting a user does not matter: the content route does not depend on `isAdmin`.
+
+**Precedence and strictness.**
+
+- A request with *any* `Authorization` header is judged by that header alone: the media parameters are ignored and there is no fallback, even if the signature is valid and the Bearer token is not.
+- `u`, `exp` and `sig` must each appear exactly once; `exp` must be plain decimal digits without a leading zero; a `%00` anywhere in the query is rejected. Anything else is `401`.
+- Every failure is `401 Unauthorized` with `WWW-Authenticate: Bearer` and the usual envelope; the response does not say which check failed.
+- Responses to media-URL requests carry `Referrer-Policy: no-referrer`.
+
+**Security notes.** A media URL is a capability: anyone who obtains it can read that item until it expires. It is visible in the browser history and in the logs of any proxy that records query strings. `imagerd`'s own access log never contains the query string; configure your reverse proxy the same way ([Deployment: Reverse proxy](DEPLOYMENT.md#reverse-proxy)). Use TLS where URLs can cross untrusted networks. Monitor `phto_media_url_auth_total` ([metrics](metrics.md#media-url-metrics-imagerd)).
+
 ### GET /capabilities
 
 Auth: Bearer (any user). Describes the renditions the server offers:
 
 ```json
 {"image":{"formats":["image/jpeg","image/png"],"sizes":{"thumb":512,"preview":2048},"revision":"r1","enabled":true},
- "video":{"transcode":false},"mediaUrls":{"enabled":false}}
+ "video":{"transcode":false},"mediaUrls":{"enabled":true,"ttlSeconds":86400}}
 ```
 
-`image.enabled` is `false` when `[transcode]` is disabled: originals are still served, but `thumb`/`preview` and format conversion answer `406`. `mediaUrls` is reserved for signed media URLs (not available yet; always `false`).
+`image.enabled` is `false` when `[transcode]` is disabled: originals are still served, but `thumb`/`preview` and format conversion answer `406`. `mediaUrls.enabled` is `false` (and `ttlSeconds` `0`) when `[auth].media_url_ttl_s = 0`: no `contentUrl` is minted and media URLs are not accepted; otherwise `ttlSeconds` is that setting. See [Signed media URLs](#signed-media-urls).
 
 Errors: `401 Unauthorized`.
 

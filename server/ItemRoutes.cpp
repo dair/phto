@@ -25,6 +25,7 @@
 
 #include "AuthRoutes.h"
 #include "Json.h"
+#include "MediaUrl.h"
 #include "ServerMetrics.h"
 #include "Upload.h"
 
@@ -40,7 +41,7 @@ std::string baseName(std::string name) {
   return pos == std::string::npos ? name : name.substr(pos + 1);
 }
 
-crow::json::wvalue imageToJson(const imager::ImageInfo& info) {
+crow::json::wvalue imageToJson(const imager::ImageInfo& info, const MediaUrlMinter* minter = nullptr) {
   crow::json::wvalue body;
   body["id"] = info.id;
   body["name"] = info.name;
@@ -51,14 +52,23 @@ crow::json::wvalue imageToJson(const imager::ImageInfo& info) {
     tags.emplace_back(t);
   }
   body["tags"] = std::move(tags);
+  if (minter != nullptr) {
+    body["contentUrl"] = minter->contentUrl(info.id);
+  }
   return body;
 }
 
 /// GET /items: ?tags=a,b (AND; `tags` may repeat) | ?untagged=true | none; ?offset&limit.
-crow::response listItems(imager::Imager& imager, const crow::request& req) {
+crow::response listItems(
+  imager::Imager& imager, const MediaUrlContext& media, const std::string& login, const crow::request& req
+) {
   uint32_t offset = 0, limit = DEFAULT_PAGE_LIMIT;
   crow::response err;
   if (!parsePage(req, offset, limit, err)) {
+    return err;
+  }
+  const auto wantUrls = parseMediaUrlsParam(req, err);
+  if (!wantUrls) {
     return err;
   }
 
@@ -120,10 +130,20 @@ crow::response listItems(imager::Imager& imager, const crow::request& req) {
     return errorResponse(items.error(), "internal error");
   }
 
+  // nullopt (no contentUrl at all) when media URLs are disabled or the user is gone.
+  std::optional<MediaUrlMinter> minter;
+  if (*wantUrls) {
+    try {
+      minter = MediaUrlMinter::create(media, login);
+    } catch (const auth::AuthException& e) {
+      CROW_LOG_ERROR << "GET /items: user store failed: " << e.what();
+      return internalError();
+    }
+  }
   std::vector<crow::json::wvalue> arr;
   arr.reserve(items->size());
   for (const auto& it : *items) {
-    arr.push_back(imageToJson(it));
+    arr.push_back(imageToJson(it, minter ? &*minter : nullptr));
   }
   crow::json::wvalue body;
   body["items"] = std::move(arr);
@@ -600,7 +620,9 @@ crow::response getContent(
 
 } // namespace
 
-void registerItemRoutes(crow::App<AuthMiddleware>& app, imager::Imager& imager, const RenditionContext& rc) {
+void registerItemRoutes(
+  crow::App<AuthMiddleware>& app, imager::Imager& imager, const RenditionContext& rc, const MediaUrlContext& media
+) {
   CROW_ROUTE(app, "/items").methods(crow::HTTPMethod::Put)([&app, &imager, rc](const crow::request& req) {
     if (!requireAuth(app, req)) {
       return unauthorized("authentication required");
@@ -608,20 +630,27 @@ void registerItemRoutes(crow::App<AuthMiddleware>& app, imager::Imager& imager, 
     return putItem(rc, imager, req);
   });
 
-  CROW_ROUTE(app, "/items").methods(crow::HTTPMethod::Get)([&app, &imager](const crow::request& req) {
-    if (!requireAuth(app, req)) {
+  CROW_ROUTE(app, "/items").methods(crow::HTTPMethod::Get)([&app, &imager, media](const crow::request& req) {
+    const auto claims = requireAuth(app, req);
+    if (!claims) {
       return unauthorized("authentication required");
     }
-    return listItems(imager, req);
+    return listItems(imager, media, claims->login, req);
   });
 
   CROW_ROUTE(app, "/items/<string>")
-    .methods(crow::HTTPMethod::Get)([&app, &imager](const crow::request& req, const std::string& id) {
-      if (!requireAuth(app, req)) {
+    .methods(crow::HTTPMethod::Get)([&app, &imager, media](const crow::request& req, const std::string& id) {
+      const auto claims = requireAuth(app, req);
+      if (!claims) {
         return unauthorized("authentication required");
       }
       if (!isLowerHex64(id)) {
         return badRequest("id must be 64 lowercase hex characters");
+      }
+      crow::response err;
+      const auto wantUrl = parseMediaUrlsParam(req, err);
+      if (!wantUrl) {
+        return err;
       }
       std::optional<imager::ImageInfo> info;
       try {
@@ -633,19 +662,33 @@ void registerItemRoutes(crow::App<AuthMiddleware>& app, imager::Imager& imager, 
       if (!info) {
         return errorResponse(imager::ErrorCode::FileNotFound, "item not found");
       }
-      crow::json::wvalue body = imageToJson(*info);
+      std::optional<MediaUrlMinter> minter;
+      if (*wantUrl) {
+        try {
+          minter = MediaUrlMinter::create(media, claims->login);
+        } catch (const auth::AuthException& e) {
+          CROW_LOG_ERROR << "GET /items/{id}: user store failed: " << e.what();
+          return internalError();
+        }
+      }
+      crow::json::wvalue body = imageToJson(*info, minter ? &*minter : nullptr);
       return jsonOk(200, body);
     });
 
   CROW_ROUTE(app, "/items/<string>/content")
     .methods(crow::HTTPMethod::Get)([&app, &imager, rc](const crow::request& req, const std::string& id) {
-      if (!requireAuth(app, req)) {
+      const auto claims = requireAuth(app, req);
+      if (!claims) {
         return unauthorized("authentication required");
       }
       if (!isLowerHex64(id)) {
         return badRequest("id must be 64 lowercase hex characters");
       }
-      return getContent(rc, imager, req, id);
+      auto res = getContent(rc, imager, req, id);
+      if (claims->viaMediaUrl) { // the URL carries a credential: keep it out of Referer headers sent onward
+        res.set_header("Referrer-Policy", "no-referrer");
+      }
+      return res;
     });
 
   CROW_ROUTE(app, "/items/<string>")

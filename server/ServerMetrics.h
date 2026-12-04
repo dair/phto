@@ -51,6 +51,16 @@ public:
   /// Also derives rejected_total (401/413/429) and logins_total (POST /auth/login: 200 success; 401/403 failure).
   void record(crow::HTTPMethod method, std::string_view path, int status, int64_t latencyNs) noexcept;
 
+  /// Outcome of one signed-media-URL authentication attempt (`phto_media_url_auth_total{result}`).
+  enum class MediaUrlResult {
+    Ok,
+    Expired,      ///< authentic signature, outside the validity window
+    Invalid,      ///< missing/duplicate/malformed parameters, bad signature, media URLs disabled
+    DisabledUser, ///< the user is gone or disabled
+  };
+
+  void recordMediaUrlAuth(MediaUrlResult r) noexcept;
+
   /// Bytes accepted into upload spools (including those of uploads later rejected by validation).
   void addUploadBytes(uint64_t n) noexcept {
     m_uploadBytes.add(n);
@@ -76,6 +86,7 @@ public:
     uint64_t uploadBytes{0};
     uint64_t rejectedTooLarge{0}, rejectedUnauthorized{0}, rejectedThrottled{0};
     uint64_t loginSuccess{0}, loginFailure{0};
+    uint64_t mediaUrlOk{0}, mediaUrlExpired{0}, mediaUrlInvalid{0}, mediaUrlDisabledUser{0};
     uint64_t rssBytes{0}, peakRssBytes{0};                                          // 0 when /proc is unavailable
     std::vector<RequestCount> requests;                                             // non-zero series only
     std::vector<std::pair<std::string_view, metrics::Histogram::Snapshot>> latency; // routes with samples only
@@ -96,6 +107,10 @@ private:
   metrics::Counter m_throttled{"rejected_throttled"};
   metrics::Counter m_loginOk{"login_success"};
   metrics::Counter m_loginFail{"login_failure"};
+  metrics::Counter m_mediaOk{"media_url_ok"};
+  metrics::Counter m_mediaExpired{"media_url_expired"};
+  metrics::Counter m_mediaInvalid{"media_url_invalid"};
+  metrics::Counter m_mediaDisabledUser{"media_url_disabled_user"};
 };
 
 /// JSON for GET /stats "server" (snake_case, stable field names).

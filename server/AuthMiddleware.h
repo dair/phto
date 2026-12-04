@@ -14,6 +14,7 @@
 
 #include "AccessLog.h"
 #include "Json.h"
+#include "MediaUrl.h"
 #include "ServerMetrics.h"
 
 namespace server {
@@ -22,7 +23,10 @@ namespace server {
 /// the Authorization header. Stores the result in context::claims.
 /// A valid token is additionally re-checked against the user store (one indexed point query):
 /// deleted or disabled users get no claims, and isAdmin/fullName come from the DB, so
-/// demotion takes effect immediately. Never rejects on auth grounds — enforcement is per-handler via requireAuth().
+/// demotion takes effect immediately. A GET/HEAD of /items/{id}/content without any
+/// Authorization header may instead carry a signed media URL (server/MediaUrl); its claims have `viaMediaUrl` set and
+/// exist for no other route or method, so no other handler ever sees them. Never rejects on auth grounds — enforcement
+/// is per-handler via requireAuth().
 ///
 /// Also the single place for cross-cutting hardening (§13): every response (including 401/403/404/405 and error
 /// envelopes) gets `X-Content-Type-Options: nosniff` and, unless a handler set one, `Cache-Control: no-store`, and
@@ -34,6 +38,7 @@ struct AuthMiddleware {
   auth::UserStore* users{nullptr};
   AccessLog* accessLog{nullptr};
   ServerMetrics* metrics{nullptr};
+  MediaUrlContext media; ///< signed media URLs; unset (or ttl 0) = never accepted
 
   struct context {
     std::optional<auth::TokenService::Claims> claims;
@@ -73,6 +78,9 @@ struct AuthMiddleware {
     ctx.claims.reset();
     try {
       ctx.claims = authenticate(req);
+      if (!ctx.claims) {
+        ctx.claims = authenticateMediaUrl(req, media, metrics);
+      }
     } catch (const auth::AuthException&) {
       CROW_LOG_ERROR << "authentication backend unavailable";
       res = internalError();

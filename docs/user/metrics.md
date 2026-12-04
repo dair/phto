@@ -191,6 +191,14 @@ These track memory pressure from in-flight file buffers.
 
 Useful signals: a rising `busy` share means `max_concurrent`/`max_waiting` are too small for the burst (or raise eager thumbnails' value); `failed` growth points at corrupt sources (check the log, the key is remembered for 10 minutes); `cache_bytes` near the cap with steady `evictions` means the working set exceeds `cache_max_mb`.
 
+### Media URL metrics (imagerd)
+
+| Family | Type | Labels | Meaning |
+|--------|------|--------|---------|
+| `phto_media_url_auth_total` | counter | `result` = `ok`, `expired`, `invalid`, `disabled_user` | One per [signed media URL](API.md#signed-media-urls) attempt: a `GET`/`HEAD` of `/items/<id>/content` without `Authorization` carrying at least one of `u`, `exp`, `sig`. `ok` accepted; `expired` authentic signature outside its validity window; `invalid` missing/repeated/malformed parameters, bad signature (including after a password change or user recreation) or media URLs disabled; `disabled_user` user deleted or disabled. |
+
+This is a separate family, not folded into `phto_http_rejected_total` (failed attempts also increment `phto_http_rejected_total{reason="unauthorized"}`, being `401`s). Admin `GET /stats` shows the same numbers as `server.media_url_auth_total` (`ok`, `expired`, `invalid`, `disabled_user`). A rising `expired` share means clients refresh their URLs too rarely; a burst of `invalid` is probing or a rotated JWT secret. The series are always exposed (zero when media URLs are disabled).
+
 ---
 
 ## Interpreting the Snapshot Format

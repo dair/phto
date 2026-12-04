@@ -20,6 +20,7 @@ public:
     std::string login;
     std::string fullName;
     bool isAdmin{false};
+    bool viaMediaUrl{false}; ///< set by the server middleware for signed media URLs; never by verify()
   };
 
   /// Verify a Bearer token: check signature, expiry, and issuer.

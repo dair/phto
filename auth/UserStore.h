@@ -57,6 +57,11 @@ public:
   /// Fetch stored PasswordRecord for login verification; returns nullopt when not found.
   std::optional<PasswordRecord> getPassword(const std::string& login);
 
+  /// Opaque 16-hex-character digest of the user's stored password record (algorithm, iterations, salt, hash);
+  /// nullopt when the login is absent. Changes whenever the password is set, never reveals the hash itself.
+  /// Bound into signed media URLs so a password change revokes them.
+  std::optional<std::string> credentialTag(const std::string& login);
+
   /// Return users ordered by login, with optional pagination.
   std::vector<User> list(std::optional<db::Pagination> page = std::nullopt);
 

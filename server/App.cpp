@@ -27,6 +27,7 @@ App::App(
   imager::Imager& imager,
   auth::UserStore& userStore,
   auth::TokenService& tokenService,
+  const auth::MediaUrlSigner& mediaSigner,
   const config::AuthConfig& authCfg,
   const config::TranscodeConfig& transcodeCfg
 )
@@ -34,6 +35,7 @@ App::App(
     m_imager(imager),
     m_userStore(userStore),
     m_tokenService(tokenService),
+    m_mediaSigner(mediaSigner),
     m_authCfg(authCfg),
     m_transcodeCfg(transcodeCfg),
     m_proxies(TrustedProxies::parse(cfg.trustedProxies)), // throws std::invalid_argument on a bad entry
@@ -44,6 +46,7 @@ App::App(
   mw.users = &m_userStore;
   mw.accessLog = &m_log;
   mw.metrics = &m_metrics;
+  mw.media = MediaUrlContext{&m_mediaSigner, &m_userStore};
 
   if (transcodeCfg.enabled) {
     constexpr uint64_t MIB = uint64_t{1} << 20;
@@ -118,7 +121,7 @@ void App::registerRoutes() {
     }
   });
 
-  // GET /capabilities — what renditions this server offers (any authenticated user). mediaUrls arrive with step 9.
+  // GET /capabilities — what renditions this server offers (any authenticated user).
   CROW_ROUTE(m_crow, "/capabilities").methods(crow::HTTPMethod::Get)([this](const crow::request& req) {
     if (!requireAuth(m_crow, req)) {
       return unauthorized("authentication required");
@@ -130,13 +133,14 @@ void App::registerRoutes() {
     body["image"]["revision"] = std::string{transcode::DerivativeCache::PIPELINE_REVISION};
     body["image"]["enabled"] = m_transcode.has_value();
     body["video"]["transcode"] = false;
-    body["mediaUrls"]["enabled"] = false;
+    body["mediaUrls"]["enabled"] = m_mediaSigner.enabled();
+    body["mediaUrls"]["ttlSeconds"] = m_mediaSigner.ttlSeconds();
     return jsonOk(200, body);
   });
 
   registerAuthRoutes(m_crow, m_userStore, m_tokenService, m_authCfg, m_proxies);
   registerUserRoutes(m_crow, m_userStore, m_authCfg.pbkdf2Iterations);
-  registerItemRoutes(m_crow, m_imager, m_renditions);
+  registerItemRoutes(m_crow, m_imager, m_renditions, MediaUrlContext{&m_mediaSigner, &m_userStore});
   registerTagRoutes(m_crow, m_imager);
   installRequestPolicy(m_crow, m_cfg.maxUploadBytes, m_log, m_drain, m_cfg.drainTimeoutSeconds);
 }

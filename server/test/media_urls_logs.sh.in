@@ -1,0 +1,195 @@
+# server/test/media_urls_logs.sh.in — sourced by test_media_urls.sh.in (sections 11-13); configured by configure_file(@ONLY).
+
+media_section_logs() {
+# ======================================================================================================================
+# 11. No leakage: access logs (text on A, JSON on J) never contain signatures or the query
+# ======================================================================================================================
+seed_daemon json "$P_JSON" - "$SECRET" 'access_log_format = "json"' yes || { echo "FATAL: daemon J"; exit 1; }
+J_PID=$DPID; J_BASE=$BASE
+J_URL=$(mint "$TOK_SEED" "$ID_ONE")
+http "$T/j-1" "$J_BASE$J_URL"
+http "$T/j-2" "$J_BASE$J_URL&size=thumb"
+http "$T/j-3" "$J_BASE$(murl "$J_URL" flip sig 0)"
+http "$T/j-4" "$J_BASE$J_URL" -H "Range: bytes=0-9"
+J_SIG=$(murl "$J_URL" get sig); J_EXP=$(murl "$J_URL" get exp)
+check "log setup: the media requests behaved (200, 200, 401, 206)" eq "$(st "$T/j-1")/$(st "$T/j-2")/$(st "$T/j-3")/$(st "$T/j-4")" "200/200/401/206"
+stop_daemon "$J_PID"
+check "log json: the request is logged (non-vacuous): content route, status 200" grep -q "\"path\":\"/items/$ID_ONE/content\"" "$T/d-json.err"
+check "log json: the signature is absent" bash -c '! grep -Fq -- "$1" "$2"' _ "$J_SIG" "$T/d-json.err"
+check "log json: no sig= / exp= / u= parameter text" bash -c '! grep -Eq "sig=|exp=|[?&]u=" "$1"' _ "$T/d-json.err"
+check "log json: no query string marker after the content path" bash -c '! grep -Fq -- "content?" "$1"' _ "$T/d-json.err"
+check "log json: stdout has no signature either" bash -c '! grep -Fq -- "$1" "$2"' _ "$J_SIG" "$T/d-json.out"
+check "log json: the mutated (tampered) signature is absent too" bash -c '! grep -Fq -- "$1" "$2"' _ "$(murl "$(murl "$J_URL" flip sig 0)" get sig)" "$T/d-json.err"
+check "log text: daemon A logged its media requests (non-vacuous)" grep -q "/items/$ID_ONE/content" "$T/d-a.err"
+grep -E '^[A-Za-z0-9_-]{22}$' "$T/sigs.txt" | sort -u > "$T/sigs.clean"
+check "log text: the test handed out at least 15 distinct signatures (non-vacuous)" test "$(wc -l < "$T/sigs.clean")" -ge 15
+cat "$T"/d-*.err > "$T/all.err"; cat "$T"/d-*.out > "$T/all.out"
+check "log text: none of the signatures handed out appears in daemon A's log" bash -c '! grep -Ff "$1" "$2"' _ "$T/sigs.clean" "$T/d-a.err"
+check "log all: none of the signatures appears in ANY daemon's stderr or stdout" bash -c '! grep -Ff "$1" "$2" "$3"' _ "$T/sigs.clean" "$T/all.err" "$T/all.out"
+check "log text: no sig= / exp= / u= text in daemon A's log" bash -c '! grep -Eq "sig=|[?&]exp=|[?&]u=" "$1"' _ "$T/d-a.err"
+check "log text: no query string marker after the content path" bash -c '! grep -Fq -- "content?" "$1"' _ "$T/d-a.err"
+
+# ======================================================================================================================
+# 11b. nginx with the documented query-free log_format (DEPLOYMENT.md) in front of daemon A
+# ======================================================================================================================
+NGINX_BIN=$(command -v nginx || true); [ -n "$NGINX_BIN" ] || { [ -x /usr/sbin/nginx ] && NGINX_BIN=/usr/sbin/nginx; }
+if [ -z "$NGINX_BIN" ] || [ ! -f "$DEPLOY_DOC" ]; then
+  echo "NOTE: nginx or DEPLOYMENT.md not available — nginx log section skipped"
+else
+  N="$T/nginx"; mkdir -p "$N"
+  # the snippet under test is read from the documentation itself
+  python3 -I - "$DEPLOY_DOC" "$N/snippet.conf" "$N/phto.access.log" <<'PYEOF'
+import re, sys
+doc = open(sys.argv[1]).read()
+blocks = re.findall(r"```nginx\n(.*?)```", doc, re.S)
+snip = next(b for b in blocks if "log_format phto" in b)
+snip = snip.replace("/var/log/nginx/phto.access.log", sys.argv[3])
+open(sys.argv[2], "w").write(snip)
+PYEOF
+  check "nginx: the documented snippet was found and is query-free (uses \$uri)" bash -c 'grep -q "log_format phto" "$1" && grep -q "\$uri" "$1" && ! grep -Eq "\\\$(args|is_args|query_string|request_uri|request)[^_a-z]" "$1"' _ "$N/snippet.conf"
+  cat > "$N/nginx.conf" <<NGEOF
+daemon off;
+master_process off;
+pid $N/nginx.pid;
+error_log $N/error.log warn;
+events { worker_connections 64; }
+http {
+ client_body_temp_path $N/cb;
+ proxy_temp_path $N/pt;
+ fastcgi_temp_path $N/fc;
+ uwsgi_temp_path $N/uw;
+ scgi_temp_path $N/sc;
+$(cat "$N/snippet.conf")
+ # control: nginx's own default format, which DOES log the query (proves the proxy forwarded it and the oracle is not vacuous)
+ access_log $N/default.access.log combined;
+ server {
+  listen 127.0.0.1:$P_NGX;
+  location / {
+   proxy_pass http://127.0.0.1:$P_A;
+   proxy_http_version 1.1;
+   proxy_set_header Connection "";
+   proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+  }
+ }
+}
+NGEOF
+  "$NGINX_BIN" -t -p "$N/" -c "$N/nginx.conf" >"$N/test.out" 2>&1
+  check "nginx -t accepts the configuration containing the documented snippet" eq "$?" 0
+  "$NGINX_BIN" -p "$N/" -c "$N/nginx.conf" >"$N/run.out" 2>&1 &
+  NGX_PID=$!; PIDS+=("$NGX_PID")
+  NGX="http://127.0.0.1:$P_NGX"
+  wait_ngx() { [ "$(curl -s -o /dev/null -w '%{http_code}' --retry 10 --retry-delay 1 --retry-connrefused "$NGX/health")" = 200 ]; }
+  check "nginx: proxy up" wait_ngx
+  BASE="http://127.0.0.1:$P_A"; NURL=$(mint "$TOK_ALICE" "$ID_ONE")
+  NSIG=$(murl "$NURL" get sig)
+  http "$T/n-1" "$NGX$NURL"
+  http "$T/n-2" "$NGX$NURL&size=thumb"
+  http "$T/n-3" "$NGX$(murl "$NURL" flip sig 0)"
+  http "$T/n-4" "$NGX$NURL" -H "Range: bytes=0-9"
+  check "nginx: media URLs work through the proxy (200, 200, 401, 206)" eq "$(st "$T/n-1")/$(st "$T/n-2")/$(st "$T/n-3")/$(st "$T/n-4")" "200/200/401/206"
+  check "nginx: the proxied bytes are exact" cmp -s "$T/n-1.body" "$G/one.jpg"
+  check "nginx: Referrer-Policy survives the proxy" eq "$(hdr "$T/n-1" referrer-policy)" no-referrer
+  kill -TERM "$NGX_PID" 2>/dev/null; wait "$NGX_PID" 2>/dev/null || true
+  check "nginx: the control log (default format) contains the signature — the query really reached nginx" grep -Fq -- "$NSIG" "$N/default.access.log"
+  check "nginx: the phto-format access log recorded the requests (non-vacuous)" bash -c '[ "$(grep -c "/items/$1/content" "$2")" -ge 4 ]' _ "$ID_ONE" "$N/phto.access.log"
+  check "nginx: the phto-format log has no signature" bash -c '! grep -Fq -- "$1" "$2"' _ "$NSIG" "$N/phto.access.log"
+  check "nginx: the phto-format log has no sig=/exp=/u= and no '?'" bash -c '! grep -Eq "sig=|exp=|[?&]u=|\?" "$1"' _ "$N/phto.access.log"
+  check "nginx: error log (warn) has no signature" bash -c '! grep -Fq -- "$1" "$2"' _ "$NSIG" "$N/error.log"
+fi
+BASE="http://127.0.0.1:$P_A"
+
+# ======================================================================================================================
+# 12. Metrics (admin)
+# ======================================================================================================================
+# phto_media_url_auth_total{result=ok|expired|invalid|disabled_user}; /stats server.media_url_auth_total mirrors it.
+# Counted: a GET/HEAD /items/<id>/content WITHOUT Authorization that presents at least one of u/exp/sig.
+# Not counted: bare requests, requests with Authorization, other routes, minting.
+cat > "$T/prom.py" <<'PYEOF'
+import re, sys
+# prom.py <file> <name> [label=value ...]: sum of the samples of <name> whose labels match
+text = open(sys.argv[1]).read()
+want = dict(a.split("=", 1) for a in sys.argv[3:])
+total = 0.0
+found = False
+for line in text.splitlines():
+    m = re.match(r'^([a-zA-Z_:][a-zA-Z0-9_:]*)(\{(.*)\})?\s+(\S+)$', line)
+    if not m or m.group(1) != sys.argv[2]:
+        continue
+    labels = dict(re.findall(r'(\w+)="((?:[^"\\]|\\.)*)"', m.group(3) or ""))
+    if all(labels.get(k) == v for k, v in want.items()):
+        total += float(m.group(4))
+        found = True
+print(int(total) if found else "missing")
+PYEOF
+BASE="http://127.0.0.1:$P_A"
+ADMIN_AUTH="$(bearer "$TOK_BOSS")"
+mc() { # mc <ok|expired|invalid|disabled_user> → current counter (Prometheus)
+  curl --silent --max-time 15 -H "$ADMIN_AUTH" "$BASE/metrics" > "$T/prom.txt"
+  python3 -I "$T/prom.py" "$T/prom.txt" phto_media_url_auth_total "result=$1"
+}
+mj() { # mj <result> → counter from /stats
+  curl --silent --max-time 15 -H "$ADMIN_AUTH" "$BASE/stats" > "$T/stats.json"
+  jq_py "$T/stats.json" "d['server']['media_url_auth_total']['$1']"
+}
+sumd() { local -a v=($1); echo $(( v[0] + v[1] + v[2] + v[3] )); }
+snap() { echo "$(mc ok) $(mc expired) $(mc invalid) $(mc disabled_user)"; }
+delta() { # delta "<before>" "<after>" → "dOk dExpired dInvalid dDisabled"
+  local -a b=($1) a=($2)
+  echo "$(( a[0] - b[0] )) $(( a[1] - b[1] )) $(( a[2] - b[2] )) $(( a[3] - b[3] ))"
+}
+check "metrics: all four result series exist in Prometheus" bash -c '[ "$1" != missing ] && [ "$2" != missing ] && [ "$3" != missing ] && [ "$4" != missing ]' _ "$(mc ok)" "$(mc expired)" "$(mc invalid)" "$(mc disabled_user)"
+check "metrics: /stats and Prometheus agree" eq "$(mj ok) $(mj expired) $(mj invalid) $(mj disabled_user)" "$(snap)"
+check "metrics: ok > 0 and invalid > 0 after the whole run (earlier scenarios were counted)" bash -c '[ "$1" -gt 0 ] && [ "$2" -gt 0 ] && [ "$3" -gt 0 ]' _ "$(mc ok)" "$(mc invalid)" "$(mc disabled_user)"
+
+M_BEFORE=$(snap)
+media_get "$T/mm-1" "$URL"                                              # ok +1
+media_head "$T/mm-2" "$URL"                                             # ok +1 (HEAD counts)
+media_get "$T/mm-3" "$URL&size=thumb"                                   # ok +1
+media_get "$T/mm-4" "$(murl "$URL" flip sig 0)"                         # invalid +1
+media_get "$T/mm-5" "$(murl "$URL" del u)"                              # invalid +1 (a parameter is present)
+media_get "$T/mm-6" "$(murl "$URL" dup exp "$EXP")"                     # invalid +1 (duplicate)
+media_get "$T/mm-7" "$L_URL"                                            # expired +1 (authentic, beyond now + ttl + bucket)
+media_get "$T/mm-8" "$(murl "$URL" set u nobody)"                       # disabled_user +1 (unknown user)
+admin user disable carol >/dev/null
+media_get "$T/mm-9" "$URL_C"                                            # disabled_user +1
+admin user enable carol >/dev/null
+# not counted:
+http "$T/mm-n1" "$BASE/items/$ID_ONE/content"                           # no parameter at all
+media_get "$T/mm-n2" "$URL" -H "$(bearer "$TOK_ALICE")"                 # Authorization present: Bearer path
+media_get "$T/mm-n3" "$(murl "$URL" flip sig 0)" -H "Authorization: Bearer garbage"
+http "$T/mm-n4" "$BASE/items/$ID_ONE$Q"                                 # another route
+http "$T/mm-n5" -X DELETE "$BASE/items/$ID_ONE$Q"
+http "$T/mm-n6" -H "$(bearer "$TOK_ALICE")" "$BASE/items/$ID_ONE?mediaUrls=true"   # minting
+M_AFTER=$(snap)
+check "metrics: statuses of the counted requests (200 200 200 401 401 401 401 401 401)" eq \
+  "$(for n in 1 2 3 4 5 6 7 8 9; do printf '%s ' "$(st "$T/mm-$n")"; done)" "200 200 200 401 401 401 401 401 401 "
+check "metrics: ok +3 (GET, HEAD, rendition)" eq "$(delta "$M_BEFORE" "$M_AFTER" | cut -d' ' -f1)" 3
+check "metrics: expired +1 (authentic URL beyond the future bound)" eq "$(delta "$M_BEFORE" "$M_AFTER" | cut -d' ' -f2)" 1
+check "metrics: invalid +3 (tampered sig, missing u, duplicate exp)" eq "$(delta "$M_BEFORE" "$M_AFTER" | cut -d' ' -f3)" 3
+check "metrics: disabled_user +2 (unknown login, disabled user)" eq "$(delta "$M_BEFORE" "$M_AFTER" | cut -d' ' -f4)" 2
+check "metrics: bare requests, Bearer requests, other routes and minting are not counted (total delta is exactly 9)" eq \
+  "$(sumd "$(delta "$M_BEFORE" "$M_AFTER")")" 9
+check "metrics: Prometheus labels carry no ids, logins or query strings" bash -c '! grep -E "phto_media_url_auth_total.*(alice|bob|sig|exp=|items)" "$1"' _ "$T/prom.txt"
+check "metrics: a non-admin cannot read /metrics" eq "$(curl -s -o /dev/null -w '%{http_code}' -H "$(bearer "$TOK_ALICE")" "$BASE/metrics")" 403
+check "metrics: a media URL cannot read /metrics or /stats" eq \
+  "$(curl -s -o /dev/null -w '%{http_code}' "$BASE/metrics$Q")/$(curl -s -o /dev/null -w '%{http_code}' "$BASE/stats$Q")" "401/401"
+
+# ======================================================================================================================
+# 13. mediaUrls parameter validation and the empty-Authorization corner
+# ======================================================================================================================
+http "$T/p-yes" -H "$(bearer "$TOK_ALICE")" "$BASE/items/$ID_ONE?mediaUrls=yes"
+check "mediaUrls=yes → 400 (only true/false)" eq "$(st "$T/p-yes")" 400
+http "$T/p-dup" -H "$(bearer "$TOK_ALICE")" "$BASE/items/$ID_ONE?mediaUrls=true&mediaUrls=true"
+check "mediaUrls given twice → 400" eq "$(st "$T/p-dup")" 400
+http "$T/p-list" -H "$(bearer "$TOK_ALICE")" "$BASE/items?mediaUrls=1"
+check "GET /items?mediaUrls=1 → 400" eq "$(st "$T/p-list")" 400
+http "$T/p-empty" -H "$(bearer "$TOK_ALICE")" "$BASE/items/$ID_ONE?mediaUrls="
+check "mediaUrls= (empty) → 400" eq "$(st "$T/p-empty")" 400
+http "$T/p-nul" -H "$(bearer "$TOK_ALICE")" "$BASE/items/$ID_ONE?mediaUrls=true%00"
+check "mediaUrls with an encoded NUL → 400" eq "$(st "$T/p-nul")" 400
+media_get "$T/p-hdr" "$URL" -H "Authorization;"
+check "an Authorization header that is present but empty counts as present: 401, no fallback to the URL" assert_rej "$T/p-hdr"
+media_get "$T/p-nulu" "$(murl "$URL" set u "alice%00")"
+check "u with an encoded NUL → 401" assert_rej "$T/p-nulu"
+
+}

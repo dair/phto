@@ -1,0 +1,207 @@
+#!/usr/bin/env bash
+# server/test/test_media_urls.sh.in — live-server signed media URL tests (plan 0023 step 9, §6, §9, §16.1;
+# plan 0027 §5 TC-E11/TC-E12 and §7 "Media lifetime"/"Request ambiguity"). Registered as "server_media_url_test";
+# configured by CMake configure_file(@ONLY). Ports 20440–20459:
+#   A 20440 (ttl 86400, transcoding on)   B 20441 (ttl 0)        C 20442 (ttl 4, 1 s buckets)
+#   L 20443 (ttl 864000)                  J 20444 (JSON log)     S 20445 (different JWT secret)
+#   nginx 20446 (proxy in front of A, with the log_format copied out of docs/user/DEPLOYMENT.md)
+#
+# Binding contract (team-lead, 2026-12-04):
+#   - contentUrl = /items/<id>/content?u=<login>&exp=<n>&sig=<22 base64url chars>, relative, minted only through a
+#     Bearer request with mediaUrls=true on GET /items and GET /items/{id}, for the requesting user.
+#   - Accepted only on GET/HEAD /items/<64hex>/content WITHOUT an Authorization header. With Authorization present the
+#     media parameters are ignored and there is no fallback. Any duplicate parameter => 401.
+#   - Valid iff now < exp, exp <= now + ttl + bucket (bucket = min(6 h, ttl/4), floor 1 s), the user exists, is enabled
+#     and the account generation (createdAt) and credential (password hash) are unchanged.
+#   - Every failure is 401 + WWW-Authenticate: Bearer with one indistinguishable body. Media-URL responses carry
+#     Referrer-Policy: no-referrer. The query string and signature never reach the access logs.
+# The future bound cannot be exercised by forging (that needs the key): daemon L mints with a longer TTL than A allows.
+
+set -uo pipefail
+
+IMAGERD_BIN="@IMAGERD_BIN@"
+IMAGERADMIN_BIN="@IMAGERADMIN_BIN@"
+DEPLOY_DOC="@CMAKE_SOURCE_DIR@/docs/user/DEPLOYMENT.md"
+PROBE="@PROBE_BIN@"
+MAKE="@MAKE_BIN@"
+
+for tool in curl python3 sha256sum cmp; do
+  if ! command -v "$tool" >/dev/null 2>&1; then
+    echo "SKIP: $tool not found — server_media_url_test skipped"
+    exit 77
+  fi
+done
+for f in "$IMAGERD_BIN" "$IMAGERADMIN_BIN" "$PROBE" "$MAKE"; do
+  [ -e "$f" ] || { echo "FATAL: $f missing"; exit 1; }
+done
+
+T=$(mktemp -d)
+SECRET="this-is-a-32-byte-test-secret-ok"
+SECRET2="a-different-32-byte-secret-for-s!"
+AUTH_DB="$T/auth.db"
+PASS=0
+FAIL=0
+PIDS=()
+DPID=""
+BASE=""
+trap cleanup EXIT
+
+# shellcheck source=/dev/null
+. "@LIB_DIR@/server_media_lib.sh"
+. "@LIB_DIR@/server_media_rejections.sh"
+. "@LIB_DIR@/server_media_lifecycle.sh"
+. "@LIB_DIR@/server_media_logs.sh"
+
+# ---- fixtures ------------------------------------------------------------------------------------------------------
+G="$T/gen"; mkdir -p "$G"
+"$MAKE" jpeg "$G/one.jpg" 1600 1000 || { echo "FATAL: image_make jpeg failed"; exit 1; }
+"$MAKE" png "$G/two.png" 1200 800 || { echo "FATAL: image_make png failed"; exit 1; }
+ID_ONE=$(sha256sum "$G/one.jpg" | cut -d' ' -f1)
+ID_TWO=$(sha256sum "$G/two.png" | cut -d' ' -f1)
+ID_NONE=$(printf 'no-such-item' | sha256sum | cut -d' ' -f1)
+SZ_ONE=$(stat -c %s "$G/one.jpg")
+: > "$T/sigs.txt"
+
+# seed_daemon <tag> <port> <ttl|-> <secret> [server-extra] [transcode]: write cfg, start, log alice in, upload both items
+seed_daemon() {
+  write_cfg "$T/$1.toml" "$2" "$1" "$3" "$4" "${5:-}" "${6:-yes}"
+  start_daemon "$T/$1.toml" "$2" "$1" || { echo "FATAL: daemon $1 not ready"; cat "$T/d-$1.err"; return 1; }
+  TOK_SEED=$(login alice alicepass1)
+  upload "$T/up-$1-one" "$TOK_SEED" "$G/one.jpg" one.jpg
+  upload "$T/up-$1-two" "$TOK_SEED" "$G/two.png" two.png
+  [ "$(st "$T/up-$1-one")" = 201 ] && [ "$(st "$T/up-$1-two")" = 201 ]
+}
+
+# ======================================================================================================================
+# Daemon A (ttl 86400) and users
+# ======================================================================================================================
+write_cfg "$T/a.toml" "$P_A" a - "$SECRET" "" yes
+add_user alice alicepass1 || { echo "FATAL: seed alice"; exit 1; }
+add_user bob bobpass123
+add_user carol carolpass1
+add_user dave davepass12
+add_user erin erinpass12
+add_user frank frankpass1
+add_user "zed@home.lan" zedpass123
+add_user boss bosspass12 --admin
+start_daemon "$T/a.toml" "$P_A" a || { echo "FATAL: daemon A not ready"; cat "$T/d-a.err"; exit 1; }
+TOK_ALICE=$(login alice alicepass1); TOK_BOB=$(login bob bobpass123); TOK_CAROL=$(login carol carolpass1)
+TOK_DAVE=$(login dave davepass12); TOK_ERIN=$(login erin erinpass12); TOK_FRANK=$(login frank frankpass1)
+TOK_ZED=$(login "zed@home.lan" zedpass123); TOK_BOSS=$(login boss bosspass12)
+check "setup: tokens" nonempty "$TOK_ALICE$TOK_BOB$TOK_CAROL$TOK_DAVE$TOK_ERIN$TOK_FRANK$TOK_ZED$TOK_BOSS"
+A_PID=$DPID
+upload "$T/up-one" "$TOK_ALICE" "$G/one.jpg" one.jpg; upload "$T/up-two" "$TOK_ALICE" "$G/two.png" two.png
+check "setup: upload one.jpg 201" eq "$(st "$T/up-one")" 201
+check "setup: upload two.png 201" eq "$(st "$T/up-two")" 201
+http "$T/baseline" "$BASE/items/$ID_ONE/content"
+check "baseline: bare unauthenticated content request is 401 with WWW-Authenticate" eq "$(st "$T/baseline")/$(hdr "$T/baseline" www-authenticate)" "401/Bearer"
+
+# ======================================================================================================================
+# 1. Minting
+# ======================================================================================================================
+http "$T/m-one" -H "$(bearer "$TOK_ALICE")" "$BASE/items/$ID_ONE?mediaUrls=true"
+check "mint: GET /items/{id}?mediaUrls=true → 200" eq "$(st "$T/m-one")" 200
+URL=$(jq_py "$T/m-one.body" 'd.get("contentUrl","")')
+echo "$(murl "$URL" get sig 2>/dev/null)" >> "$T/sigs.txt"
+check "mint: contentUrl is relative to /items/<id>/content?" test "${URL#/items/$ID_ONE/content?}" != "$URL"
+check "mint: query is exactly u, exp, sig" eq "$(murl "$URL" qlist | cut -d= -f1 | sort | tr '\n' ' ')" "exp sig u "
+check "mint: u is the requesting user" eq "$(murl "$URL" get u)" alice
+check "mint: exp is a decimal integer in (now, now + ttl + bucket]" python3 -I -c '
+import sys, time
+e = sys.argv[1]
+assert e.isdigit(), e
+e = int(e); n = time.time()
+assert n < e <= n + 86400 + 21600, (e, n)
+' "$(murl "$URL" get exp)"
+check "mint: sig is 22 base64url characters (128 bits, no padding)" python3 -I -c '
+import re, sys
+assert re.fullmatch(r"[A-Za-z0-9_-]{22}", sys.argv[1]), sys.argv[1]
+' "$(murl "$URL" get sig)"
+check "mint: no scheme/host in contentUrl" test "${URL:0:1}" = "/"
+check "mint: metadata fields are still present next to contentUrl" eq "$(jq_py "$T/m-one.body" 'd["id"]')" "$ID_ONE"
+check "mint: contentUrl does not pin size or format" python3 -I -c '
+import sys
+assert "size=" not in sys.argv[1] and "format=" not in sys.argv[1]
+' "$URL"
+
+http "$T/m-none" -H "$(bearer "$TOK_ALICE")" "$BASE/items/$ID_ONE"
+check "mint: no mediaUrls parameter → no contentUrl on GET /items/{id}" eq "$(jq_py "$T/m-none.body" '"contentUrl" in d')" False
+http "$T/m-false" -H "$(bearer "$TOK_ALICE")" "$BASE/items/$ID_ONE?mediaUrls=false"
+check "mint: mediaUrls=false → no contentUrl" eq "$(jq_py "$T/m-false.body" '"contentUrl" in d')" False
+http "$T/ml-none" -H "$(bearer "$TOK_ALICE")" "$BASE/items"
+check "mint: no mediaUrls parameter → no contentUrl in GET /items" eq "$(jq_py "$T/ml-none.body" 'any("contentUrl" in i for i in d["items"])')" False
+http "$T/ml" -H "$(bearer "$TOK_ALICE")" "$BASE/items?mediaUrls=true"
+check "mint: GET /items?mediaUrls=true → 200" eq "$(st "$T/ml")" 200
+check "mint: every listed item has its own relative contentUrl for alice" jq_py "$T/ml.body" '
+all(i["contentUrl"].startswith("/items/" + i["id"] + "/content?") and "u=alice" in i["contentUrl"] for i in d["items"]) and len(d["items"]) >= 2 or (_ for _ in ()).throw(AssertionError(d))'
+http "$T/ml-bob" -H "$(bearer "$TOK_BOB")" "$BASE/items?mediaUrls=true"
+check "mint: a second user receives URLs for HIMSELF (u=bob)" jq_py "$T/ml-bob.body" 'all("u=bob" in i["contentUrl"] for i in d["items"]) or (_ for _ in ()).throw(AssertionError(d))'
+URL_BOB=$(mint "$TOK_BOB" "$ID_ONE")
+check "mint: different users get different signatures for the same item" test "$(murl "$URL" get sig)" != "$(murl "$URL_BOB" get sig)"
+URL_TWO=$(mint "$TOK_ALICE" "$ID_TWO")
+check "mint: different items get different signatures for the same user" test "$(murl "$URL" get sig)" != "$(murl "$URL_TWO" get sig)"
+URL2=$(mint "$TOK_ALICE" "$ID_ONE")
+if [ "$URL2" != "$URL" ]; then URL=$(mint "$TOK_ALICE" "$ID_ONE"); URL2=$(mint "$TOK_ALICE" "$ID_ONE"); fi # a 6 h bucket boundary fell between
+check "mint: minting again inside the same bucket returns the identical URL (cache-stable)" eq "$URL2" "$URL"
+http "$T/m-unauth" "$BASE/items/$ID_ONE?mediaUrls=true"
+check "mint: no credentials + mediaUrls=true → 401, no contentUrl" eq "$(st "$T/m-unauth")/$(grep -c contentUrl "$T/m-unauth.body" || true)" "401/0"
+http "$T/m-viaurl" "$BASE/items/$ID_ONE$(murl "$URL" query)&mediaUrls=true"
+check "mint: a media URL cannot mint further URLs (GET /items/{id})" assert_rej "$T/m-viaurl"
+http "$T/m-viaurl-l" "$BASE/items$(murl "$URL" query)&mediaUrls=true"
+check "mint: a media URL cannot mint further URLs (GET /items)" assert_rej "$T/m-viaurl-l"
+URL_ZED=$(mint "$TOK_ZED" "$ID_ONE")
+check "mint: login with '@' and '.' is encoded so the URL round-trips (u present)" nonempty "$URL_ZED"
+
+# ======================================================================================================================
+# 2. Using the URL without Authorization
+# ======================================================================================================================
+media_get "$T/u-orig" "$URL"
+check "use: original with no Authorization → 200, exact bytes" assert_served "$T/u-orig" "$G/one.jpg"
+check "use: Referrer-Policy: no-referrer on the 200" eq "$(hdr "$T/u-orig" referrer-policy)" no-referrer
+check "use: no Set-Cookie" eq "$(nhdr "$T/u-orig" set-cookie)" 0
+check "use: ETag is the original's" eq "$(hdr "$T/u-orig" etag)" "\"$ID_ONE\""
+media_get "$T/u-zed" "$URL_ZED"
+check "use: URL of login zed@home.lan → 200, exact bytes" assert_served "$T/u-zed" "$G/one.jpg"
+media_get "$T/u-png" "$URL_TWO"
+check "use: the PNG item's own URL → 200, exact bytes" assert_served "$T/u-png" "$G/two.png"
+
+media_get "$T/u-thumb" "$URL&size=thumb"
+check "use: &size=thumb → 200 rendition, not the original" eq "$(st "$T/u-thumb")/$(hdr "$T/u-thumb" content-type)" "200/image/jpeg"
+check "use: thumb is 512 px on the long edge" eq "$("$PROBE" info "$T/u-thumb.body" | sed -n 's/^width=//p')" 512
+check "use: thumb ETag differs from the original's" test "$(hdr "$T/u-thumb" etag)" != "\"$ID_ONE\""
+check "use: Referrer-Policy: no-referrer on the rendition" eq "$(hdr "$T/u-thumb" referrer-policy)" no-referrer
+media_get "$T/u-thumb2" "$URL&size=thumb"
+check "use: the warm rendition is byte-identical" cmp -s "$T/u-thumb.body" "$T/u-thumb2.body"
+media_get "$T/u-tpng" "$URL&size=thumb&format=png"
+check "use: &size=thumb&format=png → image/png" eq "$(st "$T/u-tpng")/$(hdr "$T/u-tpng" content-type)" "200/image/png"
+media_get "$T/u-bad" "$URL&size=bogus"
+check "use: valid URL with a bad size is a 400, not an auth failure" eq "$(st "$T/u-bad")" 400
+
+media_head "$T/u-head" "$URL"
+# HEAD answers Content-Length: 0 (pre-existing behaviour, see transcode-server.md), so only status and an empty body are judged
+check "use: HEAD → 200, no body" eq "$(st "$T/u-head")/$(fsz "$T/u-head.body")" "200/0"
+check "use: Referrer-Policy: no-referrer on HEAD" eq "$(hdr "$T/u-head" referrer-policy)" no-referrer
+media_head "$T/u-head-t" "$URL&size=thumb"
+check "use: HEAD of a rendition → 200 + same ETag as its GET" eq "$(st "$T/u-head-t")/$(hdr "$T/u-head-t" etag)" "200/$(hdr "$T/u-thumb" etag)"
+
+media_get "$T/u-range" "$URL" -H "Range: bytes=0-99"
+check "use: Range bytes=0-99 → 206" eq "$(st "$T/u-range")/$(hdr "$T/u-range" content-range)" "206/bytes 0-99/$SZ_ONE"
+head -c 100 "$G/one.jpg" > "$T/slice-head"; tail -c 50 "$G/one.jpg" > "$T/slice-tail"
+check "use: the 206 body is the exact slice" cmp -s "$T/u-range.body" "$T/slice-head"
+check "use: Referrer-Policy: no-referrer on the 206" eq "$(hdr "$T/u-range" referrer-policy)" no-referrer
+media_get "$T/u-suffix" "$URL" -H "Range: bytes=-50"
+check "use: suffix Range → 206 with the exact tail" eq "$(st "$T/u-suffix")/$(cmp -s "$T/u-suffix.body" "$T/slice-tail" && echo same)" "206/same"
+media_get "$T/u-304" "$URL" -H "If-None-Match: \"$ID_ONE\""
+check "use: conditional request → 304, empty body, Referrer-Policy" eq "$(st "$T/u-304")/$(fsz "$T/u-304.body")/$(hdr "$T/u-304" referrer-policy)" "304/0/no-referrer"
+
+
+# sections 3-6 (server_media_rejections.sh): rejections, scope, precedence, revocation
+media_section_rejections
+# sections 7-10 (server_media_lifecycle.sh): secret rotation, future bound, ttl 0, capabilities, expiry
+media_section_lifecycle
+# sections 11-13 (server_media_logs.sh): log leakage, nginx log format, metrics, parameter validation
+media_section_logs
+
+echo "----"
+echo "passed: $PASS  failed: $FAIL"
+[ "$FAIL" -eq 0 ]

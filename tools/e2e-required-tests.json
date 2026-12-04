@@ -37,6 +37,7 @@
     "server_list_test",
     "server_loose_ends_test",
     "server_media_limits_test",
+    "server_media_url_test",
     "server_metrics_test",
     "server_pairing_matrix_test",
     "server_persistence_test",

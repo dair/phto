@@ -1,3 +1,4 @@
+#include <auth/MediaUrlSigner.h>
 #include <auth/TokenService.h>
 #include <auth/UserStore.h>
 #include <config/Config.h>
@@ -122,6 +123,8 @@ int main(int argc, char* argv[]) {
     return 2;
   }
 
+  const auth::MediaUrlSigner mediaSigner{jwtSecret, cfg.auth.mediaUrlTtlSeconds};
+
   // --- Build App + register routes ---
   try {
     (void)server::TrustedProxies::parse(cfg.server.trustedProxies); // fail fast with a clear message
@@ -133,7 +136,7 @@ int main(int argc, char* argv[]) {
   crow::logger::setLogLevel(crow::LogLevel::Warning);
   std::optional<server::App> appHolder;
   try {
-    appHolder.emplace(cfg.server, *imager, *userStore, *tokenService, cfg.auth, cfg.transcode);
+    appHolder.emplace(cfg.server, *imager, *userStore, *tokenService, mediaSigner, cfg.auth, cfg.transcode);
   } catch (const std::exception& e) { // e.g. the derivative cache directory cannot be prepared
     std::cerr << "imagerd: transcode error: " << e.what() << "\n";
     return 2;

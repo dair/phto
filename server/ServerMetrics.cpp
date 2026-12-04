@@ -346,6 +346,23 @@ void ServerMetrics::record(crow::HTTPMethod method, std::string_view path, int s
   }
 }
 
+void ServerMetrics::recordMediaUrlAuth(MediaUrlResult r) noexcept {
+  switch (r) {
+    case MediaUrlResult::Ok:
+      m_mediaOk.add(1);
+      break;
+    case MediaUrlResult::Expired:
+      m_mediaExpired.add(1);
+      break;
+    case MediaUrlResult::Invalid:
+      m_mediaInvalid.add(1);
+      break;
+    case MediaUrlResult::DisabledUser:
+      m_mediaDisabledUser.add(1);
+      break;
+  }
+}
+
 ServerMetrics::Snapshot ServerMetrics::snapshot() const {
   Snapshot s;
   s.uptimeSeconds = static_cast<uint64_t>(
@@ -358,6 +375,10 @@ ServerMetrics::Snapshot ServerMetrics::snapshot() const {
   s.rejectedThrottled = m_throttled.value();
   s.loginSuccess = m_loginOk.value();
   s.loginFailure = m_loginFail.value();
+  s.mediaUrlOk = m_mediaOk.value();
+  s.mediaUrlExpired = m_mediaExpired.value();
+  s.mediaUrlInvalid = m_mediaInvalid.value();
+  s.mediaUrlDisabledUser = m_mediaDisabledUser.value();
   s.rssBytes = procStatusKb("VmRSS:");
   s.peakRssBytes = procStatusKb("VmHWM:");
   size_t i = 0;
@@ -397,6 +418,10 @@ crow::json::wvalue serverJson(const ServerMetrics::Snapshot& s) {
   v["rejected_total"]["throttled"] = s.rejectedThrottled;
   v["logins_total"]["success"] = s.loginSuccess;
   v["logins_total"]["failure"] = s.loginFailure;
+  v["media_url_auth_total"]["ok"] = s.mediaUrlOk;
+  v["media_url_auth_total"]["expired"] = s.mediaUrlExpired;
+  v["media_url_auth_total"]["invalid"] = s.mediaUrlInvalid;
+  v["media_url_auth_total"]["disabled_user"] = s.mediaUrlDisabledUser;
   v["process"]["resident_memory_bytes"] = s.rssBytes;
   v["process"]["peak_resident_memory_bytes"] = s.peakRssBytes;
   auto reqs = crow::json::wvalue::list();
@@ -503,6 +528,11 @@ std::string prometheusText(
   family(out, "phto_logins_total", "counter", "POST /auth/login outcomes.");
   sample(out, "phto_logins_total", label("result", "success"), std::to_string(s.loginSuccess));
   sample(out, "phto_logins_total", label("result", "failure"), std::to_string(s.loginFailure));
+  family(out, "phto_media_url_auth_total", "counter", "Signed media URL authentication attempts by result.");
+  sample(out, "phto_media_url_auth_total", label("result", "ok"), std::to_string(s.mediaUrlOk));
+  sample(out, "phto_media_url_auth_total", label("result", "expired"), std::to_string(s.mediaUrlExpired));
+  sample(out, "phto_media_url_auth_total", label("result", "invalid"), std::to_string(s.mediaUrlInvalid));
+  sample(out, "phto_media_url_auth_total", label("result", "disabled_user"), std::to_string(s.mediaUrlDisabledUser));
   family(out, "phto_uptime_seconds", "gauge", "Seconds since server start.");
   sample(out, "phto_uptime_seconds", "", std::to_string(s.uptimeSeconds));
   family(out, "phto_process_resident_memory_bytes", "gauge", "Resident set size (VmRSS).");

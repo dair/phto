@@ -1,0 +1,196 @@
+# server/test/media_urls_rejections.sh.in — sourced by test_media_urls.sh.in (sections 3-6); configured by configure_file(@ONLY).
+
+media_section_rejections() {
+# ======================================================================================================================
+# 3. Rejections: each a bare 401
+# ======================================================================================================================
+SIG=$(murl "$URL" get sig); EXP=$(murl "$URL" get exp)
+rej "sig flipped (first char)" "$(murl "$URL" flip sig 0)"
+rej "sig flipped (middle char)" "$(murl "$URL" flip sig 10)"
+rej "sig flipped (last char, data bits)" "$(murl "$URL" flip sig -1)"
+rej "sig truncated by 1" "$(murl "$URL" trunc sig 1)"
+rej "sig truncated to 8 bytes (11 chars, prefix compare)" "$(murl "$URL" set sig "${SIG:0:11}")"
+rej "sig with one extra char" "$(murl "$URL" append sig A)"
+rej "sig empty" "$(murl "$URL" set sig "")"
+rej "sig of another item (swap)" "$(murl "$URL" set sig "$(murl "$URL_TWO" get sig)")"
+rej "sig of another user (swap)" "$(murl "$URL" set sig "$(murl "$URL_BOB" get sig)")"
+rej "sig in standard base64 alphabet" "$(murl "$URL" set sig "${SIG//-/+}+/")"
+rej "sig with padding" "$(murl "$URL" set sig "${SIG:0:20}==")"
+rej "sig as hex" "$(murl "$URL" set sig "$(printf '%s' "$SIG" | sha256sum | cut -c1-32)")"
+rej "sig of percent-encoded NUL bytes" "$(murl "$URL" set sig "%00%00%00%00%00%00%00%00%00%00%00")"
+rej "exp +1" "$(murl "$URL" set exp "$((EXP + 1))")"
+rej "exp -1" "$(murl "$URL" set exp "$((EXP - 1))")"
+rej "exp far in the future" "$(murl "$URL" set exp "$((EXP + 31536000))")"
+rej "exp at the int64 maximum" "$(murl "$URL" set exp 9223372036854775807)"
+rej "exp overflowing int64" "$(murl "$URL" set exp 99999999999999999999999999)"
+rej "exp zero" "$(murl "$URL" set exp 0)"
+rej "exp negative" "$(murl "$URL" set exp -5)"
+rej "exp non-numeric" "$(murl "$URL" set exp abc)"
+rej "exp empty" "$(murl "$URL" set exp "")"
+rej "exp with trailing garbage" "$(murl "$URL" append exp x)"
+rej "exp hexadecimal" "$(murl "$URL" set exp 0x$(printf '%x' "$EXP"))"
+rej "exp with a leading zero (one spelling per value)" "$(murl "$URL" set exp "0$EXP")"
+rej "exp surrounded by spaces" "$(murl "$URL" set exp "%20$EXP")"
+rej "exp with a plus sign" "$(murl "$URL" set exp "+$EXP")"
+rej "exp as a float" "$(murl "$URL" append exp .0)"
+rej "exp in exponent notation" "$(murl "$URL" set exp 1e10)"
+rej "u changed to another existing user" "$(murl "$URL" set u bob)"
+rej "u changed to an unknown user" "$(murl "$URL" set u nobody)"
+rej "u with a different case" "$(murl "$URL" set u ALICE)"
+rej "u empty" "$(murl "$URL" set u "")"
+rej "u with a trailing space" "$(murl "$URL" set u "alice%20")"
+rej "id swapped to another existing item" "$(murl "$URL" path "$ID_TWO")"
+rej "id swapped to an item that does not exist" "$(murl "$URL" path "$ID_NONE")"
+media_get "$T/rej-upper" "$(murl "$URL" path "${ID_ONE^^}")"
+check "reject: upper-cased id is never served (401 or 404; request-ambiguity ruling pending)" assert_gone "$T/rej-upper"
+rej "missing u" "$(murl "$URL" del u)"
+rej "missing exp" "$(murl "$URL" del exp)"
+rej "missing sig" "$(murl "$URL" del sig)"
+rej "all three missing but with size" "/items/$ID_ONE/content?size=thumb"
+rej "duplicate u (same value)" "$(murl "$URL" dup u alice)"
+rej "duplicate u (second is another user)" "$(murl "$URL" dup u bob)"
+rej "duplicate u (first is another user)" "$(murl "$URL" dupfirst u bob)"
+rej "duplicate exp (same value)" "$(murl "$URL" dup exp "$EXP")"
+rej "duplicate exp (second is garbage)" "$(murl "$URL" dup exp abc)"
+rej "duplicate exp (first is garbage)" "$(murl "$URL" dupfirst exp abc)"
+rej "duplicate sig (same value)" "$(murl "$URL" dup sig "$SIG")"
+rej "duplicate sig (second is garbage)" "$(murl "$URL" dup sig AAAAAAAAAAAAAAAAAAAAAA)"
+rej "duplicate sig (first is garbage)" "$(murl "$URL" dupfirst sig AAAAAAAAAAAAAAAAAAAAAA)"
+rej "sig carried in a different parameter name" "$(murl "$URL" del sig)&signature=$SIG"
+p="$T/rej-head"; media_head "$p" "$(murl "$URL" flip sig 0)"
+check "reject HEAD with a tampered sig → 401 + WWW-Authenticate, empty body" eq "$(st "$p")/$(hdr "$p" www-authenticate)/$(fsz "$p.body")" "401/Bearer/0"
+check "reject: 401 bodies never explain the reason" bash -c '! grep -Eiq "expire|signature|revok|disabled|exp|sig|mismatch" "$1"' _ "$T/baseline.body"
+rej "bare content route (no query at all)" "/items/$ID_ONE/content"
+media_get "$T/u-orig2" "$URL"
+check "reject: valid URL re-checked after the failures" assert_served "$T/u-orig2" "$G/one.jpg"
+
+# ======================================================================================================================
+# 4. Scope: the claims grant only GET/HEAD /items/<id>/content
+# ======================================================================================================================
+Q=$(murl "$URL" query)
+for spec in "GET /items/$ID_ONE" "GET /items" "GET /items/$ID_ONE/tags" "GET /tags" "GET /users" "GET /stats" "GET /metrics" \
+  "GET /capabilities" "GET /auth/login" "DELETE /items/$ID_ONE" "PUT /items" "POST /tags" "POST /auth/password" \
+  "PUT /items/$ID_ONE/tags" "DELETE /items/$ID_ONE/tags/x" "POST /derivatives/warm"; do
+  method=${spec%% *}; path=${spec#* }
+  p="$T/scope-${method}-${path//[^A-Za-z0-9]/_}"
+  http "$p" -X "$method" "$BASE$path$Q"
+  case "$method $path" in
+    "GET /auth/login") check "scope: $method $path with a media URL → no 2xx" assert_gone "$p" ;;
+    "POST /derivatives/warm") check "scope: $method $path with a media URL → no 2xx" assert_gone "$p" ;;
+    *) check "scope: $method $path with a media URL → 401 + WWW-Authenticate" eq "$(st "$p")/$(hdr "$p" www-authenticate)" "401/Bearer" ;;
+  esac
+done
+p="$T/scope-post-content"; http "$p" -X POST "$BASE/items/$ID_ONE/content$Q"
+check "scope: POST on the content route is never served" assert_gone "$p"
+p="$T/scope-delete-content"; http "$p" -X DELETE "$BASE/items/$ID_ONE/content$Q"
+check "scope: DELETE on the content route is never served" assert_gone "$p"
+p="$T/scope-put-content"; http "$p" -X PUT --data-binary "x" "$BASE/items/$ID_ONE/content$Q"
+check "scope: PUT on the content route is never served" assert_gone "$p"
+check "scope: the item still exists after the destructive attempts" eq "$(curl -s -o /dev/null -w '%{http_code}' -H "$(bearer "$TOK_ALICE")" "$BASE/items/$ID_ONE")" 200
+p="$T/scope-tags"; http "$p" -H "$(bearer "$TOK_ALICE")" "$BASE/items/$ID_ONE/tags"
+check "scope: no tag was added by the rejected requests" eq "$(jq_py "$p.body" 'len(d.get("tags", d) if isinstance(d, dict) else d)')" 0
+http "$T/scope-sub" "$BASE/items/$ID_ONE/content/$Q"
+check "scope: trailing slash variant is not served" assert_gone "$T/scope-sub"
+
+# ======================================================================================================================
+# 5. Precedence: Authorization present => media parameters ignored, no fallback
+# ======================================================================================================================
+n=0
+for badauth in "Bearer garbage" "Bearer " "Basic YWxpY2U6YWxpY2VwYXNzMQ==" "bearer $TOK_ALICE" "Token x" "Bearer $TOK_ALICE.x"; do
+  n=$((n + 1)); p="$T/prec-bad$n"
+  media_get "$p" "$URL" -H "Authorization: $badauth"
+  check "precedence: Authorization [${badauth:0:22}] + a VALID media URL → 401, no fallback" assert_rej "$p"
+done
+media_get "$T/prec-empty" "$URL" -H "Authorization:"
+check "precedence: empty Authorization header does not break the URL path (no header sent → URL works)" eq "$(st "$T/prec-empty")" 200
+media_get "$T/prec-ok" "$URL" -H "$(bearer "$TOK_ALICE")"
+check "precedence: valid Bearer + valid URL → 200 (Bearer rules)" assert_served "$T/prec-ok" "$G/one.jpg"
+media_get "$T/prec-badurl" "$(murl "$URL" flip sig 0)" -H "$(bearer "$TOK_ALICE")"
+check "precedence: valid Bearer + TAMPERED URL → 200 (the URL is ignored)" assert_served "$T/prec-badurl" "$G/one.jpg"
+media_get "$T/prec-ref" "$URL" -H "$(bearer "$TOK_ALICE")"
+http "$T/prec-meta" -H "$(bearer "$TOK_BOB")" "$BASE/items/$ID_ONE$Q"
+check "precedence: Bearer + media params on another route → normal Bearer behaviour (200 metadata)" eq "$(st "$T/prec-meta")/$(jq_py "$T/prec-meta.body" 'd["id"]')" "200/$ID_ONE"
+check "precedence: media params never turn a Bearer request into a minting request" eq "$(jq_py "$T/prec-meta.body" '"contentUrl" in d')" False
+
+# ======================================================================================================================
+# 6. Revocation
+# ======================================================================================================================
+# -- carol: disable → 401 on every path, including warm and 304; re-enable restores (generation and credential unchanged)
+URL_C=$(mint "$TOK_CAROL" "$ID_ONE")
+media_get "$T/c-warm" "$URL_C&size=thumb"
+CETAG=$(hdr "$T/c-warm" etag)
+check "revoke carol: URL works while enabled (warm the thumb)" eq "$(st "$T/c-warm")" 200
+media_get "$T/c-304-before" "$URL_C&size=thumb" -H "If-None-Match: $CETAG"
+check "revoke carol: conditional on the warm rendition → 304 while enabled" eq "$(st "$T/c-304-before")" 304
+admin user disable carol >/dev/null
+rej "revoke carol: disabled user, original" "$URL_C"
+rej "revoke carol: disabled user, warm rendition" "$URL_C&size=thumb"
+rej "revoke carol: disabled user, conditional on the warm rendition (never 304)" "$URL_C&size=thumb" -H "If-None-Match: $CETAG"
+rej "revoke carol: disabled user, conditional on the original" "$URL_C" -H "If-None-Match: \"$ID_ONE\""
+rej "revoke carol: disabled user, Range" "$URL_C" -H "Range: bytes=0-9"
+p="$T/c-head"; media_head "$p" "$URL_C"
+check "revoke carol: disabled user, HEAD → 401" eq "$(st "$p")/$(hdr "$p" www-authenticate)" "401/Bearer"
+media_get "$T/c-prec-a" "$URL_C" -H "$(bearer "$TOK_CAROL")"
+check "revoke carol: the disabled user's own Bearer + own URL → 401" assert_rej "$T/c-prec-a"
+# precedence B vs A: a valid Bearer of bob + the URL of carol (disabled) is served AS BOB, so carol's state is irrelevant
+media_get "$T/c-prec-b" "$URL_C" -H "$(bearer "$TOK_BOB")"
+check "precedence: Bearer of bob + URL signed for carol (disabled) → 200 as bob, URL ignored" assert_served "$T/c-prec-b" "$G/one.jpg"
+admin user enable carol >/dev/null
+media_get "$T/c-back" "$URL_C"
+check "revoke carol: re-enabled with the same account and password → the old URL works again (documented inherited policy)" assert_served "$T/c-back" "$G/one.jpg"
+
+# -- dave: deleted then recreated with the SAME login and the SAME password
+URL_D=$(mint "$TOK_DAVE" "$ID_ONE")
+media_get "$T/d-before" "$URL_D"
+check "revoke dave: URL works before deletion" eq "$(st "$T/d-before")" 200
+admin user del dave >/dev/null
+rej "revoke dave: deleted user" "$URL_D"
+add_user dave davepass12
+rej "revoke dave: recreated with the same login and password, the OLD URL stays dead" "$URL_D"
+TOK_DAVE2=$(login dave davepass12)
+URL_D2=$(mint "$TOK_DAVE2" "$ID_ONE")
+check "revoke dave: the recreated user can mint" nonempty "$URL_D2"
+check "revoke dave: the new URL has a different signature (account identity is signed)" test "$(murl "$URL_D" get sig)" != "$(murl "$URL_D2" get sig)"
+media_get "$T/d-after" "$URL_D2"
+check "revoke dave: the new URL works" assert_served "$T/d-after" "$G/one.jpg"
+rej "revoke dave: the old URL is still dead next to the new one" "$URL_D"
+sleep 1.2
+admin user del dave >/dev/null
+add_user dave davepass12
+TOK_DAVE3=$(login dave davepass12)
+rej "revoke dave: after a second delete/recreate (a later second) the previous generation's URL is dead" "$URL_D2"
+URL_D3=$(mint "$TOK_DAVE3" "$ID_ONE")
+media_get "$T/d-after3" "$URL_D3"
+check "revoke dave: the newest URL works" assert_served "$T/d-after3" "$G/one.jpg"
+
+# -- erin: password changed through the admin CLI
+URL_E=$(mint "$TOK_ERIN" "$ID_ONE")
+media_get "$T/e-before" "$URL_E"
+check "revoke erin: URL works before the change" eq "$(st "$T/e-before")" 200
+printf '%s' "erinpass99" | admin user passwd erin --password-stdin >/dev/null
+rej "revoke erin: password changed (admin CLI) → old URL 401" "$URL_E"
+TOK_ERIN2=$(login erin erinpass99)
+URL_E2=$(mint "$TOK_ERIN2" "$ID_ONE")
+media_get "$T/e-after" "$URL_E2"
+check "revoke erin: a URL minted after the change works" assert_served "$T/e-after" "$G/one.jpg"
+check "revoke erin: and differs from the old one" test "$(murl "$URL_E" get sig)" != "$(murl "$URL_E2" get sig)"
+printf '%s' "erinpass99" | admin user passwd erin --password-stdin >/dev/null
+rej "revoke erin: setting the SAME password again re-salts the hash → URL 401" "$URL_E2"
+
+# -- frank: password changed through the API
+URL_F=$(mint "$TOK_FRANK" "$ID_ONE")
+media_get "$T/f-before" "$URL_F"
+check "revoke frank: URL works before the change" eq "$(st "$T/f-before")" 200
+http "$T/f-chpw" -X POST -H "Content-Type: application/json" -H "$(bearer "$TOK_FRANK")" \
+  --data '{"oldPassword":"frankpass1","newPassword":"frankpass2"}' "$BASE/auth/password"
+check "revoke frank: POST /auth/password → 204" eq "$(st "$T/f-chpw")" 204
+rej "revoke frank: password changed (API) → old URL 401" "$URL_F"
+TOK_FRANK2=$(login frank frankpass2); URL_F2=$(mint "$TOK_FRANK2" "$ID_ONE")
+media_get "$T/f-after" "$URL_F2"
+check "revoke frank: a URL minted after the change works" assert_served "$T/f-after" "$G/one.jpg"
+
+# -- the user that stayed untouched is unaffected by all of the above
+media_get "$T/alice-still" "$URL"
+check "revoke: the untouched user's URL still works" assert_served "$T/alice-still" "$G/one.jpg"
+
+}

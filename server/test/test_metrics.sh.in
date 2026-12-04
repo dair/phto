@@ -268,7 +268,7 @@ check "stats: admin still has imageCount and tagCount" \
 check "stats: admin has server and library objects" \
   test "$(json_get $T/s_adm.body "isinstance(d['server'],dict) and isinstance(d['library'],dict)")" = True
 check "stats: server section has the documented keys" \
-  test "$(json_get $T/s_adm.body "sorted(d['server'].keys())")" = "['in_flight_requests', 'logins_total', 'process', 'rejected_total', 'request_duration', 'requests', 'upload_bytes_total', 'uptime_seconds']"
+  test "$(json_get $T/s_adm.body "sorted(d['server'].keys())")" = "['in_flight_requests', 'logins_total', 'media_url_auth_total', 'process', 'rejected_total', 'request_duration', 'requests', 'upload_bytes_total', 'uptime_seconds']"
 check "stats: rejected_total keys" \
   test "$(json_get $T/s_adm.body "sorted(d['server']['rejected_total'].keys())")" = "['throttled', 'too_large', 'unauthorized']"
 check "stats: logins_total keys" \

@@ -88,3 +88,18 @@ target_link_libraries(auth_validation_tests
 )
 
 add_test(NAME auth_validation_tests COMMAND auth_validation_tests)
+
+# MediaUrlSigner tests (plan 0023 step 9) — five fixtures in separate files; MediaUrlSignerTest.cpp has main()
+add_executable(auth_media_url_tests MediaUrlSignerTest.cpp MediaUrlTamperTest.cpp MediaUrlExpiryTest.cpp MediaUrlBucketTest.cpp MediaUrlCredentialTagTest.cpp MediaUrlTestSupport.cpp)
+
+target_include_directories(auth_media_url_tests
+    PRIVATE ${CPPUNIT_INCLUDE_DIRS}
+)
+
+target_link_libraries(auth_media_url_tests
+    PRIVATE
+        auth_lib
+        ${CPPUNIT_LIBRARIES}
+)
+
+add_test(NAME auth_media_url_tests COMMAND auth_media_url_tests)

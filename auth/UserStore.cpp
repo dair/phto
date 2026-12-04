@@ -1,6 +1,7 @@
 #include "UserStore.h"
 
 #include <auth/types/AuthError.h>
+#include <openssl/evp.h>
 #include <sqlite3.h>
 
 #include <ctime>
@@ -368,6 +369,33 @@ std::optional<PasswordRecord> UserStore::getPassword(const std::string& login) {
   pw.hash.assign(hashBytes, hashBytes + hashSize);
 
   return pw;
+}
+
+std::optional<std::string> UserStore::credentialTag(const std::string& login) {
+  const auto pw = getPassword(login);
+  if (!pw) {
+    return std::nullopt;
+  }
+  // Length-prefixed fields: no two distinct records feed the digest the same byte string.
+  std::string data = pw->algo;
+  data += '\n';
+  data += std::to_string(pw->iterations);
+  data += '\n';
+  data += std::to_string(pw->salt.size());
+  data.append(reinterpret_cast<const char*>(pw->salt.data()), pw->salt.size());
+  data.append(reinterpret_cast<const char*>(pw->hash.data()), pw->hash.size());
+  uint8_t digest[EVP_MAX_MD_SIZE];
+  unsigned int len = 0;
+  if (EVP_Digest(data.data(), data.size(), digest, &len, EVP_sha256(), nullptr) != 1) {
+    throw AuthException(AuthErrorCode::QueryFailed, "credential digest failed");
+  }
+  static constexpr char HEX[] = "0123456789abcdef";
+  std::string tag;
+  for (size_t i = 0; i < 8; ++i) {
+    tag += HEX[digest[i] >> 4];
+    tag += HEX[digest[i] & 0xF];
+  }
+  return tag;
 }
 
 std::vector<User> UserStore::list(std::optional<db::Pagination> page) {

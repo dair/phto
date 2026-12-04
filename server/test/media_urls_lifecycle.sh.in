@@ -1,0 +1,120 @@
+# server/test/media_urls_lifecycle.sh.in — sourced by test_media_urls.sh.in (sections 7-10); configured by configure_file(@ONLY).
+
+media_section_lifecycle() {
+# ======================================================================================================================
+# 7. Cross-daemon rules: a different JWT secret (S) and the future-exp bound (L)
+# ======================================================================================================================
+A_URL_FOR_OTHERS=$(mint "$TOK_ALICE" "$ID_ONE")
+seed_daemon sec "$P_SEC" - "$SECRET2" "" no || { echo "FATAL: daemon S"; exit 1; }
+S_PID=$DPID; S_BASE=$BASE
+http "$T/s-own" "$S_BASE$A_URL_FOR_OTHERS"
+check "secret: a URL from daemon A is REJECTED by a daemon with a different jwt_secret" assert_rej "$T/s-own"
+S_URL=$(BASE=$S_BASE mint "$TOK_SEED" "$ID_ONE")
+http "$T/s-ok" "$S_BASE$S_URL"
+check "secret: the daemon's own URL works (the user store is shared)" assert_served "$T/s-ok" "$G/one.jpg"
+BASE="http://127.0.0.1:$P_A"
+rej "secret: S's URL is rejected by A (rotation invalidates in both directions)" "$S_URL"
+stop_daemon "$S_PID"
+
+seed_daemon long "$P_LONG" 864000 "$SECRET" "" no || { echo "FATAL: daemon L"; exit 1; }
+L_PID=$DPID; L_BASE=$BASE
+L_URL=$(mint "$TOK_SEED" "$ID_ONE")
+http "$T/l-own" "$L_BASE$L_URL"
+check "future bound: ttl=864000 daemon accepts its own URL" assert_served "$T/l-own" "$G/one.jpg"
+http "$T/l-from-a" "$L_BASE$A_URL_FOR_OTHERS"
+check "future bound: a URL minted with a shorter ttl is valid on the longer-ttl daemon" assert_served "$T/l-from-a" "$G/one.jpg"
+BASE="http://127.0.0.1:$P_A"
+check "future bound: the long-ttl URL's exp really is ~10 days away" python3 -I -c '
+import sys, time
+d = int(sys.argv[1]) - time.time()
+assert 864000 - 21600 - 5 <= d <= 864000 + 5, d
+' "$(murl "$L_URL" get exp)"
+rej "future bound: exp > now + ttl + bucket (ttl 864000 URL on the ttl 86400 daemon) → 401" "$L_URL"
+stop_daemon "$L_PID"
+
+# ======================================================================================================================
+# 8. TTL = 0 disables
+# ======================================================================================================================
+seed_daemon off "$P_OFF" 0 "$SECRET" "" yes || { echo "FATAL: daemon B"; exit 1; }
+B_PID=$DPID; B_BASE=$BASE
+http "$T/b-one" -H "$(bearer "$TOK_SEED")" "$B_BASE/items/$ID_ONE?mediaUrls=true"
+check "ttl 0: GET /items/{id}?mediaUrls=true → 200 without contentUrl" eq "$(st "$T/b-one")/$(jq_py "$T/b-one.body" '"contentUrl" in d')" "200/False"
+http "$T/b-list" -H "$(bearer "$TOK_SEED")" "$B_BASE/items?mediaUrls=true"
+check "ttl 0: GET /items?mediaUrls=true → 200 without any contentUrl" eq "$(st "$T/b-list")/$(jq_py "$T/b-list.body" 'any("contentUrl" in i for i in d["items"])')" "200/False"
+http "$T/b-cap" -H "$(bearer "$TOK_SEED")" "$B_BASE/capabilities"
+check "ttl 0: /capabilities mediaUrls.enabled = false" eq "$(jq_py "$T/b-cap.body" 'd["mediaUrls"]["enabled"]')" False
+http "$T/b-stale" "$B_BASE$URL"
+check "ttl 0: a URL minted by an enabled daemon is rejected" assert_rej "$T/b-stale"
+http "$T/b-stale-h" "$B_BASE$URL" -H "Range: bytes=0-9"
+check "ttl 0: a stale URL with Range is rejected too" assert_rej "$T/b-stale-h"
+http "$T/b-bearer" -H "$(bearer "$TOK_SEED")" "$B_BASE/items/$ID_ONE/content"
+check "ttl 0: Bearer access to the content still works" assert_served "$T/b-bearer" "$G/one.jpg"
+stop_daemon "$B_PID"
+
+# ======================================================================================================================
+# 9. /capabilities with ttl > 0
+# ======================================================================================================================
+BASE="http://127.0.0.1:$P_A"
+http "$T/a-cap" -H "$(bearer "$TOK_BOB")" "$BASE/capabilities"
+check "capabilities: enabled = true with ttl > 0 (any user)" eq "$(jq_py "$T/a-cap.body" 'd["mediaUrls"]["enabled"]')" True
+check "capabilities: ttlSeconds = the configured media_url_ttl_s default (86400)" eq "$(jq_py "$T/a-cap.body" 'd["mediaUrls"]["ttlSeconds"]')" 86400
+
+# ======================================================================================================================
+# 10. Expiry (daemon C: ttl 4 s ⇒ bucket 1 s, exp = floor(now) + 4)
+# ======================================================================================================================
+seed_daemon short "$P_SHORT" 4 "$SECRET" "" yes || { echo "FATAL: daemon C"; exit 1; }
+C_PID=$DPID; C_BASE=$BASE
+http "$T/c-cap" -H "$(bearer "$TOK_SEED")" "$C_BASE/capabilities"
+check "expiry: /capabilities reports enabled + ttlSeconds 4" eq "$(jq_py "$T/c-cap.body" 'd["mediaUrls"]["enabled"]')/$(jq_py "$T/c-cap.body" 'd["mediaUrls"]["ttlSeconds"]')" "True/4"
+T_MINT_MS=$(now_ms)
+S_URL1=$(mint "$TOK_SEED" "$ID_ONE")
+S_EXP=$(murl "$S_URL1" get exp)
+check "expiry: exp is within (now, now + ttl + bucket] = 5 s and at least ttl - bucket = 3 s away" python3 -I -c '
+import sys
+mint_ms, exp = int(sys.argv[1]), int(sys.argv[2])
+assert mint_ms / 1000 + 3 <= exp <= mint_ms / 1000 + 5, (mint_ms, exp)
+' "$T_MINT_MS" "$S_EXP"
+S_URL1B=$(mint "$TOK_SEED" "$ID_ONE")
+check "expiry: two mints inside one 1 s bucket are identical (or the second moved to the next bucket by +1)" python3 -I -c '
+import sys
+a, b = int(sys.argv[1]), int(sys.argv[2])
+assert b - a in (0, 1), (a, b)
+' "$S_EXP" "$(murl "$S_URL1B" get exp)"
+T_USE=$(now_ms)
+http "$T/s-now" "$C_BASE$S_URL1"
+check "expiry: a fresh short URL works" assert_served "$T/s-now" "$G/one.jpg"
+# poll until it dies; remember the last 200's start and the first 401's end
+LAST200_MS=$T_USE
+FIRST401_MS=0
+for i in $(seq 1 160); do
+  t0=$(now_ms)
+  http "$T/s-poll" "$C_BASE$S_URL1"
+  if [ "$(st "$T/s-poll")" = 401 ]; then FIRST401_MS=$(now_ms); break; fi
+  LAST200_MS=$t0
+  sleep 0.05
+done
+check "expiry: the URL died on its own (401) within ttl + bucket" test "$FIRST401_MS" -gt 0
+check "expiry: strict now < exp: the last 200 STARTED before exp, the first 401 ENDED at or after exp" python3 -I -c '
+import sys
+last200, first401, exp = int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3]) * 1000
+assert last200 < exp, ("200 started at/after exp", last200, exp)
+assert first401 >= exp, ("401 ended before exp", first401, exp)
+' "$LAST200_MS" "$FIRST401_MS" "$S_EXP"
+check "expiry: the URL lived at least ttl - bucket = 3 s after being minted" python3 -I -c '
+import sys
+assert int(sys.argv[2]) - int(sys.argv[1]) >= 3000 - 50, (sys.argv[1], sys.argv[2])
+' "$T_MINT_MS" "$FIRST401_MS"
+check "expiry: the expired answer is the bare 401" assert_rej "$T/s-poll"
+http "$T/s-exp-thumb" "$C_BASE$S_URL1&size=thumb"
+check "expiry: an expired URL also fails on renditions" assert_rej "$T/s-exp-thumb"
+http "$T/s-exp-304" "$C_BASE$S_URL1" -H "If-None-Match: \"$ID_ONE\""
+check "expiry: an expired URL never gets a 304" assert_rej "$T/s-exp-304"
+S_URL2=$(mint "$TOK_SEED" "$ID_ONE")
+check "expiry: minting after expiry returns a NEW url (new bucket)" test "$S_URL2" != "$S_URL1"
+http "$T/s-new" "$C_BASE$S_URL2"
+check "expiry: the new URL works" assert_served "$T/s-new" "$G/one.jpg"
+http "$T/s-oldagain" "$C_BASE$S_URL1"
+check "expiry: the expired URL stays dead" assert_rej "$T/s-oldagain"
+stop_daemon "$C_PID"
+
+}

@@ -71,7 +71,7 @@ Build output is under `build/` (see `CMakePresets.json`). The relevant executabl
 | `lockout_seconds` | integer | `900` | Login throttle window and lockout duration; also the `Retry-After` value on `429`. Range 1..86400. |
 | `max_login_failures` | integer | `5` | Failures per login name before lockout. Range 1..1000. |
 | `max_ip_failures` | integer | `20` | Failures per client IP before lockout. Range 1..100000. |
-| `media_url_ttl_s` | integer | `86400` | Lifetime of signed media URLs; `0` disables them. Range 0..31536000. Used by the media-URL step of plan 0023 (not wired yet). |
+| `media_url_ttl_s` | integer | `86400` | Lifetime of [signed media URLs](API.md#signed-media-urls) (`<img>`/`srcset`/`<video>` access without a Bearer header); `0` disables them (no `contentUrl` is minted, `/capabilities` reports `mediaUrls.enabled = false`, and `u`/`exp`/`sig` requests get `401`). URLs are valid for at least `ttl - min(6 h, ttl/4)`. They are keyed from the JWT secret, so rotating the secret revokes them all; deleting or disabling a user or changing the password revokes that user's. Range 0..31536000. See [Media URLs and proxy logs](#media-urls-and-proxy-logs). |
 
 ### `[transcode]` (rendition cache)
 
@@ -305,6 +305,40 @@ Caveats:
 - The proxy must pass `Range`, `If-None-Match` and `ETag` unchanged for resumable downloads and caching.
 - The server does not read `X-Forwarded-Proto` or `Host`.
 
+### Media URLs and proxy logs
+
+[Signed media URLs](API.md#signed-media-urls) carry their credential (`sig`) in the query string of `/items/<id>/content`. `imagerd` never logs query strings (its access log and Crow's logs record the path only), but proxies usually do, which would turn the proxy log into a list of working capabilities for up to `media_url_ttl_s`. Log the path without the query, at least for content URLs.
+
+nginx: `$request` and `$request_uri` contain the query, `$uri` does not. Use a custom format and never `$args`/`$is_args`/`$query_string`/`$request_uri`/`$request`:
+
+```nginx
+log_format phto '$remote_addr - $remote_user [$time_local] "$request_method $uri $server_protocol" '
+                '$status $body_bytes_sent "-" "$http_user_agent" $request_time';
+access_log /var/log/nginx/phto.access.log phto;
+```
+
+The query is dropped for every route here; that is the simplest safe choice. Also keep `error_log` at `error` or higher: `info` and `debug` print request URIs.
+
+Caddy (**untested: verify against your Caddy version**): remove the query from the logged URI with the `query` filter on `request>uri` (or delete the whole field):
+
+```
+imager.example.lan {
+    log {
+        format filter {
+            wrap json
+            request>uri query {
+                delete u
+                delete exp
+                delete sig
+            }
+        }
+    }
+    reverse_proxy 127.0.0.1:8443
+}
+```
+
+`imagerd` adds `Referrer-Policy: no-referrer` to responses served through a media URL; do not override it. Other places that can retain URLs: CDN/WAF logs, browser history, and screenshots or pasted links, so keep `media_url_ttl_s` as short as your clients' refresh cycle allows.
+
 ## Large uploads and memory
 
 Stock Crow buffers the whole request body before any handler runs. `imagerd` builds Crow with a small patch (`third_party/crow/crow-body-sink.patch`, applied by CMake at configure time; a second patch, `crow-remote-ip.patch`, makes the client address available while the URL is parsed) that adds a header filter and a body sink, so the body is no longer buffered. Policy lives in `server/Upload.cpp`.
@@ -474,7 +508,7 @@ With `[server].access_log = true` (the default), `imagerd` writes one line to st
 | time | UTC, ISO 8601 |
 | client-ip | The [client IP](#reverse-proxy) (peer address, or the `X-Forwarded-For` client for a trusted proxy) |
 | login | Authenticated login, or `-` for unauthenticated requests |
-| path | Request path without the query string; spaces and non-printable bytes are written as `\xHH` |
+| path | Request path without the query string (so [media URL](API.md#signed-media-urls) signatures are never logged); spaces and non-printable bytes are written as `\xHH` |
 | status | HTTP status code |
 | bytes | Response bytes, or `-` if unknown |
 | duration | Time spent handling the request, in milliseconds |
