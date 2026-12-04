@@ -4,7 +4,7 @@ Imager is configured through a single TOML file. This file is read once at start
 
 ## File Format
 
-The configuration file uses [TOML](https://toml.io/) syntax. The only top-level element is an array of `[[targets]]` tables. Each target defines one storage location.
+The configuration file uses [TOML](https://toml.io/) syntax. The only required top-level element is an array of `[[targets]]` tables. Each target defines one storage location. Optional sections `[file_size_limits]`, `[server]`, `[auth]` and `[transcode]` configure size limits and the `imagerd` daemon (see [below](#server-auth-and-transcode-sections)).
 
 ```toml
 [[targets]]
@@ -118,6 +118,51 @@ When you configure more than one target, Imager enforces **all-or-nothing writes
 This guarantees that all targets stay in sync. There is no partial-success state where one root has a file and another does not.
 
 **Reads** always come from the first target in the configuration file. The other targets are never used for reads; they exist solely for redundancy. If the first target becomes unavailable, you must either bring it back online or edit the configuration to promote a different target to the first position and restart.
+
+## Server, Auth and Transcode Sections
+
+The `imagerd` daemon and `imageradmin` read three more optional sections from the same file. The offline tools (`imagestore`, `imager_cli`) ignore them. Every key of `[server]` and `[auth]` is documented in [Deployment: Configuration reference](DEPLOYMENT.md#configuration-reference); this guide only covers the two groups that affect media delivery.
+
+### `[auth].media_url_ttl_s`
+
+| Key | Type | Default | Range |
+|-----|------|---------|-------|
+| `media_url_ttl_s` | integer | `86400` (24 h) | 0..31536000 |
+
+Lifetime of [signed media URLs](API.md#signed-media-urls), which let a browser load `<img>`, `srcset` and `<video>` content without an `Authorization` header. `0` disables them: no `contentUrl` is minted and `u`/`exp`/`sig` requests get `401`. A URL stays valid for at least `ttl - min(6 h, ttl/4)`. Rotating the JWT secret revokes all media URLs. See [Deployment: Media URLs and proxy logs](DEPLOYMENT.md#media-urls-and-proxy-logs).
+
+### `[transcode]`
+
+Image renditions (`?size=thumb|preview|full`, JPEG/PNG conversion) on `GET /items/{id}/content`. **Off by default**: without `enabled = true` originals are served as before, and a request that needs a rendition answers `406`.
+
+```toml
+[transcode]
+enabled               = true
+cache_dir             = "/var/cache/phto"   # required when enabled
+cache_max_mb          = 20480
+max_concurrent        = 2
+max_waiting           = 4
+wait_timeout_ms       = 10000
+job_timeout_ms        = 30000
+max_memory_mb         = 1024
+max_source_megapixels = 100
+eager_thumbnails      = true
+```
+
+| Key | Type | Default | Range | Meaning |
+|-----|------|---------|-------|---------|
+| `enabled` | boolean | `false` | | Master switch |
+| `cache_dir` | string (path) | empty | | Derivative cache; must exist, be writable and lie outside every `[[targets]]` root |
+| `cache_max_mb` | integer | `20480` | 1..16777216 | Cache cap; eviction removes the oldest files down to 90 % |
+| `max_concurrent` | integer | `2` | 1..64 | Rendition jobs running at once |
+| `max_waiting` | integer | `4` | 0..256 | Requests allowed to queue for a slot; more get `503` |
+| `wait_timeout_ms` | integer | `10000` | 1..600000 | Wait for a slot or an identical running job |
+| `job_timeout_ms` | integer | `30000` | 1..3600000 | A longer job is cancelled and fails |
+| `max_memory_mb` | integer | `1024` | 1..1048576 | Memory budget shared by running jobs |
+| `max_source_megapixels` | integer | `100` | 1..10000 | Larger sources answer `413` |
+| `eager_thumbnails` | boolean | `true` | | Generate `thumb` in the background after each image upload |
+
+At startup `imagerd` exits with code `2` and a `Config [transcode]:` message when `cache_dir` is missing, not a directory, not writable, or overlaps a target root, and when `max_concurrent + max_waiting` is not less than the effective `[server].threads`. Sizing, memory, shutdown behaviour and the one-time warm-up of an existing library are in [Deployment: `[transcode]`](DEPLOYMENT.md#transcode-rendition-cache) and [Warming an existing library](DEPLOYMENT.md#warming-an-existing-library). The design is [plan 0023](../plan/0023.TRANSCODING.md).
 
 ## Where to Place the Configuration File
 

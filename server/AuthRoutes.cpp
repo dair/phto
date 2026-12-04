@@ -138,7 +138,7 @@ void registerAuthRoutes(
       resp["isAdmin"] = user.isAdmin;
 
       crow::response res{200, resp};
-      res.add_header("Content-Type", "application/json");
+      res.set_header("Content-Type", "application/json");
       return res;
     });
 
@@ -155,7 +155,7 @@ void registerAuthRoutes(
     resp["isAdmin"] = claims->isAdmin;
 
     crow::response res{200, resp};
-    res.add_header("Content-Type", "application/json");
+    res.set_header("Content-Type", "application/json");
     return res;
   });
 

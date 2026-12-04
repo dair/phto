@@ -1,6 +1,6 @@
 # Architecture Overview
 
-This document describes the internal structure of Imager: how the components relate to each other, how the concurrency model works, and how data flows through the ingestion pipeline.
+This document describes the internal structure of Imager: how the components relate to each other, how the concurrency model works, and how data flows through the ingestion pipeline and through the rendition path of `imagerd`.
 
 ## Component Map
 
@@ -40,6 +40,8 @@ Used throughout:
   │   config::AppConfig (startup TOML config)               │
   └─────────────────────────────────────────────────────────┘
 ```
+
+`imagerd` (HTTP daemon, `server/`) is a third client of `imager::Imager`, next to the two CLIs. For image renditions it additionally uses the standalone `transcode/` library (see [`transcode/`](#transcode) and [Serving a Rendition](#data-flow-serving-a-rendition)); `transcode/` does not call `libimager`.
 
 ## Libraries and Their Roles
 
@@ -93,6 +95,26 @@ The public facade library, `libimager`. Key internal classes:
 - `FileStorage` — reads and writes files to/from multiple roots in parallel using coroutines
 - `MultiDatabase` — fans out all writes to multiple `db::Database` instances in parallel; reads always go to `m_dbs[0]`
 - `Imager::Impl` — the private implementation holding the thread pool, storage, database fan-out, validators, and metrics
+
+### `transcode/`
+
+Image renditions for `GET /items/{id}/content` ([plan 0023](../plan/0023.TRANSCODING.md), namespace `transcode`). A standalone static library with no Crow or `libimager` dependency; it links only libjpeg, libpng, libheif and LibRaw, which the validators already use, so transcoding adds no new library. Components:
+
+| Component | Role |
+|-----------|------|
+| `Negotiation`, `Accept`, `Parse`, `Mime` | Pure function `(source format, size, format, Accept)` to `Original`, `Derivative{preset, format}` or an error (400/406/415); `Vary` decision |
+| `Exif`, `Image`, `Resampler`, `Orient` | Orientation tag reader, 8-bit pixel buffer, box + Lanczos-3 downscale, the eight EXIF transforms |
+| `JpegCodec`, `PngCodec`, `HeicDecoder`, `NefDecoder` | One translation unit per library (their C headers collide); probe, decode, encode |
+| `Pipeline` | Probe, pixel cap, memory estimate, cheapest decode path, resize, orient, encode; falls back to the primary image when an embedded HEIC thumbnail or NEF preview is damaged |
+| `DerivativeCache` | Filesystem cache at `<cache_dir>/r1/<id[0:2]>/<id>.<preset>.<jpg\|png>`; atomic publish, mtime-based LRU eviction, purge, startup sweep |
+| `Admission` | Job slots, memory budget and a bounded FIFO wait queue |
+| `TranscodeService` | Facade: single-flight per key, negative cache, eager/warm queue and worker, metrics snapshot, soft and hard shutdown |
+
+`transcode/tools/` holds two measurement programs, `transcode_genfixtures` and `transcode_measure`, which produced the figures in [Deployment: Rendition memory](DEPLOYMENT.md#rendition-memory). They are not installed.
+
+### `server/` and `auth/`
+
+`imagerd` (`server/`, namespace `server`) is a Crow HTTP(S) daemon over the `Imager` facade; `auth/` holds the user store, JWT `TokenService`, password hashing and `MediaUrlSigner`. See [REST API](API.md) and [Deployment](DEPLOYMENT.md). The parts that matter for renditions are below.
 
 ### `imagestore/`
 
@@ -205,6 +227,54 @@ Rollback is best-effort in the sense that the compensation operations (deleting 
 
 ---
 
+## Data Flow: Serving a Rendition
+
+`GET /items/{id}/content` runs on the Crow worker thread that accepted the request:
+
+```
+auth (Bearer, or signed media URL)
+  -> Imager::getImagePath(id)                         404 if unknown
+  -> transcode::negotiate(source, ?size, ?format, Accept)
+       Original   -> serve the stored file (Range, 304, ETag "<id>")
+       Error      -> 400 / 406 / 415
+       Derivative -> ETag "<id>.<preset>.<fmt>.r1"; If-None-Match matches -> 304 (no decode)
+                  -> TranscodeService::get
+                       cache hit  -> serve the cache file
+                       miss       -> single flight (one leader per key)
+                                  -> Admission (slot + memory reservation, bounded wait)
+                                  -> Pipeline: probe -> decode -> resize -> orient -> encode
+                                  -> atomic publish into the cache -> serve
+```
+
+- **Negotiation** is a pure function of the stored file's extension, the two query parameters and the `Accept` header. It is evaluated before any file work, and a request with neither parameter skips it and returns the original.
+- **Cache.** The id is the SHA-256 of the source bytes, so a derivative is a pure function of `(id, preset, format, pipeline revision)` and cannot go stale. The cache is one evictable directory; losing it costs CPU, never data. A hit never touches `Admission`.
+- **Single flight.** Concurrent requests for the same missing key share one job; followers wait on the leader under the same deadline. `Failed` and `TooLarge` results are remembered for 10 minutes, so a pathological file is not decoded repeatedly.
+- **Admission.** `max_concurrent` jobs run at once and reserve their estimated memory from `max_memory_mb`. At most `max_waiting` requests queue for up to `wait_timeout_ms`; beyond that the answer is `503` with `Retry-After: 2`.
+- **Publish.** The encoded buffer is written to `<cache_dir>/tmp/`, synced and renamed into place, so a reader sees the old state or the complete file. If the cache write fails, the in-memory result is served and the failure is counted.
+- **Delete.** After a successful `DELETE /items/{id}` the route purges the item's cache files. Deletes made offline with `imagestore` leave orphans; they are harmless (every request resolves the item first) and are reclaimed by eviction.
+
+### Eager thumbnails and library warm-up
+
+After a `201` from `PUT /items` for an image, the route queues its `thumb` rendition (`eager_thumbnails = true`). One background worker takes jobs only when no request is waiting for a slot (`Admission::tryAcquire`), so interactive requests have priority. The queue is bounded (256); overflow is dropped and the rendition is then generated on first view.
+
+The admin `POST /derivatives/warm` fills the cache for an existing library through the same worker: a server thread pages through the library and submits each image's default rendition, **blocking** (never dropping) while the queue is half full so the other half stays free for uploads. `imagestore` imports do not trigger eager work (a separate process, often another user, and imports stay I/O-bound); use the warm-up after a bulk import. See [Deployment: Warming an existing library](DEPLOYMENT.md#warming-an-existing-library).
+
+### Threading model
+
+Renditions are generated **synchronously on the Crow worker thread** that handles the request, as `PUT /items` already runs `Imager::addFile` there. A Crow handler can only complete its response from its own thread, the `Imager` coroutine pool is sized for ingest I/O (calling `blockOn` from inside it would deadlock), and `transcode/` stays independent of `libimager`. The consequences:
+
+- A worker blocked in a job also delays other keep-alive connections pinned to its `io_context`. `Admission` bounds this, and `imagerd` refuses to start unless `max_concurrent + max_waiting` is less than the effective `[server].threads`, so at least one worker stays free for health checks, listings and cache hits.
+- libheif decodes with one thread per job. LibRaw in Debian uses OpenMP, so the systemd unit sets `OMP_NUM_THREADS=2`. A grid HEIC (iPhone, 48 tiles) still starts one decoder thread per tile.
+- Cancellation is cooperative: checked per row in JPEG/PNG decode and in the resampler, and through LibRaw's progress callback. A libheif decode cannot be interrupted. `job_timeout_ms` marks a job `Failed`.
+
+**Shutdown has two stages.** On `SIGTERM` the drain starts and `App::beginDrain()` calls `TranscodeService::beginShutdown()`, the **soft stop**: new generation is refused with `503`, admission waiters are woken with `503`, the eager and warm queues are dropped, a running eager or warm job is cancelled, and cache hits are still served. Interactive jobs that are already running are **not** cancelled; they finish, publish and answer `200`, and the drain waits for them within `drain_timeout_s`. After `run()` returns, `shutdown(deadline)` is the **hard stop**: it cancels whatever is still running, joins the eager and eviction threads and the warm-up thread. After a forced exit (code `3`) only `<cache_dir>/tmp/` can contain leftovers, which the next start removes. Keep `drain_timeout_s` at least as long as `job_timeout_ms` if slow renditions should complete during a drain.
+
+### Signed media URLs
+
+Browsers cannot send `Authorization` from `<img src>`, `srcset` or `<video>`. `auth::MediaUrlSigner` lets an authenticated client obtain `contentUrl` values (`GET /items?mediaUrls=true`) of the form `/items/<id>/content?u=<login>&exp=<t>&sig=<mac>`. The middleware accepts them only for `GET`/`HEAD` on `/items/<id>/content` when the request has no `Authorization` header at all. The signature is an HMAC-SHA256 keyed from the JWT secret over the item id, login, expiry, the user's creation time and a digest of the stored password record, so one URL serves every size and format of one item, and deleting, recreating or disabling the user (or changing the password) revokes it. After verification the same user-store lookup as for a Bearer token runs. Expiry is bucketed (`min(6 h, ttl/4)`) so the URL stays stable for browser caches. Details: [REST API](API.md#signed-media-urls); logging precautions: [Deployment](DEPLOYMENT.md#media-urls-and-proxy-logs).
+
+---
+
 ## AAE Sidecar Integration
 
 AAE sidecar handling is integrated into `Imager::Impl`. The sidecar detection, parent lookup, orphan storage, relocation logic, and cascade delete are all implemented in `Imager.cpp` using the `original_name` and `file_companion` tables in `MultiDatabase`. Paired sidecars are stored as `<parentHash>_<aaeHash>.aae`, so several AAEs per parent coexist; `storage_id` in `file_companion` is the single source of the on-disk name, which keeps sidecars stored under the legacy `<parentHash>.aae` name readable. See [Storage and Data Model](storage.md#aae-sidecars) for a complete description.
@@ -217,11 +287,10 @@ The project uses CMake with a top-level `CMakeLists.txt` that adds each subdirec
 
 ```
 CMakeLists.txt
-  ├── metrics/          → libmetrics
-  ├── blob/             → libbloblib (header-only, compiled at link time)
-  ├── coro/             → libcoro (header-only)
-  ├── database/         → libdatabase
-  ├── config/           → libconfig
+  ├── metrics/          → metrics lib
+  ├── blob/             → blob lib (header-only)
+  ├── coro/             → coro lib (header-only)
+  ├── database/         → database lib
   ├── validations/
   │   ├── jpeg/         → libjpeg_validator
   │   ├── png/          → libpng_validator
@@ -229,8 +298,13 @@ CMakeLists.txt
   │   ├── nef/          → libnef_validator
   │   ├── mov/          → libmov_validator
   │   └── aae/          → libaae_validator
-  ├── imager/           → libimager  (links all of the above)
-  └── imagestore/       → imagestore (executable, links libimager)
+  ├── config/           → config_lib
+  ├── transcode/        → transcode_lib (tools/: transcode_genfixtures, transcode_measure)
+  ├── auth/             → auth_lib (user store, JWT, media URL signer)
+  ├── imager/           → libimager  (links the validators, database, coro, blob, metrics, config)
+  ├── imagestore/       → imagestore (executable, links libimager)
+  ├── imageradmin/      → imageradmin (executable)
+  └── server/           → server_lib, imagerd (executable; links libimager, auth_lib, transcode_lib)
 ```
 
 All artifacts go to `build/` in the repo root via the default CMake preset.

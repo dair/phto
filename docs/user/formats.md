@@ -15,6 +15,8 @@ Imager validates every file before storing it. Validation is format-specific —
 
 All extension matching is case-insensitive. `.JPG`, `.Jpg`, and `.jpg` are all recognized.
 
+What `imagerd` serves for each format when a client asks for a thumbnail, preview or conversion is described in [Renditions](#renditions).
+
 ---
 
 ## JPEG
@@ -203,6 +205,48 @@ The trial decode is a deeper check than container validation alone: it catches f
 **Notes on sidecar behavior:**
 
 AAE files are not independent media. They are sidecar files that carry non-destructive edit metadata for a parent image. Their storage filename is `<parentHash>_<aaeHash>.aae`: the parent image's SHA256 hash plus their own, so several different AAEs for one photo are all kept. See [Storage and Data Model: AAE Sidecars](storage.md#aae-sidecars) for a full explanation of how pairing, orphan handling, and cascade deletion work.
+
+---
+
+## Renditions
+
+Validation decides what is stored. **Renditions** decide what `imagerd` returns from `GET /items/{id}/content` when a client asks for a size or format (`?size=thumb|preview|full`, `?format=`, or an `Accept` header). The stored original is never changed; a rendition is a JPEG or PNG derived from it and cached on disk. Renditions need `[transcode] enabled = true` ([Deployment](DEPLOYMENT.md#transcode-rendition-cache)); without it, originals are still served and a request that needs a rendition answers `406`. Parameters, statuses and headers are in the [REST API reference](API.md#get-itemsidcontent); the design is [plan 0023](../plan/0023.TRANSCODING.md).
+
+A request with neither `size` nor `format` always returns the original, so existing download clients are unaffected.
+
+### What each size produces
+
+| Preset | Long edge | JPEG output | Use |
+|--------|-----------|-------------|-----|
+| `thumb` | 512 px | quality 80, 4:2:0, baseline | grids |
+| `preview` | 2048 px | quality 85, 4:2:0, progressive | detail view |
+| `full` | source size | quality 90, 4:2:0, baseline | only when the client cannot display the original |
+
+A source smaller than the preset edge is re-encoded at its own size; renditions are never upscaled. JPEG and PNG sources keep their format (a PNG rendition keeps alpha, an RGBA PNG rendered to JPEG is composited on white); HEIC and NEF produce JPEG. `?format=` or `Accept` can switch a rendition to the other of JPEG and PNG.
+
+### Per source format
+
+| Source | `thumb` / `preview` decode path | `full` rendition | Orientation | Colour |
+|--------|---------------------------------|------------------|-------------|--------|
+| JPEG | libjpeg DCT scaling: the smallest 1/8..8/8 reduction whose output is still at least the target, so a 24 MP thumb decodes at 1/8 | Only when the client refuses JPEG and accepts PNG; otherwise the original is served | EXIF orientation (first APP1 segment) applied after resizing | ICC profile passed through; CMYK/YCCK converted naively to RGB and the profile dropped |
+| PNG | Row-by-row decode streamed into the resizer; 16-bit reduced to 8-bit, palette and gray expanded; Adam7 files need the whole image in memory | Only when the client refuses PNG; then JPEG | `eXIf` chunk orientation applied | `iCCP` profile passed through |
+| HEIC / HEIF | The smallest embedded thumbnail that is at least the target size and has the same aspect (within 1 %); iPhone thumbnails are a few hundred pixels, so a 512 px thumb usually decodes the primary image | Primary image decoded, JPEG; the original is served instead when `Accept` lists `image/heic` or `image/heif` explicitly | libheif applies `irot`/`imir`; the EXIF orientation inside the file is ignored, so photos do not rotate twice | ICC profile passed through (Display P3 from iPhones). `nclx`-only P3 or BT.2020 files are treated as sRGB (slightly desaturated) and counted in `phto_transcode_untagged_wide_gamut_total`. HDR is reduced to 8-bit |
+| NEF | The smallest embedded JPEG preview that is at least the target size and has the same aspect (within 1 %), decoded like any JPEG. Without one, LibRaw `half_size` (no demosaic) when half the raw long edge is large enough, else a full demosaic | An embedded preview only if it is at least 90 % of the raw size in both dimensions (common on recent Nikon bodies); else full LibRaw demosaic, the most expensive path. The raw file is served only with `format=original` | LibRaw applies the file orientation on the raw paths; the flip of an embedded preview is applied by the pipeline | LibRaw output is sRGB. Previews are treated as sRGB, so an Adobe RGB camera setting renders slightly desaturated |
+| MOV, MP4 | None: no video renditions in v1 | `size=full` with `format=auto` or `original` returns the stored file; `format=jpeg|png` is `415` | n/a | n/a |
+| AAE | None | Same as video: the stored file (`application/xml`) | n/a | n/a |
+
+`thumb` or `preview` of a MOV, MP4 or AAE item is `415 UnsupportedFormat`. Video poster frames and video transcoding are a later stage ([plan 0023 section 13](../plan/0023.TRANSCODING.md)).
+
+### What a rendition contains
+
+- **No metadata.** EXIF (GPS, serial numbers, maker notes), XMP, IPTC and comments are not copied. Only the ICC profile (and libjpeg's JFIF header) are written. The original keeps everything and is served byte-identical to any authenticated user, GPS included.
+- **Orientation baked in.** The pixels are rotated after resizing, so every client shows the image upright whether or not it understands EXIF.
+- **Colour.** Profiles are passed through, not converted: Chrome, Firefox, Safari and iOS manage tagged JPEG and PNG, and Android does from API 26 in `ImageDecoder` and in Coil/Glide. A client that ignores ICC shows a Display P3 photo slightly desaturated. There is no `lcms2` conversion in v1.
+- **Preferred embedded previews.** A NEF preview is rendered with the camera's picture control and white balance, so it can differ from LibRaw's neutral rendering of the raw data. It is preferred whenever it is large enough.
+
+### Limits and failures
+
+A source over `max_source_megapixels` (default 100), or a decode whose estimated memory exceeds `max_memory_mb`, is `413 TooLarge`. A file that decodes badly, which ingest does not always catch (for example a damaged embedded NEF preview or HEIC thumbnail), falls back to the primary decode path once; if that also fails the request is `500`. Failures and `413` are remembered for 10 minutes so a bad file is not decoded again on every request. Memory per path is measured in [Deployment: Rendition memory](DEPLOYMENT.md#rendition-memory).
 
 ---
 

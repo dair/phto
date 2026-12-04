@@ -40,7 +40,7 @@ Build output is under `build/` (see `CMakePresets.json`). The relevant executabl
 
 ## Configuration reference
 
-`imagerd` and `imageradmin` read one TOML file, once at startup (no hot reload; restart to apply changes). The `[[targets]]` and `[file_size_limits]` sections are shared with the offline tools, see the [Configuration Guide](configuration.md). The daemon adds `[server]` and `[auth]`. Both are optional at parse time, but `[auth]` needs a database path and a secret in practice.
+`imagerd` and `imageradmin` read one TOML file, once at startup (no hot reload; restart to apply changes). The `[[targets]]` and `[file_size_limits]` sections are shared with the offline tools, see the [Configuration Guide](configuration.md). The daemon adds `[server]`, `[auth]` and `[transcode]`. All are optional at parse time, but `[auth]` needs a database path and a secret in practice.
 
 ### `[server]`
 
@@ -595,6 +595,8 @@ Startup messages from `server/main.cpp` and `server/App.cpp`. Exit code is shown
 | `imagerd: no JWT secret configured (set [auth].jwt_secret_file)` (2) | No secret, or an empty one, from `jwt_secret_file` or `jwt_secret`. |
 | `imagerd: JWT secret must be >= 32 bytes (got N)` (2) | The secret is present but short. |
 | `imagerd: no auth database configured (set [auth].database)` (2) | `[auth].database` is absent. (`database = ""` is rejected earlier as a config error.) |
+| `imagerd: config error: Config [transcode]: ...` (2) | An enabled `[transcode]` section failed its checks: `cache_dir` missing, not a directory, not writable, or equal to, inside or containing a target root; or `max_concurrent + max_waiting` not less than the effective `[server].threads`. The message names the path or the numbers. |
+| `imagerd: transcode error: ...` (2) | The cache directory could not be prepared at startup (permissions, full disk). |
 | `imagerd: cannot open storage: ...` (2) | A `[[targets]]` root or database could not be opened. |
 | `imagerd: TLS error: tls = true requires [server].tls_cert and [server].tls_key` (2) | One of the paths is unset. |
 | `imagerd: TLS error: tls_cert is missing or not a regular file: <path>` / `tls_key is missing ...` | Wrong path, or a directory. |
@@ -616,3 +618,10 @@ Runtime symptoms:
 | `413 TooLarge` on small JSON | Body over 64 KiB. |
 | `400 BrokenFile` on upload | The file failed validation; see [Supported Formats](formats.md). |
 | `500 Internal` | Read the stderr log for the cause. |
+| `406 NotAcceptable` on `GET /items/{id}/content?size=thumb` | `[transcode]` is not enabled (`GET /capabilities` shows `image.enabled: false`), or the `Accept` header admits neither `image/jpeg` nor `image/png`. |
+| `503` with `Retry-After: 2` on content | All rendition slots and the wait queue are busy (`phto_transcode_waiting`, `phto_rendition_requests_total{result="busy"}`), usually after enabling transcoding on a large library or a bulk import. Run the [warm-up](#warming-an-existing-library); raise `max_concurrent` only if CPU and `max_memory_mb` allow, and keep `max_concurrent + max_waiting` below `[server].threads`. |
+| `500` on one image rendition, repeated for 10 minutes | The decode failed (damaged file); the failure is remembered. The log line names the id. The original is still served. |
+| `413 TooLarge` on a rendition, original downloads fine | Source over `max_source_megapixels` or its estimated memory over `max_memory_mb`. |
+| `415 UnsupportedFormat` on `?size=thumb` | The item is a video or AAE sidecar; video renditions are not implemented. |
+| Disk fills under `cache_dir` | The cache is bounded by `cache_max_mb` (evicted when it passes the cap and every 10 minutes); `phto_derivative_cache_bytes` shows the size. Anything under `cache_dir/tmp/` is left over from a forced exit and is removed on the next start. |
+| Browser images fail with `401` | `<img>` cannot send `Authorization`; use [signed media URLs](API.md#signed-media-urls). `phto_media_url_auth_total{result="expired"}` rising means URLs are refreshed too rarely. |

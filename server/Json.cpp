@@ -68,7 +68,7 @@ crow::response jsonError(int status, std::string code, std::string message) {
   body["error"]["code"] = std::move(code);
   body["error"]["message"] = std::move(message);
   crow::response res{status, body};
-  res.add_header("Content-Type", "application/json");
+  res.set_header("Content-Type", "application/json");
   return res;
 }
 
@@ -187,7 +187,7 @@ bool percentDecode(const std::string& in, std::string& out) {
 
 crow::response jsonOk(int status, const crow::json::wvalue& body) {
   crow::response res{status, body.dump()};
-  res.add_header("Content-Type", "application/json");
+  res.set_header("Content-Type", "application/json");
   return res;
 }
 

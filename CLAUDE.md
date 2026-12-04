@@ -44,8 +44,10 @@ Build artifacts go to `build/` in the repo root (configured in `CMakePresets.jso
 ├── server/        # imagerd: Crow HTTP(S) REST daemon — routes, auth middleware, login throttle, trusted-proxy client IP, access log (text or JSON lines, `X-Request-Id`), streaming upload spool, native TLS, request metrics (`ServerMetrics`: admin `GET /stats` sections + Prometheus `GET /metrics`) (namespace server)
 ├── imageradmin/   # User administration CLI (add/del/passwd/enable/disable/promote/demote/list)
 ├── metrics/       # Lock-free monitoring: Histogram, Counter, Gauge, Timer (namespace metrics)
+├── transcode/     # Image renditions for GET /items/{id}/content (plan 0023, namespace transcode): negotiation, pixel pipeline (JPEG/PNG/HEIC/NEF decode, resize, orient, encode), derivative cache, admission, TranscodeService. No Crow/libimager dependency
+│   └── tools/     # transcode_genfixtures, transcode_measure: measurement programs (peak RSS, time, threads), not tests
 └── docs/
-    ├── plan/      # Design documents (0001–0023)
+    ├── plan/      # Design documents (0001–0027)
     └── analysis/  # Implementation analysis
 ```
 
@@ -58,6 +60,7 @@ Build artifacts go to `build/` in the repo root (configured in `CMakePresets.jso
 | libpng | PNG validation | System — `find_package(PNG REQUIRED)` |
 | OpenSSL | SHA256 hashing | System — `find_package(OpenSSL REQUIRED)` |
 | libheif | HEIC/HEIF validation | System — `find_package(libheif REQUIRED)` |
+| LibRaw | NEF validation and NEF rendition decoding (`transcode/`) | System — pkg-config (`pkg_check_modules(LibRaw IMPORTED_TARGET libraw)`) with a `find_library(raw)`/`find_path(libraw/libraw.h)` fallback, as in `validations/nef/CMakeLists.txt` (LibRaw ships no CMake config) |
 | *(none)* | AAE validation | Pure C++ — no external dependency |
 | libavformat | MOV/MP4 container demuxing | System — `pkg_check_modules(LibAvFormat REQUIRED libavformat)` |
 | libavcodec | Video codec trial decode | System — `pkg_check_modules(LibAvCodec REQUIRED libavcodec)` |
@@ -68,7 +71,7 @@ Build artifacts go to `build/` in the repo root (configured in `CMakePresets.jso
 | cpp-jwt | JWT issue/verify (`auth/`) | System — `find_package(cpp-jwt CONFIG REQUIRED)` (`libcpp-jwt-dev`) |
 | CPPUnit | Testing | System dependency |
 
-No other libraries without explicit discussion.
+No other libraries without explicit discussion. Transcoding (`transcode/`) adds none: it reuses libjpeg, libpng, libheif, LibRaw and OpenSSL; the resampler is hand-written.
 
 ## Configuration
 
@@ -97,11 +100,12 @@ Config is read once at startup (no hot reload).
 - **File identity**: SHA256 hex string (64 chars), stored sharded by first 2 hex chars (`<root>/a1/a1b2c3...f4.jpg`)
 - **Validation**: JPEG/PNG validated via system libjpeg/libpng; HEIC via system libheif; MOV/MP4 via system libavformat+libavcodec (container parse + trial decode); NEF via system LibRaw; AAE via lightweight XML/plist structure scan (no external library)
 - **Sidecar files**: AAE files are stored as `<parentHash>_<aaeHash>.aae` (parent hash prefix in the parent's shard, then their own hash), preserving the pairing relationship; several different AAEs per parent are all kept, identical bytes are `DuplicateFile`. Orphan AAEs (added before parent) are stored as `<aaeHash>.aae` and renamed to the paired name when the parent arrives. Sidecars are cascade-deleted when their parent is deleted; deleting a sidecar directly removes only its own file, and a stored file is removed only if no other `file_companion` row uses its `storage_id`. Sidecars stored under the old name `<parentHash>.aae` keep working (`storage_id` is persisted per row; no migration).
+- **Renditions** (plan 0023, `[transcode] enabled = true`, off by default): `GET /items/{id}/content?size=thumb|preview|full&format=` negotiates (`?size`/`?format`/`Accept`; neither parameter = the original, unchanged) and serves JPEG/PNG derivatives of JPEG/PNG/HEIC/NEF from an evictable filesystem cache (`<cache_dir>/r1/<id[0:2]>/<id>.<preset>.<fmt>`, keyed by content hash so never stale). Generation is synchronous on the Crow worker: single-flight per key, `Admission` (slots + memory budget + bounded wait, else `503` `Retry-After: 2`), `max_concurrent + max_waiting < [server].threads` enforced at startup. Eager `thumb` after `PUT /items`, admin `POST /derivatives/warm` for existing libraries, signed media URLs (`auth::MediaUrlSigner`, `[auth].media_url_ttl_s`) for `<img>`. Derivatives carry no EXIF; orientation is baked in, ICC passed through. Drain: `beginShutdown()` is a soft stop (running interactive jobs finish), `shutdown(deadline)` the hard cancel. See `docs/user/architecture.md`
 - **Metrics**: always-on lock-free instrumentation (histograms, counters, gauges) for pipeline bottleneck analysis; `imagerd` exports it to admins via `GET /stats` (JSON) and `GET /metrics` (Prometheus, `phto_` prefix)
 
 ## Testing
 
-CPPUnit-based. Test suites (`ctest --preset default -N`, 79 ordinary tests): `metrics_tests`, `blob_tests`, `coro_tests`, `DatabaseTests`, `jpeg_validator_tests`, `test_validate_png`, `heic_validator_tests`, `nef_validator_tests`, `mov_validator_tests`, `aae_validator_tests`, `config_tests`, `auth_tests`, `auth_userstore_tests`, `auth_token_tests`, `auth_validation_tests`, `ImagerTests`, `ImagerMemoryTests`, `TimestampTests`, `imagestore_cli_tests`, `imagestore_memcheck`, `imagestore_heic_rss_test`, `imagestore_output_tests`, `imagestore_dryrun_streaming_tests`, `imageradmin_cli_tests`, and the server tests `server_health_test`, `server_auth_test`, `server_authz_test`, `server_json_tests`, `server_clientip_tests` (CPPUnit: client IP / `X-Forwarded-For`, access-log format incl. JSON lines), `server_items_test`, `server_content_test`, `server_list_test`, `server_item_tags_test`, `server_tags_test`, `server_users_test`, `server_hardening_test`, `server_tls_test`, `server_api_test`, `server_fixups_test`, `server_loose_ends_test`, `server_streaming_mem_test`, `server_metrics_test`, `server_access_log_json_test`, `server_heic_test`, `server_drain_test`, `server_aae_sidecars_test` (AAE sidecar naming, several AAEs per parent, legacy names; `AaeSidecarIntegrityTest` cases run inside `ImagerTests`) (shell tests run a live `imagerd`).
+CPPUnit-based. Test suites (`ctest --preset default -N`, 85 ordinary tests): `metrics_tests`, `blob_tests`, `coro_tests`, `DatabaseTests`, `jpeg_validator_tests`, `test_validate_png`, `heic_validator_tests`, `nef_validator_tests`, `mov_validator_tests`, `aae_validator_tests`, `config_tests`, `auth_tests`, `auth_userstore_tests`, `auth_token_tests`, `auth_validation_tests`, `ImagerTests`, `ImagerMemoryTests`, `TimestampTests`, `imagestore_cli_tests`, `imagestore_memcheck`, `imagestore_heic_rss_test`, `imagestore_output_tests`, `imagestore_dryrun_streaming_tests`, `imageradmin_cli_tests`, and the server tests `server_health_test`, `server_auth_test`, `server_authz_test`, `server_json_tests`, `server_clientip_tests` (CPPUnit: client IP / `X-Forwarded-For`, access-log format incl. JSON lines), `server_items_test`, `server_content_test`, `server_list_test`, `server_item_tags_test`, `server_tags_test`, `server_users_test`, `server_hardening_test`, `server_tls_test`, `server_api_test`, `server_fixups_test`, `server_loose_ends_test`, `server_streaming_mem_test`, `server_metrics_test`, `server_access_log_json_test`, `server_heic_test`, `server_drain_test`, `server_aae_sidecars_test` (AAE sidecar naming, several AAEs per parent, legacy names; `AaeSidecarIntegrityTest` cases run inside `ImagerTests`) (shell tests run a live `imagerd`). Transcoding (plan 0023): `transcode_tests` (CPPUnit, 901 cases: negotiation, pixels, JPEG/PNG/HEIC/NEF codecs, pipeline, cache/admission/service, warm-up), `auth_media_url_tests` (signed media URLs, 50 cases), and the live `server_transcode_test` (875 checks), `server_media_url_test` (236) and `server_warm_test` (296), all in the `regression` lane, plus `server_transcode_soak_test` (`extended` lane, about 4 min: 72 sources, eviction, drain; peak RSS about 450 MiB). `config_tests` gained the `[transcode]` cases.
 
 Use temporary directories for test databases and file storage; clean up in `tearDown()`.
 
@@ -113,13 +117,15 @@ The suite includes a fixture manifest prerequisite and an extended 10,000-item c
 Crow also carries `crow-static-file-handle.patch` (pin an opened stream across deletion)
 and `crow-empty-response.patch` (respect explicit empty errors), applied idempotently.
 
+Transcoding coverage (per-step records, mutation totals, sanitizer runs, known gaps, mapping to plan 0027) is in [docs/testing/transcoding.md](docs/testing/transcoding.md).
+
 Follow-up scenarios, real capacity/nginx/large-file requirements, sanitizer results
 and known sidecar recovery findings are in [docs/testing/e2e-followup.md](docs/testing/e2e-followup.md).
 Package installation remains user-controlled; test scripts/workflow do not install packages.
 
 Plan0026 adds source/auth/recovery/proxy/model/decoder coverage and reproduced
 integrity/worker fixes; [docs/testing/e2e-next.md](docs/testing/e2e-next.md) records
-results and remaining limits. Ordinary builds register79 tests (56 E2E); the
+results and remaining limits. Ordinary builds register 85 tests (60 E2E); the
 optional hour soak requires `PHTO_ENABLE_SOAK_TESTS=ON` and the explicit `soak`
 runner lane. Ordinary runner lanes exclude it. Crow also carries the cached-peer
 `crow-endpoint-error.patch`; all six patches have clean-prefix/idempotence checks.
@@ -154,13 +160,14 @@ Detailed plans live in `docs/plan/`:
 - **[0025.E2E_REMAINING](docs/plan/0025.E2E_REMAINING.md)** — Follow-up scenarios; results and limits in docs/testing/e2e-followup.md
 - **[0026.E2E_RECOVERY_AND_GAPS](docs/plan/0026.E2E_RECOVERY_AND_GAPS.md)** — Further recovery, lifecycle, source, proxy and scale scenarios; results in docs/testing/e2e-next.md
 - **[0024.E2E_TESTING](docs/plan/0024.E2E_TESTING.md)** — E2E scenarios, current implementation/coverage in docs/testing/e2e.md
-- **[0023.TRANSCODING](docs/plan/0023.TRANSCODING.md)** — Content transcoding and format negotiation for `GET /items/{id}/content` (proposal, not implemented)
+- **[0023.TRANSCODING](docs/plan/0023.TRANSCODING.md)** — Image renditions and format negotiation for `GET /items/{id}/content`: `thumb`/`preview`/`full` JPEG/PNG from JPEG/PNG/HEIC/NEF, derivative cache, signed media URLs, library warm-up. **Implemented (images-first v1, steps 1–11, 2026-12-04)**; video stage deferred (§13)
+- **[0027.TRANSCODING_TESTING](docs/plan/0027.TRANSCODING_TESTING.md)** — Transcoding test plan (TC-* items). Largely delivered by 0023 steps 1–11; per-item status and gaps in docs/testing/transcoding.md
 
 Implementation status is tracked in **[docs/analysis/ANALYSIS.md](docs/analysis/ANALYSIS.md)** — Phase 1 core complete; 0002 (multi-target DB), 0003 (coroutine parallelism), 0004 (refactoring), 0007–0010 (HEIC/NEF/MOV/AAE validators), and 0013 (progress tracking) implemented. 0005 (metrics) partially wired. 0006 (`imagestore` CLI) substantially implemented. **Phase 2 (0022) is implemented** (`auth/`, `server/`/`imagerd`, `imageradmin`; checkpoints A1–J4); see [docs/user/API.md](docs/user/API.md) and [docs/user/DEPLOYMENT.md](docs/user/DEPLOYMENT.md). ANALYSIS.md covers Phase 1 in detail and has a dated Phase 2 summary section.
 
 ## Key conventions
 
-- Namespaces match directory: `auth::`, `blob::`, `coro::`, `config::`, `db::`, `imager::`, `metrics::`, `server::`, `validation::`
+- Namespaces match directory: `auth::`, `blob::`, `coro::`, `config::`, `db::`, `imager::`, `metrics::`, `server::`, `transcode::`, `validation::`
 - All SQL uses prepared statements with bound parameters (no string interpolation)
 - RAII for all resources (file handles, SQLite connections, OpenSSL contexts)
 - Public API is synchronous; coroutines are internal, bridged via `coro::blockOn`

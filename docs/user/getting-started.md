@@ -209,6 +209,7 @@ For a complete walkthrough of the API, see the [Library API Reference](api-refer
 ## Next Steps
 
 - **Configure multi-root redundancy** — [Configuration Guide](configuration.md)
-- **Understand error codes and what they mean** — [Library API Reference](api-reference.md#error-codes)
+- **Understand error codes and what they mean** — [Library API Reference](api-reference.md#errorcode)
 - **Set up batch import from your camera roll or NAS** — [imagestore CLI](imagestore-cli.md)
 - **Browse your library with imager_cli** — [imager_cli Demo](imager-cli.md)
+- **Serve thumbnails and displayable images over HTTP** — set `[transcode] enabled = true` for `imagerd` (see [Configuration Guide](configuration.md#server-auth-and-transcode-sections)), then optionally run the one-time warm-up for an existing library: [Deployment: Warming an existing library](DEPLOYMENT.md#warming-an-existing-library). What each format returns: [Renditions](formats.md#renditions)

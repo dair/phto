@@ -147,3 +147,15 @@
 - **Task**: Update test count after AAE sidecar fix.
 - **Outcome**: CLAUDE.md, docs/analysis/ANALYSIS.md, docs/user/getting-started.md: 45 -> 46; added `server_aae_sidecars_test`.
 - **Next Step**: none.
+
+## [2026-12-04 12:00] — Plan 0023 step 11: closing documentation
+- **Agent**: bookkeeper
+- **Task**: Close the documentation of plan 0023 (images-first transcoding v1, steps 1-11): testing overview, formats, architecture, CLAUDE.md, status lines, consistency pass.
+- **Outcome**: Created docs/testing/transcoding.md (suites/lanes, counts, mutation totals 126/132 caught, sanitizers, consolidated known gaps, TC-* mapping). Edited docs/user/formats.md (new Renditions section), architecture.md (transcode/ library, rendition flow, eager/warm, threading and two-stage shutdown, signed media URLs, build tree incl. auth/server), configuration.md (new section for `[transcode]` and `[auth].media_url_ttl_s`; "only top-level element" sentence), DEPLOYMENT.md (config sentence, startup and runtime troubleshooting rows), README.md and getting-started.md (renditions pointers), CLAUDE.md (structure, LibRaw row, 0023/0027 entries, testing, renditions highlight, `transcode::`), docs/analysis/ANALYSIS.md ("Not implemented: transcoding" removed), docs/plan/{0023,0027,README}.md (status lines, next work), docs/testing/README.md (index, stale 689 -> 859 checks). Verified API.md, DEPLOYMENT.md and metrics.md against config/Config.h, server/ItemRoutes.cpp, WarmRoutes.cpp, App.cpp and ServerMetrics.cpp: keys, defaults, ranges, statuses, metric names and /stats fields all match. No CHANGELOG exists in the repo.
+- **Next Step**: Fill the soak numbers and test counts (CLAUDE.md, transcoding.md) when t11-test reports. Root README.md got a renditions bullet and the plan range 0001-0027 (team-lead approved).
+
+## [2026-12-04 14:00] — Plan 0023 step 11: soak figures and counts
+- **Agent**: bookkeeper
+- **Task**: Fill in the soak results from t11-test and the final test counts.
+- **Outcome**: docs/testing/transcoding.md (soak row, TC-R02 implemented, soak gaps, lanes, 873+ checks, sanitizer wording), CLAUDE.md (85 tests, 60 E2E, soak), docs/plan/0023 step 11 delivered note, getting-started.md error-codes anchor, root README.md renditions bullet and 0001-0027.
+- **Next Step**: docs/testing/transcode-server.md (t11-test's file) still says 859 checks; the sanitizer selection is not recorded in any step record.

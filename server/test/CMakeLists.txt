@@ -668,3 +668,11 @@ foreach(part lib library slow observe)
                    "${CMAKE_CURRENT_BINARY_DIR}/server_warm_${part}.sh" @ONLY)
 endforeach()
 phto_followup_test(server_warm_test test_warm.sh.in regression 240)
+
+# Plan 0023 step 11: transcode resource soak (extended lane, ports 20480-20499). soak_make writes the photo-like
+# JPEG/PNG/HEIC sources (libjpeg/libpng/libheif only, no transcode/ code); the script derives thousands of distinct
+# keys from them and from the real HEIC/NEF fixtures.
+add_executable(soak_make soak_make.cpp)
+target_link_libraries(soak_make PRIVATE JPEG::JPEG PNG::PNG heif)
+set(SOAK_MAKE_BIN "${CMAKE_CURRENT_BINARY_DIR}/soak_make")
+phto_followup_test(server_transcode_soak_test test_transcode_soak.sh.in extended 600)

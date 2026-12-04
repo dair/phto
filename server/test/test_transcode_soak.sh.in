@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# server/test/test_transcode_soak.sh.in — rendition soak against a live imagerd (plan 0023 step 11, plan 0027 TC-R02).
+# Registered as "server_transcode_soak_test" (labels e2e;extended); configured by CMake configure_file(@ONLY).
+# Ports 20480–20499 (the daemon uses 20480). Linux /proc is required; exit 77 when a prerequisite is missing.
+#
+# The work is done by transcode_soak_{main,client,daemon,fixtures}.py. Optional argument: seconds of load per phase
+# (default 80; two phases, about 4 minutes in total with fixture generation, settling and the drain check).
+set -euo pipefail
+
+IMAGERD_BIN="@IMAGERD_BIN@"
+IMAGERADMIN_BIN="@IMAGERADMIN_BIN@"
+SOAK_MAKE="@SOAK_MAKE_BIN@"
+PROBE="@PROBE_BIN@"
+HEIC_FIXTURE="@HEIC_FIXTURE@"
+NEF_FIXTURE="@NEF_FIXTURE@"
+SRC_DIR="@CMAKE_CURRENT_SOURCE_DIR@"
+PORT=20480
+
+command -v python3 >/dev/null || { echo 'SKIP: python3 missing'; exit 77; }
+[ -r /proc/self/status ] || { echo 'SKIP: Linux /proc required'; exit 77; }
+for f in "$IMAGERD_BIN" "$IMAGERADMIN_BIN" "$SOAK_MAKE" "$PROBE" "$HEIC_FIXTURE" "$NEF_FIXTURE" \
+  "$SRC_DIR/transcode_soak_main.py"; do
+  [ -e "$f" ] || { echo "FATAL: $f missing"; exit 1; }
+done
+
+exec python3 -I "$SRC_DIR/transcode_soak_main.py" "$IMAGERD_BIN" "$IMAGERADMIN_BIN" "$SOAK_MAKE" "$PROBE" \
+  "$HEIC_FIXTURE" "$NEF_FIXTURE" "$PORT" "${1:-80}"

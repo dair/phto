@@ -42,13 +42,12 @@ Cross-cutting test structure, build/run commands, and conventions live in
 | Transcode HEIC/NEF decoders — probe, thumbnail/preview selection, libheif/LibRaw decode paths, limits, cancellation (0023.TRANSCODING §4.1/§4.4/§4.5/§8, step 4; `transcode_tests`) | [transcode-heic-nef.md](transcode-heic-nef.md) | complete | 16/16 (100%) |
 | Transcode rendition pipeline — plan/run, limits, estimates, orientation, metadata, ICC, fallback, cancellation (0023.TRANSCODING §3/§4/§8, step 5; `transcode_tests`) | [transcode-pipeline.md](transcode-pipeline.md) | complete | 14/14 (100%) |
 | Transcode cache, admission, service, negative cache, `[transcode]` config (0023.TRANSCODING §7/§8/§10, step 6; `transcode_tests` +185, `config_tests` +32) | [transcode-service.md](transcode-service.md) | complete | 4/4 (100%) |
-| Transcoding in the live server — content negotiation, renditions, 304/Range, errors, purge, eager, drain, `/capabilities`, metrics (0023.TRANSCODING §5/§7.6/§8/§9/§10, step 7; `server_transcode_test`, 689 checks) | [transcode-server.md](transcode-server.md) | complete | 9/9 (100%) |
+| Transcoding in the live server — content negotiation, renditions, 304/Range, errors, purge, eager, drain, `/capabilities`, metrics (0023.TRANSCODING §5/§7.6/§8/§9/§10, steps 7-8; `server_transcode_test`, 859 checks) | [transcode-server.md](transcode-server.md) | complete | 9/9 (100%) |
 | Signed media URLs — `auth::MediaUrlSigner`, `UserStore::credentialTag`, minting, scope, precedence, revocation, expiry buckets, log leakage incl. nginx, metrics (0023.TRANSCODING §6/§9/§10/§16.1, step 9; `auth_media_url_tests` 50 cases, `server_media_url_test` 236 checks) | [transcode-media-urls.md](transcode-media-urls.md) | complete | 14/14 (100%) |
 | Library warm-up — `POST/GET/DELETE /derivatives/warm`, `TranscodeService::enqueueWarm` backpressure, cancel, drain, priority, metrics (0023.TRANSCODING §8.3/§16.4, step 10; `transcode_tests` +43 cases, `server_warm_test` 296 checks) | [transcode-warm.md](transcode-warm.md) | complete | 16/16 (100%) |
+| Transcode resource soak — two 80 s load phases of ~72 distinct JPEG/PNG(Adam7)/HEIC/NEF sources against `imagerd` at default limits, RSS/FD/thread series from `/proc`, plateau across phases, warm-up, aborted clients, drain; plus the single-`Content-Type` check in `server_transcode_test` (0023.TRANSCODING §8/§11, step 11; `server_transcode_soak_test`, 50 assertions, ~230 s, `extended` lane) | [transcode-soak.md](transcode-soak.md) | complete | 8/8 (100%) |
 
-Further transcoding coverage is planned in [0027 — Transcoding E2E and Additional Testing](../plan/0027.TRANSCODING_TESTING.md).
-It covers additional negotiation checks and the remaining pixel, codec, cache, live-server,
-signed media URL and resource tests; these proposed scenarios are not implemented coverage.
+[transcoding.md](transcoding.md) is the overview of all transcoding coverage: suites and lanes, counts, mutation totals, sanitizer runs, consolidated known gaps and the status of every TC item of [0027 — Transcoding E2E and Additional Testing](../plan/0027.TRANSCODING_TESTING.md). Open and partial items of that plan are listed there; they are not claimed as coverage.
 
 ## End-to-end suite
 

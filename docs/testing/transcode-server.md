@@ -5,7 +5,7 @@
 **Status**: complete for step 7 (gaps below; media URLs and warm-up belong to steps 9–10)
 **Coverage**: 9 of 9 step-7 criteria covered (originals, negotiation, derivative content, caching/304/Range, errors, purge, restart/startup, drain, eager) plus `/capabilities`, `/stats`, `/metrics`
 **CTest**: `server_transcode_test` (ports 20420–20429 of the 20420–20439 block), labels `e2e;regression`, about 41 s,
-**859 checks** in one script. Registered in `tools/e2e-required-tests.json` lanes `regression` and `all`.
+**875 checks** (859 from steps 7–8 plus 16 single-`Content-Type` checks added in step 11) in one script. Registered in `tools/e2e-required-tests.json` lanes `regression` and `all`.
 
 ## Method
 
@@ -31,7 +31,7 @@
   to its io_context (0023 §8.3, observed here). Single flight is asserted per key through
   `phto_transcode_duration_seconds_count{source=heic,size}` (+1), since stalled probes may run their own jobs later.
 
-## Test Inventory (859 checks)
+## Test Inventory (875 checks; the step-11 `Content-Type` checks are listed in transcode-soak.md)
 
 | Section | Checks | Criteria |
 |---|---|---|

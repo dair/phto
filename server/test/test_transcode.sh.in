@@ -208,6 +208,30 @@ check "unknown item → 404 even for a rendition request" eq "$(st "$T/unknown-i
 get "$T/malformed-id" "/items/not-an-id/content?size=thumb"
 check "malformed id → 400/404, never a decode" test "$(st "$T/malformed-id")" -ge 400
 
+# ---- exactly one Content-Type header on every JSON and error response (server/Json.cpp used add_header twice) ---------
+ct_count() { curl --silent --max-time 30 -D - -o /dev/null "$@" | grep -ci '^content-type:' || true; }
+ct_once() { check "exactly one Content-Type: $1" eq "$(ct_count "${@:2}")" 1; }
+ct_once "401 no token" "$BASE/items/${ID[big]}/content?size=preview"
+ct_once "401 invalid token" -H "Authorization: Bearer not.a.token" "$BASE/capabilities"
+ct_once "401 wrong password (login)" -X POST -H "Content-Type: application/json" \
+  --data '{"login":"alice","password":"wrong-password"}' "$BASE/auth/login"
+ct_once "404 unknown item" -H "$AUTH" "$BASE/items/$(printf '0%.0s' {1..64})/content?size=thumb"
+# An unmatched route is answered by Crow itself (404, empty body): never more than one Content-Type.
+check "at most one Content-Type: 404 unknown route" test "$(ct_count -H "$AUTH" "$BASE/no-such-route")" -le 1
+ct_once "400 bad size" -H "$AUTH" "$BASE/items/$J/content?size=bogus"
+ct_once "406 not acceptable" -H "$AUTH" -H "Accept: image/webp" "$BASE/items/$J/content?size=full"
+ct_once "415 video rendition" -H "$AUTH" "$BASE/items/$M/content?size=thumb"
+ct_once "200 JSON /capabilities" -H "$AUTH" "$BASE/capabilities"
+ct_once "200 JSON /items" -H "$AUTH" "$BASE/items?limit=1"
+ct_once "200 JSON /health" "$BASE/health"
+ct_once "200 JSON login" -X POST -H "Content-Type: application/json" \
+  --data '{"login":"alice","password":"alicepass1"}' "$BASE/auth/login"
+ct_once "200 JSON /auth/me" -H "$AUTH" "$BASE/auth/me"
+ct_once "200 JSON /stats (admin)" -H "$ADMIN_AUTH" "$BASE/stats"
+ct_once "200 text /metrics (admin)" -H "$ADMIN_AUTH" "$BASE/metrics"
+ct_once "200 original image" -H "$AUTH" "$BASE/items/$J/content"
+check "the JSON error body is still application/json" eq "$(hdr "$T/neg-j-400-size-upper" content-type)" application/json
+
 # ======================================================================================================================
 # 3. Cold/warm, ETag, 304 without generation, HEAD, Range, keep-alive framing (TC-E03/E04)
 # ======================================================================================================================

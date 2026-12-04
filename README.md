@@ -25,6 +25,7 @@ A C++23 library and toolset for local-network media management. Imager ingests, 
 - **Lock-free metrics** — Built-in histograms, counters, and gauges for pipeline bottleneck analysis
 - **Batch import CLI** — `imagestore` reads file paths from stdin with bounded concurrency, progress reporting, dry-run mode, and an error log
 - **HTTP(S) server (Phase 2)** — `imagerd` serves a JWT-authenticated REST API for upload, download (Range/ETag), tags, and user management; `imageradmin` manages users. See [REST API Reference](docs/user/API.md) and [Deployment and Operations](docs/user/DEPLOYMENT.md)
+- **Image renditions** — With `[transcode] enabled = true`, `GET /items/{id}/content?size=thumb|preview|full` returns JPEG/PNG thumbnails and previews of JPEG, PNG, HEIC and NEF (cached, EXIF stripped, orientation applied), and `contentUrl` signed media URLs let browsers load `<img>` without a Bearer header. Without the parameters the original is returned unchanged. See [Supported Formats](docs/user/formats.md#renditions) and [plan 0023](docs/plan/0023.TRANSCODING.md)
 
 ## Status
 
@@ -224,7 +225,7 @@ auth/           Users (SQLite), PBKDF2 password hashing, JWT tokens (namespace a
 server/         imagerd HTTP(S) daemon (Crow)
 imageradmin/    User administration CLI
 docs/
-  plan/         Design documents (0001–0023)
+  plan/         Design documents (0001–0027)
   analysis/     Implementation status
 ```
 

@@ -40,7 +40,7 @@ Network protocol is HTTP(S), Crow is the library for handling HTTP(S) requests
 
 Secure authentication on the web today is Bearer token authentication using JWT (JSON Web Tokens), typically passed in the Authorization: Bearer <token> header. It's the backbone of most modern REST APIs and OAuth 2.0 flows. The application will use jwt-cpp library to handle the authentication.
 
-## Plan status overview (2026-10-31)
+## Plan status overview (updated 2026-12-04)
 
 Each plan carries its own `Status` line; this table is a summary. Per-plan design documents are indexed in the project `CLAUDE.md`.
 
@@ -60,14 +60,20 @@ Each plan carries its own `Status` line; this table is a summary. Per-plan desig
 | 0019 DELETE, 0020 TIMESTAMPS | Implemented |
 | 0021 REORGANIZATION | Implemented (settings hygiene done 2026-10-31) |
 | 0022 SERVER (Phase 2) | Implemented (incl. JSON access log, request ids); see [API](../user/API.md), [DEPLOYMENT](../user/DEPLOYMENT.md) |
-| [0023 TRANSCODING](0023.TRANSCODING.md) | Steps 1–10 implemented (library, pipeline, cache/service, server wiring with eager thumbnails, signed media URLs, admin warm-up); step 11 planned; video deferred |
+| [0023 TRANSCODING](0023.TRANSCODING.md) | Implemented (images-first v1, steps 1–11, 2026-12-04): JPEG/PNG renditions of JPEG/PNG/HEIC/NEF, cache, admission, eager thumbnails, signed media URLs, admin warm-up, soak; video stage deferred (§13). Tests: [transcoding.md](../testing/transcoding.md) |
 | [0024 E2E_TESTING](0024.E2E_TESTING.md) | Local Linux suite implemented; see [coverage and limits](../testing/e2e.md) |
 | [0025 E2E_REMAINING](0025.E2E_REMAINING.md) | Local follow-up coverage implemented; [28-scenario results and limits](../testing/e2e-followup.md) |
 | [0026 E2E_RECOVERY_AND_GAPS](0026.E2E_RECOVERY_AND_GAPS.md) | Local additions validated, including hour soak; [27-family results and remaining limits](../testing/e2e-next.md) |
-| [0027 TRANSCODING_TESTING](0027.TRANSCODING_TESTING.md) | Planned: negotiation additions, pixel/codec/cache tests, live-server journeys, media URL auth and resource gates for 0023 |
+| [0027 TRANSCODING_TESTING](0027.TRANSCODING_TESTING.md) | Largely delivered by 0023 steps 1–11; open and partial TC items listed in [transcoding.md](../testing/transcoding.md#mapping-to-plan-0027) |
 
 ## Next work
 
-1. **[0023 TRANSCODING](0023.TRANSCODING.md)** — steps 1–10 implemented (renditions, eager thumbnails, signed media URLs, admin warm-up; enable with `[transcode] enabled = true`); resource soak and closing docs (step 11) next. [0027](0027.TRANSCODING_TESTING.md) defines additional testing alongside each step.
-2. **[0011 ARCHIVES](0011.ARCHIVES.md)** — needs a decision on which archive library to use before implementation (the project allows no new libraries without discussion).
-3. **Measure decoder memory:** rendition decode paths are measured and the estimates calibrated (0023 step 5; [DEPLOYMENT.md "Rendition memory"](../user/DEPLOYMENT.md)). Still open: the ingest validator decoders and 4K HEVC MOV, and a real 45 MP NEF (the large-raw figures are extrapolated from a 6 MP file).
+1. **Fix: PNG ingest validator ignores Adam7 interlacing** (found during 0023 step 11, pre-existing). Both
+   `validations/png/validate_png.cpp` and `imager/PngStreamValidatorImpl.cpp` call `png_read_row` `height` times
+   without `png_set_interlace_handling`, so an interlaced PNG is only partly decoded at ingest (libpng then warns
+   `IDAT: Too much image data`). Damage in later Adam7 passes can therefore pass validation and only fail at
+   rendition time (500, negative-cached). Fix: enable interlace handling and read every pass in both validators;
+   add blob/stream equivalence cases with late-pass damage.
+2. **Video renditions** ([0023 §13](0023.TRANSCODING.md)) — transcoding v1 (images) is done; enable it with `[transcode] enabled = true`. Next stages, in order of cost: video poster frames (one decoded frame through the existing resize/encode path, so `thumb`/`preview` of MOV/MP4 stop returning 415), then video transcoding with an out-of-process `ffmpeg` and an asynchronous `202` job contract, then WebP/AVIF output after a dependency decision. Open test items from [0027](0027.TRANSCODING_TESTING.md) are listed in [transcoding.md](../testing/transcoding.md#mapping-to-plan-0027).
+3. **[0011 ARCHIVES](0011.ARCHIVES.md)** — needs a decision on which archive library to use before implementation (the project allows no new libraries without discussion).
+4. **Measure decoder memory:** rendition decode paths are measured and the estimates calibrated (0023 step 5; [DEPLOYMENT.md "Rendition memory"](../user/DEPLOYMENT.md)). Still open: the ingest validator decoders and 4K HEVC MOV, and a real 45 MP NEF (the large-raw figures are extrapolated from a 6 MP file).

@@ -74,7 +74,7 @@ void App::registerRoutes() {
   CROW_ROUTE(m_crow, "/health")
   ([]() {
     crow::response res{200, R"({"status":"ok"})"};
-    res.add_header("Content-Type", "application/json");
+    res.set_header("Content-Type", "application/json");
     return res;
   });
 
@@ -116,7 +116,7 @@ void App::registerRoutes() {
     }
     try {
       crow::response ok{200, prometheusText(m_metrics.snapshot(), m_imager.metrics().snapshot(), transcodeMetrics())};
-      ok.add_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8");
+      ok.set_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8");
       return ok;
     } catch (const std::exception& e) {
       CROW_LOG_ERROR << "GET /metrics threw: " << e.what();
@@ -214,7 +214,7 @@ void App::beginDrain() {
   m_drain.begin();       // before closing the listener: anything that starts from now on gets 503
   m_warm->requestStop(); // stops listing and submitting; the thread is joined by shutdownTranscode()
   if (m_transcode) {
-    m_transcode->beginShutdown(); // running jobs end as ShuttingDown (503), the eager queue is dropped
+    m_transcode->beginShutdown(); // soft stop: running interactive jobs finish (200), waiters get 503, eager/warm work is dropped
   }
   m_crow.stop_accepting();
 }

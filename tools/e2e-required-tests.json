@@ -63,6 +63,7 @@
     "server_resource_extended_test",
     "server_saturation_gaps_test",
     "server_scale_model_test",
+    "server_transcode_soak_test",
     "server_transfer_extended_test"
   ],
   "fault": [
@@ -128,6 +129,7 @@
     "server_loose_ends_test",
     "server_media_corpus_test",
     "server_media_limits_test",
+    "server_media_url_test",
     "server_metrics_test",
     "server_model_journey_test",
     "server_pairing_matrix_test",
@@ -145,10 +147,12 @@
     "server_streaming_mem_test",
     "server_tags_test",
     "server_tls_test",
+    "server_transcode_soak_test",
     "server_transcode_test",
     "server_transfer_extended_test",
     "server_transfer_failures_test",
-    "server_users_test"
+    "server_users_test",
+    "server_warm_test"
   ],
   "soak": [
     "server_fixture_manifest_test",
